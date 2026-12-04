@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -22,12 +23,18 @@ def find_antigravity_cli() -> str | None:
     found = shutil.which("agy.exe") or shutil.which("agy.cmd") or shutil.which("agy")
     if found:
         return found
-    if os.name == "nt":
+    if sys.platform == "win32":
         local_app = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
         for cand in (
-            local_app / "Antigravity" / "agy.exe",
-            local_app / "Programs" / "Antigravity" / "agy.exe",
+            local_app / "agy" / "bin" / "agy.exe",
+            local_app / "agy" / "agy.exe",
+            Path.home() / ".local" / "bin" / "agy.exe",
             Path.home() / ".antigravity" / "bin" / "agy.exe",
+            local_app / "Programs" / "Antigravity" / "bin" / "agy.exe",
+            local_app / "Programs" / "Antigravity" / "bin" / "agy.cmd",
+            local_app / "Programs" / "Antigravity" / "agy.exe",
+            local_app / "Antigravity" / "bin" / "agy.exe",
+            local_app / "Antigravity" / "agy.exe",
         ):
             if cand.exists():
                 return str(cand)
@@ -66,16 +73,24 @@ def _call_antigravity_cli(prompt: str, model: str = "") -> tuple[dict[str, Any],
     agy_bin = find_antigravity_cli()
     if not agy_bin:
         raise RuntimeError("未检测到本机 Antigravity CLI (agy)")
-    cmd = [agy_bin, "-p", prompt]
+    import tempfile
+
+    arg_prompt = " ".join(prompt.splitlines()) if agy_bin.lower().endswith((".cmd", ".bat")) else prompt
+    cmd = [agy_bin, "-p", arg_prompt]
     if model:
         cmd.extend(["--model", model])
+    safe_cwd = str(Path.home() if Path.home().exists() else tempfile.gettempdir())
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     res = subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
+        cwd=safe_cwd,
         capture_output=True,
         text=True,
         timeout=120,
         encoding="utf-8",
         errors="replace",
+        creationflags=creationflags,
     )
     if res.returncode != 0:
         err = (res.stderr or res.stdout or "").strip()
@@ -96,7 +111,8 @@ def call_json_brain(
     dir_cfg = cfg.get("director", {})
     preferred = str(dir_cfg.get("provider", "auto")).strip()
     agy_model = str(dir_cfg.get("antigravity_model", "")).strip()
-    codex_model = str(dir_cfg.get("codex_model", "gpt-5.2-codex")).strip()
+    raw_codex_model = str(dir_cfg.get("codex_model", "gpt-5.3-codex")).strip()
+    codex_model = "gpt-5.3-codex" if not raw_codex_model or raw_codex_model == "gpt-5.2-codex" else raw_codex_model
     openai_model = str(dir_cfg.get("openai_model", "gpt-4o-mini")).strip()
 
     if preferred == "rules":
@@ -121,6 +137,7 @@ def call_json_brain(
         t0 = time.perf_counter()
         if prov == "antigravity":
             if not find_antigravity_cli():
+                errors.append("Antigravity: 未检测到 agy CLI（请确认已安装且位于 PATH 或 %LOCALAPPDATA%\\agy\\bin）")
                 continue
             try:
                 parsed, raw = _call_antigravity_cli(prompt, agy_model)
@@ -139,6 +156,7 @@ def call_json_brain(
 
         elif prov == "chatgpt_oauth":
             if not get_codex_status().get("logged_in"):
+                errors.append("ChatGPT OAuth: 尚未登录")
                 continue
             try:
                 raw = call_codex_responses(prompt, model=codex_model)

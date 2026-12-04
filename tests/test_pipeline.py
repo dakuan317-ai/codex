@@ -166,5 +166,75 @@ def test_llm_brain_trace_and_auth_endpoints(monkeypatch, tmp_path):
     assert "brains" in r_auth.json()
 
 
+def test_codex_oauth_payload_and_model_fallback(monkeypatch):
+    import json
+    from autocut import codex_oauth
+
+    monkeypatch.setattr(
+        codex_oauth,
+        "_ensure_fresh_token",
+        lambda: {"access_token": "tok_abc", "account_id": "acc_1"},
+    )
+
+    seen_models: list[str] = []
+    seen_payloads: list[dict] = []
+
+    class FakeStreamResp:
+        def __init__(self, status_code: int, body_bytes: bytes = b"", lines: list[str] | None = None):
+            self.status_code = status_code
+            self.reason_phrase = "Bad Request" if status_code >= 400 else "OK"
+            self._body = body_bytes
+            self._lines = lines or []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return self._body
+
+        def iter_lines(self):
+            return iter(self._lines)
+
+    def fake_stream(method, url, headers=None, json=None, timeout=90):
+        seen_models.append(json["model"])
+        seen_payloads.append(json)
+        if json["model"] == "gpt-5.3-codex":
+            return FakeStreamResp(400, body_bytes=b'{"detail":"model gpt-5.3-codex not supported"}')
+        return FakeStreamResp(
+            200,
+            lines=[
+                'data: {"type":"response.output_text.delta","delta":"{\\"ok\\": true}"}',
+                "data: [DONE]",
+            ],
+        )
+
+    monkeypatch.setattr(codex_oauth.httpx, "stream", fake_stream)
+    out = codex_oauth.call_codex_responses("return json", model="gpt-5.2-codex")
+    assert out == '{"ok": true}'
+    # Legacy gpt-5.2-codex upgrades to gpt-5.3-codex first, then falls back to gpt-5.4
+    assert seen_models == ["gpt-5.3-codex", "gpt-5.4"]
+    content_block = seen_payloads[0]["input"][0]["content"][0]
+    assert content_block == {"type": "input_text", "text": "return json"}
+
+
+def test_find_antigravity_cli_checks_official_windows_dir(monkeypatch, tmp_path):
+    from autocut import llm_brain
+
+    monkeypatch.setattr(llm_brain.shutil, "which", lambda _: None)
+    monkeypatch.setattr(llm_brain.sys, "platform", "win32")
+    local_app = tmp_path / "LocalAppData"
+    agy_exe = local_app / "agy" / "bin" / "agy.exe"
+    agy_exe.parent.mkdir(parents=True)
+    agy_exe.write_text("stub")
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+
+    found = llm_brain.find_antigravity_cli()
+    assert found == str(agy_exe)
+
+
+
 
 

@@ -182,7 +182,7 @@ class SettingsUpdate(BaseModel):
 class BrainConfigUpdate(BaseModel):
     provider: str = "auto"
     antigravity_model: str = ""
-    codex_model: str = "gpt-5.2-codex"
+    codex_model: str = "gpt-5.3-codex"
 
 
 class McpInstallRequest(BaseModel):
@@ -199,7 +199,9 @@ def _apply_env_overrides_to_cfg(cfg: dict[str, Any]) -> dict[str, Any]:
     if agy_model:
         dir_cfg["antigravity_model"] = agy_model
     if codex_model:
-        dir_cfg["codex_model"] = codex_model
+        dir_cfg["codex_model"] = "gpt-5.3-codex" if codex_model == "gpt-5.2-codex" else codex_model
+    elif dir_cfg.get("codex_model") == "gpt-5.2-codex":
+        dir_cfg["codex_model"] = "gpt-5.3-codex"
     return {**cfg, "director": dir_cfg}
 
 
@@ -284,7 +286,7 @@ def auth_status() -> dict[str, Any]:
         "brains": get_brain_availability(),
         "selected_provider": dir_cfg.get("provider", "auto"),
         "antigravity_model": dir_cfg.get("antigravity_model", ""),
-        "codex_model": dir_cfg.get("codex_model", "gpt-5.2-codex"),
+        "codex_model": dir_cfg.get("codex_model", "gpt-5.3-codex"),
     }
 
 
@@ -470,6 +472,21 @@ def start_analyze(req: AnalyzeRequest) -> dict[str, str]:
             # Step 3: Rough Cut
             job.set_step("rough_cut", "running", "口误/静音分析中")
             job.emit("running", 58, "步骤 3/4：智能粗剪（删静音 / 语气词 / 口误判重）...")
+            brains_now = get_brain_availability()
+            dir_prov = str(cfg.get("director", {}).get("provider", "auto")).strip()
+            if dir_prov == "auto":
+                if brains_now.get("antigravity_cli", {}).get("available"):
+                    active_hint = f"Antigravity ({brains_now['antigravity_cli'].get('path', 'agy')})"
+                elif brains_now.get("chatgpt_oauth", {}).get("logged_in"):
+                    job.log("LLM", "自动路由：未检测到 agy CLI，已跳过 Antigravity，改用 ChatGPT Plus (Codex)", level="warn")
+                    active_hint = f"ChatGPT Plus ({cfg.get('director', {}).get('codex_model', 'gpt-5.3-codex')})"
+                elif brains_now.get("openai_api", {}).get("available"):
+                    active_hint = f"OpenAI API ({cfg.get('director', {}).get('openai_model', 'gpt-4o-mini')})"
+                else:
+                    active_hint = "本地规则引擎"
+            else:
+                active_hint = dir_prov
+            job.log("LLM", f"正在调用 {active_hint} 进行口误重录判重...")
             edl = build_edl(
                 source_video=prep["video"],
                 transcript=transcript,
@@ -498,6 +515,7 @@ def start_analyze(req: AnalyzeRequest) -> dict[str, str]:
             aspects = ["16:9", "9:16"] if req.aspect == "both" else [req.aspect]
             for asp in aspects:
                 tag = "portrait" if asp == "9:16" else "landscape"
+                job.log("LLM", f"正在调用 {active_hint} 生成 {asp} 导演分镜...")
                 sb = create_storyboard(edl, cfg, aspect=asp, title_hint=req.title, assets_dir=work_dir)
                 job.storyboards[tag] = sb
                 job.add_model_calls([t for t in sb.model_calls if "导演编排" in t.stage])

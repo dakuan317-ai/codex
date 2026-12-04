@@ -30,7 +30,7 @@ TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
 DEFAULT_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 REDIRECT_URI = "http://localhost:1455/auth/callback"
-SCOPES = "openid profile email offline_access"
+SCOPES = "openid profile email offline_access api.connectors.read api.connectors.invoke"
 
 _LOGIN_LOCK = threading.Lock()
 _ACTIVE_SERVER: HTTPServer | None = None
@@ -244,7 +244,10 @@ def start_codex_browser_login(open_browser: bool = True) -> dict[str, str]:
                 finally:
                     threading.Thread(target=self.server.shutdown, daemon=True).start()
 
-        server = HTTPServer(("127.0.0.1", 1455), CallbackHandler)
+        class _ReuseAddrHTTPServer(HTTPServer):
+            allow_reuse_address = True
+
+        server = _ReuseAddrHTTPServer(("127.0.0.1", 1455), CallbackHandler)
         _ACTIVE_SERVER = server
 
         def serve_with_timeout() -> None:
@@ -297,47 +300,101 @@ def _ensure_fresh_token() -> dict[str, Any]:
     return data
 
 
-def call_codex_responses(prompt: str, model: str = "gpt-5.2-codex") -> str:
+CODEX_FALLBACK_MODELS = ("gpt-5.3-codex", "gpt-5.4", "gpt-5.4-mini", "gpt-5.1-codex")
+
+
+def _normalize_codex_model(model: str) -> str:
+    m = (model or "").strip()
+    if not m or m == "gpt-5.2-codex":
+        return "gpt-5.3-codex"
+    return m
+
+
+def _extract_codex_error_detail(resp: httpx.Response) -> str:
+    try:
+        raw = resp.read().decode("utf-8", errors="replace").strip()
+    except Exception:
+        raw = ""
+    if not raw:
+        return f"HTTP {resp.status_code} {resp.reason_phrase}"
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            if isinstance(data.get("detail"), str):
+                return data["detail"]
+            err = data.get("error")
+            if isinstance(err, dict) and err.get("message"):
+                return str(err["message"])
+    except Exception:
+        pass
+    return raw[:400]
+
+
+def call_codex_responses(prompt: str, model: str = "gpt-5.3-codex") -> str:
     """Call ChatGPT Codex backend using the user's OAuth subscription token."""
     creds = _ensure_fresh_token()
     headers = {
         "Authorization": f"Bearer {creds['access_token']}",
         "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "OpenAI-Beta": "responses=experimental",
         "originator": "codex_cli_rs",
         "User-Agent": "codex_cli_rs/0.1.0",
     }
     if creds.get("account_id"):
         headers["ChatGPT-Account-Id"] = creds["account_id"]
 
-    payload = {
-        "model": model,
-        "instructions": "You are a precise JSON generator. Return only valid JSON without extra commentary.",
-        "input": [{"role": "user", "content": prompt}],
-        "store": False,
-        "stream": True,
-    }
+    primary = _normalize_codex_model(model)
+    candidates = [primary] + [m for m in CODEX_FALLBACK_MODELS if m != primary]
+    last_error = ""
 
-    chunks: list[str] = []
-    with httpx.stream("POST", CODEX_ENDPOINT, headers=headers, json=payload, timeout=90) as resp:
-        resp.raise_for_status()
-        for raw_line in resp.iter_lines():
-            if not raw_line or not raw_line.startswith("data:"):
-                continue
-            body = raw_line[5:].strip()
-            if body == "[DONE]":
-                break
-            try:
-                ev = json.loads(body)
-            except Exception:
-                continue
-            ev_type = ev.get("type", "")
-            if ev_type == "response.output_text.delta":
-                chunks.append(ev.get("delta", ""))
-            elif ev_type == "response.completed" and not chunks:
-                # Fallback extraction from completed response object
-                for item in ev.get("response", {}).get("output", []):
-                    for content in item.get("content", []):
-                        if content.get("text"):
-                            chunks.append(content["text"])
+    for idx, candidate_model in enumerate(candidates):
+        payload = {
+            "model": candidate_model,
+            "instructions": "You are a precise JSON generator. Return only valid JSON without extra commentary.",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": prompt}],
+                }
+            ],
+            "store": False,
+            "stream": True,
+        }
 
-    return "".join(chunks).strip()
+        chunks: list[str] = []
+        with httpx.stream("POST", CODEX_ENDPOINT, headers=headers, json=payload, timeout=90) as resp:
+            if resp.status_code >= 400:
+                detail = _extract_codex_error_detail(resp)
+                last_error = f"HTTP {resp.status_code} ({candidate_model}): {detail}"
+                is_model_err = resp.status_code == 400 and (
+                    "not supported" in detail.lower() or "model" in detail.lower()
+                )
+                if is_model_err and idx < len(candidates) - 1:
+                    continue
+                raise RuntimeError(last_error)
+
+            for raw_line in resp.iter_lines():
+                if not raw_line or not raw_line.startswith("data:"):
+                    continue
+                body = raw_line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(body)
+                except Exception:
+                    continue
+                ev_type = ev.get("type", "")
+                if ev_type == "response.output_text.delta":
+                    chunks.append(ev.get("delta", ""))
+                elif ev_type == "response.completed" and not chunks:
+                    # Fallback extraction from completed response object
+                    for item in ev.get("response", {}).get("output", []):
+                        for content in item.get("content", []):
+                            if content.get("text"):
+                                chunks.append(content["text"])
+
+        return "".join(chunks).strip()
+
+    raise RuntimeError(last_error or "ChatGPT OAuth Codex request failed")

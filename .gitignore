@@ -9,6 +9,7 @@ studio/node_modules/
 studio/out/
 studio/dist-bundle/
 studio/public/assets/
+web-ui/node_modules/
 desktop/node_modules/
 desktop/dist/
 desktop/release/
