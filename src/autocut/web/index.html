@@ -1,0 +1,443 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AutoCut Studio · 口播自动粗剪与包装工作台</title>
+  <style>
+    :root {
+      --bg: #090a0d;
+      --panel: #13161e;
+      --panel-2: #1a1e29;
+      --border: rgba(255, 255, 255, 0.1);
+      --accent: #f5c518;
+      --accent-soft: rgba(245, 197, 24, 0.15);
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --danger: #ef4444;
+      --ok: #10b981;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif;
+      background: radial-gradient(circle at 20% 0%, rgba(245,197,24,0.08), transparent 45%), var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 14px 28px; border-bottom: 1px solid var(--border);
+      background: rgba(13, 15, 21, 0.9); backdrop-filter: blur(10px);
+      position: sticky; top: 0; z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 17px; }
+    .dot { width: 10px; height: 10px; border-radius: 3px; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+    .badge { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(245,197,24,0.35); }
+    .container { max-width: 1280px; margin: 22px auto; padding: 0 24px 60px; display: grid; grid-template-columns: 420px 1fr; gap: 22px; }
+    @media (max-width: 960px) { .container { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 16px; padding: 20px; box-shadow: 0 18px 45px rgba(0,0,0,0.45);
+    }
+    h2 { margin: 0 0 14px; font-size: 16px; display: flex; align-items: center; justify-content: space-between; }
+    label { display: block; font-size: 13px; color: var(--muted); margin: 12px 0 6px; }
+    input[type="text"], input[type="password"], select, textarea {
+      width: 100%; background: var(--panel-2); color: var(--text);
+      border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+      font-size: 14px; outline: none; font-family: inherit;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--accent); }
+    textarea { min-height: 120px; resize: vertical; line-height: 1.5; }
+    .tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+    .tab {
+      padding: 9px; text-align: center; border-radius: 10px; cursor: pointer;
+      background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); font-weight: 600; font-size: 13px;
+    }
+    .tab.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .checks { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 12px; font-size: 13px; color: var(--text); }
+    .checks label { display: flex; align-items: center; gap: 6px; margin: 0; color: var(--text); cursor: pointer; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      padding: 11px 18px; border-radius: 10px; border: none; cursor: pointer;
+      font-weight: 700; font-size: 14px; transition: 0.15s;
+    }
+    .btn-primary { background: var(--accent); color: #090a0d; width: 100%; margin-top: 16px; }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .btn-secondary { background: var(--panel-2); color: var(--text); border: 1px solid var(--border); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .dropzone {
+      border: 1.5px dashed rgba(245,197,24,0.45); border-radius: 12px; padding: 18px;
+      text-align: center; background: rgba(245,197,24,0.04); cursor: pointer; font-size: 13px; color: var(--muted);
+    }
+    .dropzone:hover { background: rgba(245,197,24,0.09); color: var(--text); }
+    .progress-wrap { margin-top: 14px; background: var(--panel-2); border-radius: 999px; height: 10px; overflow: hidden; }
+    .progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 0.25s; }
+    .status-line { margin-top: 8px; font-size: 13px; color: var(--muted); min-height: 18px; }
+    .seg-list, .scene-list { display: flex; flex-direction: column; gap: 8px; max-height: 300px; overflow-y: auto; padding-right: 4px; }
+    .seg-item {
+      display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px;
+      background: var(--panel-2); border-radius: 10px; border: 1px solid var(--border); font-size: 13px;
+    }
+    .seg-item.dropped { opacity: 0.5; border-color: rgba(239,68,68,0.4); }
+    .time-pill { font-family: monospace; font-size: 12px; color: var(--accent); white-space: nowrap; }
+    .scene-card {
+      padding: 12px; background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 12px; display: grid; grid-template-columns: 110px 135px 1fr; gap: 10px; align-items: center;
+    }
+    .video-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 14px; }
+    video { width: 100%; border-radius: 12px; border: 1px solid var(--border); background: #000; }
+    dialog {
+      background: var(--panel); color: var(--text); border: 1px solid var(--border);
+      border-radius: 16px; padding: 22px; width: min(560px, 92vw);
+    }
+    dialog::backdrop { background: rgba(0,0,0,0.72); }
+    pre { background: #0b0d12; padding: 12px; border-radius: 10px; font-size: 12px; overflow-x: auto; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot"></span>
+      <span>AutoCut Studio</span>
+      <span class="badge">粗剪 + Remotion 包装</span>
+    </div>
+    <div class="row">
+      <span id="envBadge" style="font-size:12px;color:var(--muted)">检测运行环境中...</span>
+      <button class="btn btn-secondary" onclick="openSettings()">API 与 MCP 设置</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Left Column: Input & Controls -->
+    <section class="card">
+      <h2>1. 素材与输出设置</h2>
+      <div class="tabs">
+        <div class="tab active" id="tabVideo" onclick="switchMode('video')">口播 / 数字人视频</div>
+        <div class="tab" id="tabScript" onclick="switchMode('script')">纯文稿驱动生成</div>
+      </div>
+
+      <div id="videoPane">
+        <div class="dropzone" id="dropzone" onclick="chooseVideo()">
+          点击选择本地 MP4 / MOV（或拖拽到此）
+          <div id="chosenFile" style="margin-top:6px;color:var(--accent);font-weight:700"></div>
+        </div>
+        <input type="file" id="fileInput" accept="video/*" style="display:none" onchange="uploadBrowserFile(this.files[0])" />
+        <label>或直接填本地视频绝对路径</label>
+        <input type="text" id="videoPath" placeholder="例如 C:\Videos\raw_talk.mp4" />
+      </div>
+
+      <div id="scriptPane" style="display:none">
+        <label>输入口播文稿（自动生成配音/数字人 + 包装成片）</label>
+        <textarea id="scriptText" placeholder="把口播逐字稿粘到这里，每句一行效果更好..."></textarea>
+      </div>
+
+      <label>主标题（开场 0.6s 弹出，留空自动提取）</label>
+      <input type="text" id="mainTitle" placeholder="例如：AI 一键剪辑自由" />
+
+      <div class="row" style="margin-top:8px">
+        <div style="flex:1">
+          <label>输出画幅</label>
+          <select id="aspect">
+            <option value="16:9">16:9 横屏 (1920×1080)</option>
+            <option value="9:16">9:16 竖屏 (1080×1920)</option>
+            <option value="both">横屏 + 竖屏双出</option>
+          </select>
+        </div>
+        <div style="width:120px">
+          <label>主强调色</label>
+          <input type="color" id="accentColor" value="#F5C518" style="height:40px;padding:4px;width:100%;background:var(--panel-2);border:1px solid var(--border);border-radius:10px" />
+        </div>
+      </div>
+
+      <div class="checks">
+        <label><input type="checkbox" id="chkRoughCut" checked /> 智能粗剪(去静音/口误)</label>
+        <label><input type="checkbox" id="chkGreenScreen" /> 数字人绿幕抠像</label>
+        <label><input type="checkbox" id="chkHeygen" /> 调用 HeyGen 数字人</label>
+      </div>
+
+      <button class="btn btn-primary" id="btnAnalyze" onclick="startAnalyze()">① 生成粗剪与分镜</button>
+
+      <div class="progress-wrap"><div class="progress-bar" id="progBar"></div></div>
+      <div class="status-line" id="statusLine">准备就绪</div>
+    </section>
+
+    <!-- Right Column: EDL + Storyboard + Output -->
+    <section style="display:flex;flex-direction:column;gap:20px">
+      <div class="card">
+        <h2>
+          <span>2. 智能粗剪审核（勾选要保留的句子）</span>
+          <button class="btn btn-secondary" id="btnRecut" onclick="applyRecut()" disabled>应用勾选并重排时间轴</button>
+        </h2>
+        <div class="seg-list" id="segList">
+          <div style="color:var(--muted);font-size:13px">先在左侧提交视频或文稿，系统会自动切出每句话并标注疑似口误/语气词。</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>
+          <span>3. AI 导演分镜编排（可改组件与标题）</span>
+          <span id="sbTag" style="font-size:12px;color:var(--muted)"></span>
+        </h2>
+        <div class="scene-list" id="sceneList">
+          <div style="color:var(--muted);font-size:13px">分镜生成后会显示在此，支持直接微调组件类型（开场墙 / 身后大字 / 清单 / 时间轴 / 打字机 / 大数字 / 流程图）与标题。</div>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="btn btn-primary" style="margin-top:0;flex:1" id="btnRender" onclick="startRender()" disabled>② 一键渲染 Remotion 成片</button>
+          <button class="btn btn-secondary" id="btnOpenDir" onclick="openOutDir()" disabled>打开输出文件夹</button>
+        </div>
+      </div>
+
+      <div class="card" id="outputCard" style="display:none">
+        <h2>4. 成片预览</h2>
+        <div class="video-grid" id="videoGrid"></div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="settingsDialog">
+    <h2 style="margin-bottom:8px">API 密钥与 MCP 接入</h2>
+    <p style="font-size:12px;color:var(--muted);margin-top:0">留空也可使用本地规则与免费配音；填入 Claude / OpenAI / HeyGen / Pexels 密钥会自动开启对应增强能力。</p>
+    <div id="settingsFields"></div>
+    <label>MCP Server 配置（接 Claude Desktop / Cursor / Codex，免额外买 API）</label>
+    <pre id="mcpSnippet"></pre>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button class="btn btn-secondary" onclick="document.getElementById('settingsDialog').close()">取消</button>
+      <button class="btn btn-primary" style="width:auto;margin-top:0" onclick="saveSettings()">保存配置</button>
+    </div>
+  </dialog>
+
+  <script>
+    let currentMode = "video";
+    let currentJobId = null;
+    let currentJobData = null;
+
+    async function init() {
+      const res = await fetch("/api/health").then(r => r.json());
+      const ok = res.ffmpeg ? "FFmpeg ✓" : "缺少 FFmpeg";
+      const ch = res.chrome ? "Chrome ✓" : "Remotion 自动下载浏览器";
+      document.getElementById("envBadge").textContent = `${ok} · ${ch}`;
+    }
+    init();
+
+    function switchMode(m) {
+      currentMode = m;
+      document.getElementById("tabVideo").classList.toggle("active", m === "video");
+      document.getElementById("tabScript").classList.toggle("active", m === "script");
+      document.getElementById("videoPane").style.display = m === "video" ? "block" : "none";
+      document.getElementById("scriptPane").style.display = m === "script" ? "block" : "none";
+    }
+
+    async function chooseVideo() {
+      if (window.autocutDesktop && window.autocutDesktop.selectVideoFile) {
+        const path = await window.autocutDesktop.selectVideoFile();
+        if (path) {
+          document.getElementById("videoPath").value = path;
+          document.getElementById("chosenFile").textContent = path;
+        }
+        return;
+      }
+      document.getElementById("fileInput").click();
+    }
+
+    async function uploadBrowserFile(file) {
+      if (!file) return;
+      document.getElementById("statusLine").textContent = `正在上传 ${file.name}...`;
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/upload", { method: "POST", body: fd }).then(r => r.json());
+      document.getElementById("videoPath").value = res.path;
+      document.getElementById("chosenFile").textContent = file.name;
+      document.getElementById("statusLine").textContent = "视频上传完成";
+    }
+
+    function setProgress(pct, msg) {
+      document.getElementById("progBar").style.width = `${pct}%`;
+      document.getElementById("statusLine").textContent = msg;
+    }
+
+    function listenEvents(jobId, onFinal) {
+      const es = new EventSource(`/api/jobs/${jobId}/events`);
+      es.onmessage = async (ev) => {
+        const data = JSON.parse(ev.data);
+        setProgress(data.progress || 0, data.message || "");
+        if (data.status === "analyzed" || data.status === "done" || data.status === "error") {
+          es.close();
+          await refreshJob(jobId);
+          if (onFinal) onFinal(data);
+        }
+      };
+    }
+
+    async function startAnalyze() {
+      document.getElementById("btnAnalyze").disabled = true;
+      setProgress(5, "提交任务中...");
+      const payload = {
+        mode: currentMode,
+        input_video: document.getElementById("videoPath").value,
+        script_text: document.getElementById("scriptText").value,
+        aspect: document.getElementById("aspect").value,
+        title: document.getElementById("mainTitle").value,
+        accent: document.getElementById("accentColor").value,
+        rough_cut: document.getElementById("chkRoughCut").checked,
+        green_screen: document.getElementById("chkGreenScreen").checked,
+        use_heygen: document.getElementById("chkHeygen").checked,
+      };
+      const res = await fetch("/api/jobs/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }).then(r => r.json());
+      currentJobId = res.job_id;
+      listenEvents(currentJobId, () => {
+        document.getElementById("btnAnalyze").disabled = false;
+      });
+    }
+
+    async function refreshJob(jobId) {
+      const data = await fetch(`/api/jobs/${jobId}`).then(r => r.json());
+      currentJobData = data;
+      renderSegments(data.edl);
+      renderScenes(data.storyboards);
+      document.getElementById("btnRecut").disabled = !data.edl;
+      document.getElementById("btnRender").disabled = !Object.keys(data.storyboards || {}).length;
+      document.getElementById("btnOpenDir").disabled = !data.job_dir;
+      renderOutputs(data);
+    }
+
+    function renderSegments(edl) {
+      const box = document.getElementById("segList");
+      if (!edl || !edl.segments) return;
+      box.innerHTML = edl.segments.map(s => `
+        <div class="seg-item ${s.keep ? "" : "dropped"}">
+          <input type="checkbox" class="seg-chk" data-id="${s.id}" ${s.keep ? "checked" : ""} />
+          <span class="time-pill">${s.src_start.toFixed(1)}-${s.src_end.toFixed(1)}s</span>
+          <div style="flex:1">
+            <div>${s.text}</div>
+            ${s.reason ? `<div style="color:var(--danger);font-size:12px;margin-top:3px">原因：${s.reason}</div>` : ""}
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function renderScenes(storyboards) {
+      const box = document.getElementById("sceneList");
+      const keys = Object.keys(storyboards || {});
+      if (!keys.length) return;
+      const firstKey = keys[0];
+      document.getElementById("sbTag").textContent = `当前编辑：${keys.join(" / ")} · 总长 ${storyboards[firstKey].duration_sec}s`;
+      const types = ["opener_wall","behind_head","checklist","timeline","prompt_box","stat_counter","diagram_flow","notify_stack","broll_stage"];
+      box.innerHTML = storyboards[firstKey].scenes.map((sc, i) => `
+        <div class="scene-card">
+          <span class="time-pill">${sc.start.toFixed(1)}-${sc.end.toFixed(1)}s</span>
+          <select onchange="updateScene(${i}, 'type', this.value)">
+            ${types.map(t => `<option value="${t}" ${t===sc.type?"selected":""}>${t}</option>`).join("")}
+          </select>
+          <input type="text" value="${sc.title || ""}" onchange="updateScene(${i}, 'title', this.value)" />
+        </div>
+      `).join("");
+    }
+
+    function updateScene(idx, field, val) {
+      if (!currentJobData) return;
+      for (const k of Object.keys(currentJobData.storyboards)) {
+        const sc = currentJobData.storyboards[k].scenes[idx];
+        if (sc) {
+          sc[field] = val;
+          if (field === "type") {
+            sc.speaker_layout = val === "behind_head" ? "fullscreen" : "pip_bottom_left";
+          }
+          if (field === "title" && sc.type === "behind_head") {
+            sc.data.big_text = val;
+          }
+        }
+      }
+    }
+
+    async function applyRecut() {
+      if (!currentJobId) return;
+      const keepIds = [...document.querySelectorAll(".seg-chk:checked")].map(el => Number(el.dataset.id));
+      setProgress(60, "按勾选结果重新裁剪视频并刷新分镜...");
+      await fetch(`/api/jobs/${currentJobId}/recut`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          keep_ids: keepIds,
+          aspect: document.getElementById("aspect").value,
+          title: document.getElementById("mainTitle").value,
+          accent: document.getElementById("accentColor").value,
+        }),
+      });
+      await refreshJob(currentJobId);
+      setProgress(100, "时间轴与分镜已更新");
+    }
+
+    async function startRender() {
+      if (!currentJobId || !currentJobData) return;
+      document.getElementById("btnRender").disabled = true;
+      const aspect = document.getElementById("aspect").value;
+      const sbKeys = Object.keys(currentJobData.storyboards || {});
+      const singleSb = sbKeys.length === 1 ? currentJobData.storyboards[sbKeys[0]] : null;
+      await fetch(`/api/jobs/${currentJobId}/render`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ aspect, storyboard: singleSb }),
+      });
+      listenEvents(currentJobId, () => {
+        document.getElementById("btnRender").disabled = false;
+      });
+    }
+
+    function renderOutputs(data) {
+      const outs = data.outputs || {};
+      const keys = Object.keys(outs);
+      const card = document.getElementById("outputCard");
+      const grid = document.getElementById("videoGrid");
+      if (!keys.length) { card.style.display = "none"; return; }
+      card.style.display = "block";
+      grid.innerHTML = keys.map(k => {
+        const fname = outs[k];
+        const url = `/api/jobs/${data.job_id}/download/${fname}`;
+        return `
+          <div>
+            <div style="font-size:13px;font-weight:700;margin-bottom:6px;color:var(--accent)">${k.toUpperCase()} 成片</div>
+            <video controls src="${url}"></video>
+            <a href="${url}" download="${fname}" style="display:inline-block;margin-top:6px;color:var(--text);font-size:13px">下载 ${fname}</a>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function openOutDir() {
+      if (currentJobData && window.autocutDesktop && window.autocutDesktop.openPath) {
+        window.autocutDesktop.openPath(currentJobData.job_dir);
+      } else if (currentJobData) {
+        alert("输出目录：" + currentJobData.job_dir);
+      }
+    }
+
+    async function openSettings() {
+      const data = await fetch("/api/settings").then(r => r.json());
+      const box = document.getElementById("settingsFields");
+      box.innerHTML = Object.entries(data.values).map(([k, v]) => `
+        <label>${k}</label>
+        <input type="${k.includes("KEY") ? "password" : "text"}" class="env-input" data-key="${k}" value="${v}" placeholder="未配置" />
+      `).join("");
+      document.getElementById("mcpSnippet").textContent = JSON.stringify(data.mcp_config, null, 2);
+      document.getElementById("settingsDialog").showModal();
+    }
+
+    async function saveSettings() {
+      const values = {};
+      document.querySelectorAll(".env-input").forEach(el => { values[el.dataset.key] = el.value; });
+      await fetch("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ values }),
+      });
+      document.getElementById("settingsDialog").close();
+    }
+  </script>
+</body>
+</html>

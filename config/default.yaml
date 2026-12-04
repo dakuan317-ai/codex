@@ -1,0 +1,88 @@
+project:
+  name: "AI口播自动化包装引擎"
+  author_tag: "CUT DESK"
+  disclaimer: "AI 辅助剪辑成片 · 自动编排"
+
+video:
+  fps: 30
+  # aspect: "16:9" (1920x1080) | "9:16" (1080x1920) | "both"
+  aspect: "16:9"
+  landscape:
+    width: 1920
+    height: 1080
+  portrait:
+    width: 1080
+    height: 1920
+
+theme:
+  accent: "#F5C518"       # 单一主强调色（默认琥珀金黄）
+  accent_soft: "rgba(245, 197, 24, 0.16)"
+  danger: "#EF4444"       # 反常识/警示小标签
+  bg_primary: "#090A0D"
+  bg_card: "#14161D"
+  text_primary: "#F5F7FA"
+  text_muted: "#9CA3AF"
+  show_hud: true
+  show_chapter_bar: true
+  show_hex_grid: true
+
+preprocess:
+  denoise: true
+  loudness_lufs: -16.0
+  true_peak_db: -1.5
+  chroma_key:
+    enabled: false        # 数字人绿幕时开启，自动抠像输出透明 WebM
+    color: "0x00ff00"
+    similarity: 0.18
+    blend: 0.08
+
+asr:
+  provider: "auto"        # auto | faster_whisper | openai
+  model_size: "small"
+  language: "zh"
+  initial_prompt: "以下是普通话的口播内容，使用简体中文。保留常见英文术语如 AI、Agent、Claude、Codex、Remotion、Skill。"
+
+rough_cut:
+  enabled: true
+  min_silence_sec: 0.38   # 超过此阈值的停顿会被压缩
+  keep_pause_sec: 0.12    # 压缩后保留的自然呼吸气口
+  pad_start_sec: 0.05     # 词边界前安全余量
+  pad_end_sec: 0.07       # 词边界后安全余量
+  audio_crossfade_ms: 15  # 切点音频交叉淡化，防爆音
+  filler_words:
+    - "嗯"
+    - "啊"
+    - "呃"
+    - "那个"
+    - "就是说"
+    - "然后呢"
+    - "怎么说呢"
+    - "对吧"
+  dedupe_retakes: true    # 使用 LLM 识别说错重录的废片段
+
+avatar:
+  provider: "local"       # local | heygen | custom_http
+  tts_provider: "edge"    # edge | openai | minimax
+  edge_voice: "zh-CN-YunxiNeural"
+  heygen_avatar_id: ""
+  heygen_voice_id: ""
+  green_screen: true
+
+broll:
+  provider: "pexels"      # pexels | local_dir | none
+  local_dir: "assets/broll"
+  max_clips: 4
+
+sfx:
+  enabled: true           # 自动合成 UI 弹出/切屏/数字跳动音效
+  bgm_path: ""            # 可选 BGM 文件路径；为空时保持干声 + UI 音效
+  bgm_volume: 0.14
+  ducking_db: -14.0
+
+director:
+  provider: "auto"        # auto (OpenAI/Anthropic/Rules) | openai | anthropic | rules
+  openai_model: "gpt-4o-mini"
+  anthropic_model: "claude-3-5-sonnet-latest"
+  bilingual_subtitles: true
+  max_scene_duration_sec: 4.5
+  opener_title_delay_sec: 0.5

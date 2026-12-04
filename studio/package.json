@@ -1,0 +1,23 @@
+{
+  "name": "autocut-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Remotion packaging engine for automated talking-head & digital-human videos",
+  "scripts": {
+    "studio": "npx remotion studio",
+    "build": "npx remotion bundle",
+    "render:landscape": "npx remotion render src/index.ts AutoCutLandscape out/landscape.mp4",
+    "render:portrait": "npx remotion render src/index.ts AutoCutPortrait out/portrait.mp4"
+  },
+  "dependencies": {
+    "@remotion/cli": "^4.0.240",
+    "remotion": "^4.0.240",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "typescript": "^5.7.2"
+  }
+}
