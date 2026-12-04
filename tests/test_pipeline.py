@@ -235,6 +235,59 @@ def test_find_antigravity_cli_checks_official_windows_dir(monkeypatch, tmp_path)
     assert found == str(agy_exe)
 
 
+def test_render_stages_assets_inside_writable_bundle_dir(monkeypatch, tmp_path):
+    from autocut import render as render_mod
+    from autocut.schema import Storyboard
+
+    studio_dir = tmp_path / "studio"
+    bundle_src = studio_dir / "dist-bundle"
+    bundle_src.mkdir(parents=True)
+    (bundle_src / "index.html").write_text("<html></html>")
+    (bundle_src / "bundle.js").write_text("console.log(1)")
+
+    speaker_mp4 = tmp_path / "clean_speaker.mp4"
+    speaker_mp4.write_bytes(b"mp4bytes")
+    audio_wav = tmp_path / "clean.wav"
+    audio_wav.write_bytes(b"wavbytes")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    out_mp4 = tmp_path / "out.mp4"
+
+    monkeypatch.setenv("AUTOCUT_STUDIO_DIR", str(studio_dir))
+    monkeypatch.setenv("AUTOCUT_STUDIO_BUNDLE", str(bundle_src))
+    monkeypatch.setattr(render_mod, "mix_storyboard_audio", lambda sb, wd, cfg: audio_wav)
+
+    observed: dict[str, object] = {}
+
+    def fake_run(cmd, cwd=None, check=False):
+        target_bundle = work_dir / "bundle"
+        observed["cmd"] = cmd
+        observed["speaker_staged"] = (target_bundle / "public" / "assets" / "speaker.mp4").exists()
+        observed["audio_staged"] = (target_bundle / "public" / "assets" / "master_audio.wav").exists()
+
+    monkeypatch.setattr(render_mod.subprocess, "run", fake_run)
+
+    sb = Storyboard(
+        title="Test Show",
+        width=1920,
+        height=1080,
+        duration_sec=5.0,
+        speaker_src=str(speaker_mp4),
+        audio_src=str(audio_wav),
+        scenes=[],
+        chapters=[],
+        subtitles=[],
+    )
+    render_mod.render_with_remotion(sb, out_mp4, work_dir, load_config())
+
+    assert observed["speaker_staged"] is True
+    assert observed["audio_staged"] is True
+    assert str((work_dir / "bundle").resolve()) in observed["cmd"]
+    # Temporary writable bundle directory is cleaned up after render
+    assert not (work_dir / "bundle").exists()
+
+
+
 
 
 

@@ -46,7 +46,27 @@ def render_with_remotion(
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
 
     studio_dir = _resolve_studio_dir()
-    public_assets = studio_dir / "public" / "assets"
+    entry_or_bundle = os.getenv("AUTOCUT_STUDIO_BUNDLE", "").strip()
+    use_bundle = bool(entry_or_bundle and Path(entry_or_bundle).exists())
+
+    render_bundle_dir: Path | None = None
+    if use_bundle:
+        # Remotion resolves staticFile() against <bundle_dir>/public/ when rendering a bundle;
+        # staging into work_dir/bundle keeps Program Files read-only and isolates concurrent jobs.
+        render_bundle_dir = work_dir / "bundle"
+        if render_bundle_dir.exists():
+            shutil.rmtree(render_bundle_dir)
+        shutil.copytree(
+            Path(entry_or_bundle),
+            render_bundle_dir,
+            ignore=shutil.ignore_patterns("public"),
+        )
+        public_assets = render_bundle_dir / "public" / "assets"
+        entry_target = str(render_bundle_dir.resolve())
+    else:
+        public_assets = studio_dir / "public" / "assets"
+        entry_target = "src/index.ts"
+
     if public_assets.exists():
         shutil.rmtree(public_assets)
     public_assets.mkdir(parents=True, exist_ok=True)
@@ -72,11 +92,6 @@ def render_with_remotion(
 
     node_bin = os.getenv("AUTOCUT_NODE_PATH", "").strip() or shutil.which("node")
     remotion_cli_js = studio_dir / "node_modules" / "@remotion" / "cli" / "remotion-cli.js"
-    entry_or_bundle = os.getenv("AUTOCUT_STUDIO_BUNDLE", "").strip()
-    if entry_or_bundle and Path(entry_or_bundle).exists():
-        entry_target = str(Path(entry_or_bundle).resolve())
-    else:
-        entry_target = "src/index.ts"
 
     if node_bin and remotion_cli_js.exists():
         base_cmd = [node_bin, str(remotion_cli_js)]
@@ -100,31 +115,35 @@ def render_with_remotion(
     if chrome_bin and Path(chrome_bin).exists():
         cmd.extend(["--browser-executable", chrome_bin])
 
-    if on_progress is None:
-        subprocess.run(cmd, cwd=str(studio_dir), check=True)
-        return out_mp4
+    try:
+        if on_progress is None:
+            subprocess.run(cmd, cwd=str(studio_dir), check=True)
+            return out_mp4
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(studio_dir),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    lines: list[str] = []
-    assert proc.stdout is not None
-    for raw_line in proc.stdout:
-        line = raw_line.strip()
-        if line:
-            lines.append(line)
-            m = re.search(r"Rendered\s+(\d+)/(\d+)", line)
-            if m:
-                done, total = int(m.group(1)), max(1, int(m.group(2)))
-                on_progress(int(done * 100 / total), line)
-    rc = proc.wait()
-    if rc != 0:
-        raise RuntimeError(f"Remotion render failed (code={rc}): " + "\n".join(lines[-15:]))
-    on_progress(100, "渲染完成")
-    return out_mp4
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(studio_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        lines: list[str] = []
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if line:
+                lines.append(line)
+                m = re.search(r"Rendered\s+(\d+)/(\d+)", line)
+                if m:
+                    done, total = int(m.group(1)), max(1, int(m.group(2)))
+                    on_progress(int(done * 100 / total), line)
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"Remotion render failed (code={rc}): " + "\n".join(lines[-15:]))
+        on_progress(100, "渲染完成")
+        return out_mp4
+    finally:
+        if render_bundle_dir and render_bundle_dir.exists():
+            shutil.rmtree(render_bundle_dir, ignore_errors=True)
