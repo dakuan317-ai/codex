@@ -381,7 +381,7 @@ export const App: React.FC = () => {
               AutoCut Studio
             </Typography.Text>
             <Tag color="gold" className="mono">
-              v0.2.2
+              v0.2.3
             </Tag>
           </Space>
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>

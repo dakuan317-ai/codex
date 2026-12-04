@@ -91,6 +91,7 @@ export interface BrainAvailability {
 
 export interface HealthResponse {
   status: string;
+  version?: string;
   ffmpeg: string;
   chrome: string;
   workspace: string;
@@ -103,6 +104,7 @@ export interface AuthStatusResponse {
   selected_provider: string;
   antigravity_model: string;
   codex_model: string;
+  codex_models?: string[];
 }
 
 export interface McpClientInfo {

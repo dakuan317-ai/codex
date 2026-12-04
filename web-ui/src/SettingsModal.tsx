@@ -345,14 +345,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </Form.Item>
               <Form.Item label="Codex 模型名" style={{ marginBottom: 0 }}>
                 <Select
+                  showSearch
                   value={codexModel}
                   onChange={setCodexModel}
-                  options={[
-                    { value: "gpt-5.3-codex", label: "gpt-5.3-codex (推荐)" },
-                    { value: "gpt-5.4", label: "gpt-5.4" },
-                    { value: "gpt-5.4-mini", label: "gpt-5.4-mini" },
-                    { value: "gpt-5.1-codex", label: "gpt-5.1-codex" },
-                  ]}
+                  options={Array.from(
+                    new Set([
+                      ...(localAuth?.codex_models || []),
+                      "gpt-5.3-codex",
+                      "gpt-5.4",
+                      "gpt-5.4-mini",
+                      "gpt-5.6-sol",
+                      "gpt-5.1-codex",
+                      codexModel,
+                    ].filter(Boolean))
+                  ).map((m) => ({
+                    value: m,
+                    label: localAuth?.codex_models?.includes(m) ? `${m} (账号可用)` : m,
+                  }))}
                 />
               </Form.Item>
               <Form.Item label="Antigravity 模型（留空默认）" style={{ marginBottom: 0 }}>

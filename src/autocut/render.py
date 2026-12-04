@@ -120,6 +120,7 @@ def render_with_remotion(
             subprocess.run(cmd, cwd=str(studio_dir), check=True)
             return out_mp4
 
+        on_progress(1, f"启动 Remotion (target={entry_target})")
         proc = subprocess.Popen(
             cmd,
             cwd=str(studio_dir),
@@ -131,8 +132,9 @@ def render_with_remotion(
         )
         lines: list[str] = []
         assert proc.stdout is not None
+        ansi_re = re.compile(r"\x1b\[[0-9;]*m")
         for raw_line in proc.stdout:
-            line = raw_line.strip()
+            line = ansi_re.sub("", raw_line).strip()
             if line:
                 lines.append(line)
                 m = re.search(r"Rendered\s+(\d+)/(\d+)", line)

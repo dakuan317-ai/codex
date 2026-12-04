@@ -175,9 +175,18 @@ def test_codex_oauth_payload_and_model_fallback(monkeypatch):
         "_ensure_fresh_token",
         lambda: {"access_token": "tok_abc", "account_id": "acc_1"},
     )
+    monkeypatch.setattr(
+        codex_oauth,
+        "_fetch_codex_model_catalog",
+        lambda creds: [
+            {"slug": "gpt-5.3-codex", "use_responses_lite": False},
+            {"slug": "gpt-5.6-sol", "use_responses_lite": True},
+        ],
+    )
 
     seen_models: list[str] = []
     seen_payloads: list[dict] = []
+    seen_headers: list[dict] = []
 
     class FakeStreamResp:
         def __init__(self, status_code: int, body_bytes: bytes = b"", lines: list[str] | None = None):
@@ -201,6 +210,7 @@ def test_codex_oauth_payload_and_model_fallback(monkeypatch):
     def fake_stream(method, url, headers=None, json=None, timeout=90):
         seen_models.append(json["model"])
         seen_payloads.append(json)
+        seen_headers.append(headers or {})
         if json["model"] == "gpt-5.3-codex":
             return FakeStreamResp(400, body_bytes=b'{"detail":"model gpt-5.3-codex not supported"}')
         return FakeStreamResp(
@@ -214,10 +224,11 @@ def test_codex_oauth_payload_and_model_fallback(monkeypatch):
     monkeypatch.setattr(codex_oauth.httpx, "stream", fake_stream)
     out = codex_oauth.call_codex_responses("return json", model="gpt-5.2-codex")
     assert out == '{"ok": true}'
-    # Legacy gpt-5.2-codex upgrades to gpt-5.3-codex first, then falls back to gpt-5.4
-    assert seen_models == ["gpt-5.3-codex", "gpt-5.4"]
-    content_block = seen_payloads[0]["input"][0]["content"][0]
-    assert content_block == {"type": "input_text", "text": "return json"}
+    # Legacy gpt-5.2-codex upgrades to gpt-5.3-codex first, then uses live catalog gpt-5.6-sol (Lite)
+    assert seen_models == ["gpt-5.3-codex", "gpt-5.6-sol"]
+    assert seen_payloads[0]["input"][0]["content"][0] == {"type": "input_text", "text": "return json"}
+    assert seen_headers[1].get("x-openai-internal-codex-responses-lite") == "true"
+    assert seen_payloads[1]["input"][0]["role"] == "developer"
 
 
 def test_find_antigravity_cli_checks_official_windows_dir(monkeypatch, tmp_path):
@@ -233,6 +244,35 @@ def test_find_antigravity_cli_checks_official_windows_dir(monkeypatch, tmp_path)
 
     found = llm_brain.find_antigravity_cli()
     assert found == str(agy_exe)
+
+
+def test_antigravity_cli_uses_isolated_cwd_and_json_mode(monkeypatch):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from autocut import llm_brain
+
+    monkeypatch.setattr(llm_brain, "find_antigravity_cli", lambda: "agy")
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["cwd"] = kwargs.get("cwd")
+        captured["timeout"] = kwargs.get("timeout")
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"response": '{"keep_ids": [1, 2]}'}),
+            stderr="",
+        )
+
+    monkeypatch.setattr(llm_brain.subprocess, "run", fake_run)
+    parsed, raw = llm_brain._call_antigravity_cli("test prompt")
+    assert parsed == {"keep_ids": [1, 2]}
+    assert raw == '{"keep_ids": [1, 2]}'
+    assert "--mode" in captured["cmd"] and "plan" in captured["cmd"]
+    assert "--output-format" in captured["cmd"] and "json" in captured["cmd"]
+    assert captured["cwd"] != str(Path.home())
+    assert captured["timeout"] == 60
 
 
 def test_render_stages_assets_inside_writable_bundle_dir(monkeypatch, tmp_path):

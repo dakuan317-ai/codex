@@ -27,6 +27,7 @@ from .avatar import generate_heygen_avatar, render_placeholder_avatar, synthesiz
 from .codex_oauth import (
     get_codex_status,
     import_local_codex_cli,
+    list_codex_models,
     logout_codex,
     start_codex_browser_login,
 )
@@ -39,7 +40,8 @@ from .rough_cut import apply_edl_cut, build_edl
 from .schema import EDL, ModelCallTrace, Storyboard, WordTimestamp
 from .transcribe import transcribe_media
 
-app = FastAPI(title="AutoCut Studio Telemetry Backend", version="0.2.0")
+BACKEND_VERSION = "0.2.3"
+app = FastAPI(title="AutoCut Studio Telemetry Backend", version=BACKEND_VERSION)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -268,6 +270,7 @@ def health() -> dict[str, Any]:
     brains = get_brain_availability()
     return {
         "status": "ok",
+        "version": BACKEND_VERSION,
         "ffmpeg": shutil.which("ffmpeg") or "",
         "chrome": os.getenv("AUTOCUT_CHROMIUM_PATH") or shutil.which("google-chrome") or shutil.which("chrome") or "",
         "workspace": str(WORKSPACE_ROOT),
@@ -282,11 +285,14 @@ def health() -> dict[str, Any]:
 def auth_status() -> dict[str, Any]:
     cfg = _apply_env_overrides_to_cfg(load_config())
     dir_cfg = cfg.get("director", {})
+    brains = get_brain_availability()
+    codex_models = list_codex_models() if brains.get("chatgpt_oauth", {}).get("logged_in") else []
     return {
-        "brains": get_brain_availability(),
+        "brains": brains,
         "selected_provider": dir_cfg.get("provider", "auto"),
         "antigravity_model": dir_cfg.get("antigravity_model", ""),
         "codex_model": dir_cfg.get("codex_model", "gpt-5.3-codex"),
+        "codex_models": codex_models,
     }
 
 
@@ -429,6 +435,7 @@ def start_analyze(req: AnalyzeRequest) -> dict[str, str]:
             }
             work_dir = job_dir / "work"
             work_dir.mkdir(parents=True, exist_ok=True)
+            job.log("SYSTEM", f"AutoCut Backend v{BACKEND_VERSION} 启动流水线")
 
             # Step 1: Preprocess
             job.set_step("preprocess", "running", "准备素材")

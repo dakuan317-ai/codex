@@ -300,7 +300,16 @@ def _ensure_fresh_token() -> dict[str, Any]:
     return data
 
 
-CODEX_FALLBACK_MODELS = ("gpt-5.3-codex", "gpt-5.4", "gpt-5.4-mini", "gpt-5.1-codex")
+CODEX_CLI_VERSION = "0.159.2"
+CODEX_MODELS_ENDPOINT = f"https://chatgpt.com/backend-api/codex/models?client_version={CODEX_CLI_VERSION}"
+CODEX_FALLBACK_MODELS = (
+    "gpt-5.3-codex",
+    "gpt-5.4",
+    "gpt-5.4-mini",
+    "gpt-5.6-sol",
+    "gpt-5.1-codex",
+)
+_MODELS_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
 def _normalize_codex_model(model: str) -> str:
@@ -308,6 +317,80 @@ def _normalize_codex_model(model: str) -> str:
     if not m or m == "gpt-5.2-codex":
         return "gpt-5.3-codex"
     return m
+
+
+def _codex_headers(creds: dict[str, Any], *, lite: bool = False) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {creds['access_token']}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "OpenAI-Beta": "responses=experimental",
+        "originator": "codex_cli_rs",
+        "User-Agent": f"codex_cli_rs/{CODEX_CLI_VERSION}",
+        "version": CODEX_CLI_VERSION,
+    }
+    if creds.get("account_id"):
+        headers["ChatGPT-Account-Id"] = str(creds["account_id"])
+    if lite:
+        headers["x-openai-internal-codex-responses-lite"] = "true"
+    return headers
+
+
+def _fetch_codex_model_catalog(creds: dict[str, Any]) -> list[dict[str, Any]]:
+    cache_key = str(creds.get("account_id") or "default")
+    cached = _MODELS_CACHE.get(cache_key)
+    if cached and time.time() - cached[0] < 300:
+        return cached[1]
+    try:
+        headers = {
+            "Authorization": f"Bearer {creds['access_token']}",
+            "Accept": "application/json",
+            "originator": "codex_cli_rs",
+            "User-Agent": f"codex_cli_rs/{CODEX_CLI_VERSION}",
+            "version": CODEX_CLI_VERSION,
+        }
+        if creds.get("account_id"):
+            headers["ChatGPT-Account-Id"] = str(creds["account_id"])
+        with httpx.Client(timeout=15) as client:
+            resp = client.get(CODEX_MODELS_ENDPOINT, headers=headers)
+            if resp.status_code != 200:
+                return []
+            payload = resp.json()
+        raw_models = payload.get("models") if isinstance(payload, dict) else []
+        if not isinstance(raw_models, list):
+            return []
+        parsed: list[dict[str, Any]] = []
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            slug = str(item.get("slug") or item.get("id") or "").strip()
+            if not slug:
+                continue
+            if item.get("supported_in_api") is False or item.get("visibility") == "hide":
+                continue
+            parsed.append(
+                {
+                    "slug": slug,
+                    "use_responses_lite": bool(item.get("use_responses_lite", False)),
+                }
+            )
+        if parsed:
+            _MODELS_CACHE[cache_key] = (time.time(), parsed)
+        return parsed
+    except Exception:
+        return []
+
+
+def list_codex_models() -> list[str]:
+    """Return available Codex model slugs for the logged-in ChatGPT account."""
+    try:
+        creds = _ensure_fresh_token()
+    except Exception:
+        return list(CODEX_FALLBACK_MODELS)
+    catalog = _fetch_codex_model_catalog(creds)
+    if catalog:
+        return [m["slug"] for m in catalog]
+    return list(CODEX_FALLBACK_MODELS)
 
 
 def _extract_codex_error_detail(resp: httpx.Response) -> str:
@@ -333,47 +416,68 @@ def _extract_codex_error_detail(resp: httpx.Response) -> str:
 def call_codex_responses(prompt: str, model: str = "gpt-5.3-codex") -> str:
     """Call ChatGPT Codex backend using the user's OAuth subscription token."""
     creds = _ensure_fresh_token()
-    headers = {
-        "Authorization": f"Bearer {creds['access_token']}",
-        "Content-Type": "application/json",
-        "Accept": "text/event-stream",
-        "OpenAI-Beta": "responses=experimental",
-        "originator": "codex_cli_rs",
-        "User-Agent": "codex_cli_rs/0.1.0",
-    }
-    if creds.get("account_id"):
-        headers["ChatGPT-Account-Id"] = creds["account_id"]
+    catalog = _fetch_codex_model_catalog(creds)
+    lite_map = {m["slug"]: bool(m.get("use_responses_lite")) for m in catalog}
+    catalog_slugs = [m["slug"] for m in catalog]
 
     primary = _normalize_codex_model(model)
-    candidates = [primary] + [m for m in CODEX_FALLBACK_MODELS if m != primary]
-    last_error = ""
+    candidates: list[str] = []
+    for m in [primary, *catalog_slugs, *CODEX_FALLBACK_MODELS]:
+        if m and m not in candidates:
+            candidates.append(m)
 
-    for idx, candidate_model in enumerate(candidates):
-        payload = {
-            "model": candidate_model,
-            "instructions": "You are a precise JSON generator. Return only valid JSON without extra commentary.",
-            "input": [
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": prompt}],
-                }
-            ],
-            "store": False,
-            "stream": True,
-        }
+    instructions_text = "You are a precise JSON generator. Return only valid JSON without extra commentary."
+    errors: list[str] = []
+
+    for candidate_model in candidates:
+        use_lite = lite_map.get(candidate_model, False) or candidate_model.endswith(("-sol", "-luna", "-terra"))
+        headers = _codex_headers(creds, lite=use_lite)
+        if use_lite:
+            payload: dict[str, Any] = {
+                "model": candidate_model,
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{"type": "input_text", "text": instructions_text}],
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": prompt}],
+                    },
+                ],
+                "parallel_tool_calls": False,
+                "store": False,
+                "stream": True,
+            }
+        else:
+            payload = {
+                "model": candidate_model,
+                "instructions": instructions_text,
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": prompt}],
+                    }
+                ],
+                "store": False,
+                "stream": True,
+            }
 
         chunks: list[str] = []
         with httpx.stream("POST", CODEX_ENDPOINT, headers=headers, json=payload, timeout=90) as resp:
             if resp.status_code >= 400:
                 detail = _extract_codex_error_detail(resp)
-                last_error = f"HTTP {resp.status_code} ({candidate_model}): {detail}"
-                is_model_err = resp.status_code == 400 and (
-                    "not supported" in detail.lower() or "model" in detail.lower()
+                errors.append(f"{candidate_model}: HTTP {resp.status_code} {detail}")
+                low = detail.lower()
+                is_recoverable = resp.status_code in (400, 404) and (
+                    "not supported" in low or "model" in low or "not found" in low
                 )
-                if is_model_err and idx < len(candidates) - 1:
+                if is_recoverable:
                     continue
-                raise RuntimeError(last_error)
+                raise RuntimeError("；".join(errors))
 
             for raw_line in resp.iter_lines():
                 if not raw_line or not raw_line.startswith("data:"):
@@ -388,8 +492,12 @@ def call_codex_responses(prompt: str, model: str = "gpt-5.3-codex") -> str:
                 ev_type = ev.get("type", "")
                 if ev_type == "response.output_text.delta":
                     chunks.append(ev.get("delta", ""))
+                elif ev_type == "response.output_item.done" and not chunks:
+                    item = ev.get("item", {})
+                    for content in item.get("content", []):
+                        if content.get("text"):
+                            chunks.append(content["text"])
                 elif ev_type == "response.completed" and not chunks:
-                    # Fallback extraction from completed response object
                     for item in ev.get("response", {}).get("output", []):
                         for content in item.get("content", []):
                             if content.get("text"):
@@ -397,4 +505,4 @@ def call_codex_responses(prompt: str, model: str = "gpt-5.3-codex") -> str:
 
         return "".join(chunks).strip()
 
-    raise RuntimeError(last_error or "ChatGPT OAuth Codex request failed")
+    raise RuntimeError("；".join(errors) if errors else "ChatGPT OAuth Codex request failed")

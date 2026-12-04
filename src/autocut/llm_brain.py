@@ -69,6 +69,21 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return json.loads(m.group(0))
 
 
+def _unwrap_agy_output(raw: str) -> str:
+    text = raw.strip()
+    if text.startswith("{"):
+        try:
+            env_obj = json.loads(text)
+            if isinstance(env_obj, dict):
+                for key in ("response", "result", "text", "output", "message"):
+                    val = env_obj.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        except Exception:
+            pass
+    return text
+
+
 def _call_antigravity_cli(prompt: str, model: str = "") -> tuple[dict[str, Any], str]:
     agy_bin = find_antigravity_cli()
     if not agy_bin:
@@ -76,27 +91,44 @@ def _call_antigravity_cli(prompt: str, model: str = "") -> tuple[dict[str, Any],
     import tempfile
 
     arg_prompt = " ".join(prompt.splitlines()) if agy_bin.lower().endswith((".cmd", ".bat")) else prompt
-    cmd = [agy_bin, "-p", arg_prompt]
-    if model:
-        cmd.extend(["--model", model])
-    safe_cwd = str(Path.home() if Path.home().exists() else tempfile.gettempdir())
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    res = subprocess.run(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        cwd=safe_cwd,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=creationflags,
-    )
-    if res.returncode != 0:
-        err = (res.stderr or res.stdout or "").strip()
-        raise RuntimeError(f"agy 执行失败 (code={res.returncode}): {err[:240]}")
-    raw = res.stdout.strip()
-    return _extract_json_object(raw), raw
+    env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+
+    with tempfile.TemporaryDirectory(prefix="autocut_agy_") as empty_cwd:
+        base_cmd = [agy_bin, "-p", arg_prompt]
+        if model:
+            base_cmd.extend(["--model", model])
+
+        # Try headless plan + json mode first so agy never scans user home or waits on tool approvals
+        cmd_variants = [
+            [*base_cmd, "--mode", "plan", "--output-format", "json"],
+            base_cmd,
+        ]
+        last_err = ""
+        for idx, cmd in enumerate(cmd_variants):
+            res = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                cwd=empty_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+            )
+            if res.returncode == 0:
+                raw = _unwrap_agy_output(res.stdout)
+                return _extract_json_object(raw), raw
+            err = (res.stderr or res.stdout or "").strip()
+            last_err = f"agy 执行失败 (code={res.returncode}): {err[:240]}"
+            flag_unsupported = any(tok in err.lower() for tok in ("unknown flag", "not defined", "invalid argument", "unrecognized"))
+            if idx == 0 and flag_unsupported:
+                continue
+            raise RuntimeError(last_err)
+
+        raise RuntimeError(last_err or "agy 执行失败")
 
 
 def call_json_brain(
