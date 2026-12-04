@@ -106,5 +106,30 @@ def test_ui_server_endpoints():
     r_settings = client.get("/api/settings")
     assert r_settings.status_code == 200
     assert "mcp_config" in r_settings.json()
+    assert "mcp_clients" in r_settings.json()
+
+
+def test_mcp_install_writes_json_and_toml(monkeypatch, tmp_path):
+    import json
+    from fastapi.testclient import TestClient
+    import autocut.ui_server as ui
+
+    json_cfg = tmp_path / "claude_desktop_config.json"
+    toml_cfg = tmp_path / "config.toml"
+    monkeypatch.setattr(
+        ui,
+        "_mcp_client_targets",
+        lambda: {
+            "claude_desktop": {"label": "Claude Desktop", "path": json_cfg, "format": "json"},
+            "codex": {"label": "Codex CLI", "path": toml_cfg, "format": "toml"},
+        },
+    )
+    client = TestClient(ui.app)
+    resp = client.post("/api/mcp/install", json={"clients": ["claude_desktop", "codex"]})
+    assert resp.status_code == 200
+    assert len(resp.json()["installed"]) == 2
+    assert "autocut" in json.loads(json_cfg.read_text())["mcpServers"]
+    assert "[mcp_servers.autocut]" in toml_cfg.read_text()
+
 
 

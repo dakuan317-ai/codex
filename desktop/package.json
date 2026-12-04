@@ -1,6 +1,6 @@
 {
   "name": "autocut-desktop",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "AutoCut Studio - Windows Desktop App for Automated Talking-Head Video Editing",
   "main": "dist/main.js",
   "scripts": {

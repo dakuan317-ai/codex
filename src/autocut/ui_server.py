@@ -128,6 +128,32 @@ def health() -> dict[str, Any]:
     }
 
 
+def _get_mcp_entry() -> dict[str, Any]:
+    import sys
+    if getattr(sys, "frozen", False):
+        return {"command": sys.executable, "args": ["--mcp"]}
+    mcp_cmd = shutil.which("autocut-mcp") or "autocut-mcp"
+    return {"command": mcp_cmd, "args": []}
+
+
+def _mcp_client_targets() -> dict[str, dict[str, Any]]:
+    home = Path.home()
+    if os.name == "nt":
+        appdata = Path(os.getenv("APPDATA") or (home / "AppData" / "Roaming"))
+        claude_desktop_cfg = appdata / "Claude" / "claude_desktop_config.json"
+    elif os.uname().sysname == "Darwin":
+        claude_desktop_cfg = home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    else:
+        claude_desktop_cfg = home / ".config" / "Claude" / "claude_desktop_config.json"
+
+    return {
+        "claude_desktop": {"label": "Claude Desktop", "path": claude_desktop_cfg, "format": "json"},
+        "cursor": {"label": "Cursor", "path": home / ".cursor" / "mcp.json", "format": "json"},
+        "claude_code": {"label": "Claude Code", "path": home / ".claude.json", "format": "json"},
+        "codex": {"label": "Codex CLI", "path": home / ".codex" / "config.toml", "format": "toml"},
+    }
+
+
 @app.get("/api/settings")
 def get_settings() -> dict[str, Any]:
     load_config()
@@ -142,15 +168,66 @@ def get_settings() -> dict[str, Any]:
             masked[k] = val[:4] + "..." + val[-4:]
         else:
             masked[k] = "****"
-    mcp_cmd = shutil.which("autocut-mcp") or "autocut-mcp"
+
+    entry = _get_mcp_entry()
+    targets = _mcp_client_targets()
+    clients = [
+        {
+            "id": cid,
+            "label": info["label"],
+            "path": str(info["path"]),
+            "exists": info["path"].parent.exists(),
+        }
+        for cid, info in targets.items()
+    ]
     return {
         "values": masked,
-        "mcp_config": {
-            "mcpServers": {
-                "autocut": {"command": mcp_cmd, "args": []}
-            }
-        },
+        "mcp_config": {"mcpServers": {"autocut": entry}},
+        "mcp_clients": clients,
+        "claude_cli": bool(shutil.which("claude.cmd") or shutil.which("claude")),
     }
+
+
+class McpInstallRequest(BaseModel):
+    clients: list[str]
+
+
+@app.post("/api/mcp/install")
+def install_mcp_clients(req: McpInstallRequest) -> dict[str, Any]:
+    entry = _get_mcp_entry()
+    targets = _mcp_client_targets()
+    results: list[dict[str, str]] = []
+
+    for cid in req.clients:
+        info = targets.get(cid)
+        if not info:
+            continue
+        cfg_path: Path = info["path"]
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        if info["format"] == "json":
+            data: dict[str, Any] = {}
+            if cfg_path.exists():
+                try:
+                    data = json.loads(cfg_path.read_text(encoding="utf-8") or "{}")
+                except Exception:
+                    data = {}
+            servers = data.setdefault("mcpServers", {})
+            servers["autocut"] = entry
+            cfg_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        else:
+            # TOML format for Codex (~/.codex/config.toml)
+            import re
+            existing = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
+            # Remove existing [mcp_servers.autocut] block if present
+            cleaned = re.sub(r"(?ms)^\[mcp_servers\.autocut\]\s*\n.*?(?=^\[|\Z)", "", existing).rstrip()
+            cmd_escaped = entry["command"].replace("\\", "\\\\")
+            args_toml = json.dumps(entry["args"])
+            block = f'\n\n[mcp_servers.autocut]\ncommand = "{cmd_escaped}"\nargs = {args_toml}\n'
+            cfg_path.write_text((cleaned + block).lstrip("\n"), encoding="utf-8")
+
+        results.append({"id": cid, "label": info["label"], "path": str(cfg_path)})
+
+    return {"installed": results}
 
 
 @app.post("/api/settings")

@@ -147,6 +147,19 @@ def _direct_via_llm(edl: EDL, cfg: dict[str, Any], aspect: str) -> dict[str, Any
                 messages=[{"role": "user", "content": prompt}],
             )
             return json.loads(resp.choices[0].message.content or "{}")
+
+        if provider in ("auto", "claude_cli"):
+            import shutil, subprocess
+            claude_bin = shutil.which("claude.cmd") or shutil.which("claude")
+            if claude_bin:
+                res = subprocess.run(
+                    [claude_bin, "-p", prompt, "--output-format", "text"],
+                    capture_output=True, text=True, timeout=90, encoding="utf-8", errors="replace",
+                )
+                if res.returncode == 0:
+                    m = re.search(r"\{.*\}", res.stdout, re.S)
+                    if m:
+                        return json.loads(m.group(0))
     except Exception:
         return None
     return None

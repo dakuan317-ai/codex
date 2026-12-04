@@ -197,14 +197,27 @@
   </main>
 
   <dialog id="settingsDialog">
-    <h2 style="margin-bottom:8px">API 密钥与 MCP 接入</h2>
-    <p style="font-size:12px;color:var(--muted);margin-top:0">留空也可使用本地规则与免费配音；填入 Claude / OpenAI / HeyGen / Pexels 密钥会自动开启对应增强能力。</p>
-    <div id="settingsFields"></div>
-    <label>MCP Server 配置（接 Claude Desktop / Cursor / Codex，免额外买 API）</label>
+    <h2 style="margin-bottom:8px">API 密钥与 MCP 自动接入</h2>
+    <p style="font-size:12px;color:var(--muted);margin-top:0">
+      不想买 API Key？在下方勾选你的桌面 AI 客户端（登录后），点「一键写入 MCP 配置」即可直接用订阅额度充当剪辑导演。
+    </p>
+    <div style="background:var(--panel-2);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:14px">
+      <div style="font-size:13px;font-weight:700;margin-bottom:8px;color:var(--accent)">一键配置到本机 AI 客户端（需重启对应客户端生效）</div>
+      <div id="mcpClientChecks" class="checks" style="margin-top:0;margin-bottom:10px"></div>
+      <div class="row">
+        <button class="btn btn-primary" style="margin-top:0;flex:1" onclick="installMcpClients()">一键写入 MCP 配置</button>
+        <button class="btn btn-secondary" onclick="copyMcpJson()">复制 JSON</button>
+      </div>
+      <div id="mcpInstallMsg" style="font-size:12px;color:var(--ok);margin-top:8px"></div>
+    </div>
     <pre id="mcpSnippet"></pre>
+    <details style="margin-top:12px">
+      <summary style="cursor:pointer;font-size:13px;color:var(--muted)">高级：填写付费 API 密钥（可选，用于无人值守/数字人/Pexels）</summary>
+      <div id="settingsFields"></div>
+    </details>
     <div class="row" style="margin-top:14px;justify-content:flex-end">
-      <button class="btn btn-secondary" onclick="document.getElementById('settingsDialog').close()">取消</button>
-      <button class="btn btn-primary" style="width:auto;margin-top:0" onclick="saveSettings()">保存配置</button>
+      <button class="btn btn-secondary" onclick="document.getElementById('settingsDialog').close()">关闭</button>
+      <button class="btn btn-primary" style="width:auto;margin-top:0" onclick="saveSettings()">保存 API 密钥</button>
     </div>
   </dialog>
 
@@ -424,8 +437,37 @@
         <label>${k}</label>
         <input type="${k.includes("KEY") ? "password" : "text"}" class="env-input" data-key="${k}" value="${v}" placeholder="未配置" />
       `).join("");
+      const clientBox = document.getElementById("mcpClientChecks");
+      clientBox.innerHTML = (data.mcp_clients || []).map(c => `
+        <label title="${c.path}">
+          <input type="checkbox" class="mcp-chk" value="${c.id}" ${c.exists ? "checked" : ""} />
+          ${c.label}${c.exists ? " (已检测到)" : ""}
+        </label>
+      `).join("");
+      document.getElementById("mcpInstallMsg").textContent = data.claude_cli ? "已检测到本机 Claude CLI，可自动调用。" : "";
       document.getElementById("mcpSnippet").textContent = JSON.stringify(data.mcp_config, null, 2);
       document.getElementById("settingsDialog").showModal();
+    }
+
+    async function installMcpClients() {
+      const clients = [...document.querySelectorAll(".mcp-chk:checked")].map(el => el.value);
+      if (!clients.length) {
+        document.getElementById("mcpInstallMsg").textContent = "请至少勾选一个客户端";
+        return;
+      }
+      const res = await fetch("/api/mcp/install", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ clients }),
+      }).then(r => r.json());
+      const list = (res.installed || []).map(x => `${x.label} (${x.path})`).join("；");
+      document.getElementById("mcpInstallMsg").textContent = "已写入：" + list + "。请重启对应客户端后登录使用。";
+    }
+
+    async function copyMcpJson() {
+      const txt = document.getElementById("mcpSnippet").textContent;
+      await navigator.clipboard.writeText(txt);
+      document.getElementById("mcpInstallMsg").textContent = "已复制到剪贴板";
     }
 
     async function saveSettings() {
