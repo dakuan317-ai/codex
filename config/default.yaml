@@ -80,9 +80,10 @@ sfx:
   ducking_db: -14.0
 
 director:
-  provider: "auto"        # auto (OpenAI/Anthropic/Rules) | openai | anthropic | rules
+  provider: "auto"        # auto (Antigravity -> ChatGPT OAuth -> OpenAI API -> Rules) | antigravity | chatgpt_oauth | openai_api | rules
+  antigravity_model: ""   # 留空使用本机 Antigravity (agy) 默认模型，或填 gemini-3.8-flash-high 等
+  codex_model: "gpt-5.2-codex"
   openai_model: "gpt-4o-mini"
-  anthropic_model: "claude-3-5-sonnet-latest"
   bilingual_subtitles: true
   max_scene_duration_sec: 4.5
   opener_title_delay_sec: 0.5

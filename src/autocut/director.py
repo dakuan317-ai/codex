@@ -12,7 +12,8 @@ from typing import Any
 
 from .broll import fetch_broll_clip
 from .config import load_director_skill
-from .schema import Chapter, EDL, SceneBlock, Storyboard, SubtitleCue, ThemeSpec
+from .llm_brain import call_json_brain
+from .schema import Chapter, EDL, ModelCallTrace, SceneBlock, Storyboard, SubtitleCue, ThemeSpec
 
 
 def _extract_highlights(zh: str) -> list[str]:
@@ -114,55 +115,10 @@ def _build_llm_prompt(edl: EDL, skill_text: str, aspect: str) -> str:
 """
 
 
-def _direct_via_llm(edl: EDL, cfg: dict[str, Any], aspect: str) -> dict[str, Any] | None:
+def _direct_via_llm(edl: EDL, cfg: dict[str, Any], aspect: str) -> tuple[dict[str, Any] | None, ModelCallTrace]:
     skill = load_director_skill()
     prompt = _build_llm_prompt(edl, skill, aspect)
-    dir_cfg = cfg.get("director", {})
-    provider = dir_cfg.get("provider", "auto")
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-
-    try:
-        if provider in ("auto", "anthropic") and anthropic_key:
-            import anthropic
-            client = anthropic.Anthropic(api_key=anthropic_key)
-            resp = client.messages.create(
-                model=dir_cfg.get("anthropic_model", "claude-3-5-sonnet-latest"),
-                max_tokens=4096,
-                temperature=0.3,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            txt = resp.content[0].text
-            m = re.search(r"\{.*\}", txt, re.S)
-            if m:
-                return json.loads(m.group(0))
-
-        if provider in ("auto", "openai") and openai_key:
-            from openai import OpenAI
-            client = OpenAI(api_key=openai_key, base_url=os.getenv("OPENAI_BASE_URL") or None)
-            resp = client.chat.completions.create(
-                model=dir_cfg.get("openai_model", "gpt-4o-mini"),
-                temperature=0.3,
-                response_format={"type": "json_object"},
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return json.loads(resp.choices[0].message.content or "{}")
-
-        if provider in ("auto", "claude_cli"):
-            import shutil, subprocess
-            claude_bin = shutil.which("claude.cmd") or shutil.which("claude")
-            if claude_bin:
-                res = subprocess.run(
-                    [claude_bin, "-p", prompt, "--output-format", "text"],
-                    capture_output=True, text=True, timeout=90, encoding="utf-8", errors="replace",
-                )
-                if res.returncode == 0:
-                    m = re.search(r"\{.*\}", res.stdout, re.S)
-                    if m:
-                        return json.loads(m.group(0))
-    except Exception:
-        return None
-    return None
+    return call_json_brain(stage=f"AI 导演编排 ({aspect})", prompt=prompt, cfg=cfg)
 
 
 def _direct_via_rules(edl: EDL, title_hint: str) -> dict[str, Any]:
@@ -345,9 +301,11 @@ def create_storyboard(
         dim = video_cfg.get("landscape", {"width": 1920, "height": 1080})
         orientation = "landscape"
 
-    plan = _direct_via_llm(edl, cfg, aspect)
+    plan, dir_trace = _direct_via_llm(edl, cfg, aspect)
     if not plan or not plan.get("scenes"):
         plan = _direct_via_rules(edl, title_hint)
+
+    all_traces = list(edl.model_calls) + ([dir_trace] if dir_trace else [])
 
     theme_cfg = cfg.get("theme", {})
     proj_cfg = cfg.get("project", {})
@@ -394,4 +352,5 @@ def create_storyboard(
         chapters=chapters,
         scenes=scenes,
         subtitles=subtitles,
+        model_calls=all_traces,
     )

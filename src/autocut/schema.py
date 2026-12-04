@@ -33,6 +33,17 @@ class EditSegment(BaseModel):
     words: list[WordTimestamp] = Field(default_factory=list)
 
 
+class ModelCallTrace(BaseModel):
+    stage: str
+    provider: str
+    model: str
+    status: str  # success | fallback | error
+    duration_ms: int = 0
+    prompt_chars: int = 0
+    response_preview: str = ""
+    error: str = ""
+
+
 class EDL(BaseModel):
     source_video: str
     clean_video: str = ""
@@ -46,6 +57,7 @@ class EDL(BaseModel):
     is_digital_human: bool = False
     has_alpha: bool = False
     segments: list[EditSegment] = Field(default_factory=list)
+    model_calls: list[ModelCallTrace] = Field(default_factory=list)
 
 
 class Chapter(BaseModel):
@@ -120,3 +132,4 @@ class Storyboard(BaseModel):
     chapters: list[Chapter] = Field(default_factory=list)
     scenes: list[SceneBlock] = Field(default_factory=list)
     subtitles: list[SubtitleCue] = Field(default_factory=list)
+    model_calls: list[ModelCallTrace] = Field(default_factory=list)

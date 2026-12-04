@@ -114,22 +114,57 @@ def test_mcp_install_writes_json_and_toml(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
     import autocut.ui_server as ui
 
-    json_cfg = tmp_path / "claude_desktop_config.json"
+    agy_cfg = tmp_path / "mcp_config.json"
     toml_cfg = tmp_path / "config.toml"
     monkeypatch.setattr(
         ui,
         "_mcp_client_targets",
         lambda: {
-            "claude_desktop": {"label": "Claude Desktop", "path": json_cfg, "format": "json"},
+            "antigravity": {"label": "Antigravity", "path": agy_cfg, "format": "json"},
             "codex": {"label": "Codex CLI", "path": toml_cfg, "format": "toml"},
         },
     )
     client = TestClient(ui.app)
-    resp = client.post("/api/mcp/install", json={"clients": ["claude_desktop", "codex"]})
+    resp = client.post("/api/mcp/install", json={"clients": ["antigravity", "codex"]})
     assert resp.status_code == 200
     assert len(resp.json()["installed"]) == 2
-    assert "autocut" in json.loads(json_cfg.read_text())["mcpServers"]
+    assert "autocut" in json.loads(agy_cfg.read_text())["mcpServers"]
     assert "[mcp_servers.autocut]" in toml_cfg.read_text()
+
+
+def test_llm_brain_trace_and_auth_endpoints(monkeypatch, tmp_path):
+    import json
+    from fastapi.testclient import TestClient
+    from autocut.llm_brain import call_json_brain
+    from autocut.codex_oauth import import_local_codex_cli, get_codex_status, logout_codex
+    import autocut.ui_server as ui
+
+    # Test rules fallback trace
+    cfg = load_config()
+    cfg["director"]["provider"] = "rules"
+    parsed, trace = call_json_brain(stage="测试阶段", prompt="hello", cfg=cfg)
+    assert parsed is None
+    assert trace.provider == "rules_fallback"
+    assert trace.status == "fallback"
+
+    # Test Codex CLI auth import + status
+    fake_codex = tmp_path / "codex_auth.json"
+    fake_store = tmp_path / "stored_auth.json"
+    fake_codex.write_text(json.dumps({"tokens": {"access_token": "tok_123", "refresh_token": "ref_456"}}))
+    monkeypatch.setattr("autocut.codex_oauth._local_codex_cli_path", lambda: fake_codex)
+    monkeypatch.setattr("autocut.codex_oauth._auth_store_path", lambda: fake_store)
+
+    st = import_local_codex_cli()
+    assert st["logged_in"] is True
+    logout_codex()
+    assert get_codex_status()["logged_in"] is False
+
+    # Test /api/auth/status
+    client = TestClient(ui.app)
+    r_auth = client.get("/api/auth/status")
+    assert r_auth.status_code == 200
+    assert "brains" in r_auth.json()
+
 
 
 

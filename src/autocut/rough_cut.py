@@ -16,17 +16,18 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from .schema import EDL, EditSegment, TranscriptSegment, WordTimestamp
+from .llm_brain import call_json_brain
+from .schema import EDL, EditSegment, ModelCallTrace, TranscriptSegment, WordTimestamp
 
 
 def _strip_punct(text: str) -> str:
     return re.sub(r"[\s，。！？、,.!?:;\"'“”‘’（）()]+", "", text).lower()
 
 
-def _detect_retakes_llm(segments: list[EditSegment], cfg: dict[str, Any]) -> set[int]:
-    """Identify false starts / repeated retakes using OpenAI/Anthropic if key is configured."""
+def _detect_retakes_llm(segments: list[EditSegment], cfg: dict[str, Any]) -> tuple[set[int], ModelCallTrace | None]:
+    """Identify false starts / repeated retakes using unified LLM brain (Antigravity / ChatGPT OAuth / API)."""
     if len(segments) < 2:
-        return set()
+        return set(), None
 
     lines = [f"[{s.id}] ({s.src_start:.2f}-{s.src_end:.2f}s): {s.text}" for s in segments]
     prompt = (
@@ -37,40 +38,11 @@ def _detect_retakes_llm(segments: list[EditSegment], cfg: dict[str, Any]) -> set
         + "\n".join(lines)
     )
 
-    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
-    anthropic_key = os.getenv("ANTHROPIC_API_KEY", "").strip()
-    dir_cfg = cfg.get("director", {})
+    data, trace = call_json_brain(stage="口误重录判重 (Retake Detection)", prompt=prompt, cfg=cfg)
+    if data and isinstance(data.get("drop_ids"), list):
+        return {int(i) for i in data.get("drop_ids", [])}, trace
 
-    try:
-        if openai_key:
-            from openai import OpenAI
-            client = OpenAI(api_key=openai_key, base_url=os.getenv("OPENAI_BASE_URL") or None)
-            resp = client.chat.completions.create(
-                model=dir_cfg.get("openai_model", "gpt-4o-mini"),
-                temperature=0.0,
-                response_format={"type": "json_object"},
-                messages=[{"role": "user", "content": prompt}],
-            )
-            data = json.loads(resp.choices[0].message.content or "{}")
-            return {int(i) for i in data.get("drop_ids", [])}
-        if anthropic_key:
-            import anthropic
-            client = anthropic.Anthropic(api_key=anthropic_key)
-            resp = client.messages.create(
-                model=dir_cfg.get("anthropic_model", "claude-3-5-sonnet-latest"),
-                max_tokens=512,
-                temperature=0.0,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            text = resp.content[0].text
-            m = re.search(r"\{.*\}", text, re.S)
-            if m:
-                data = json.loads(m.group(0))
-                return {int(i) for i in data.get("drop_ids", [])}
-    except Exception:
-        pass
-
-    return _detect_retakes_heuristic(segments)
+    return _detect_retakes_heuristic(segments), trace
 
 
 def _detect_retakes_heuristic(segments: list[EditSegment]) -> set[int]:
@@ -141,9 +113,12 @@ def build_edl(
         )
 
     # Retake detection on kept segments
+    traces: list[ModelCallTrace] = []
     if enabled and rc_cfg.get("dedupe_retakes", True):
         kept = [s for s in edit_segments if s.keep]
-        drop_ids = _detect_retakes_llm(kept, cfg)
+        drop_ids, retake_trace = _detect_retakes_llm(kept, cfg)
+        if retake_trace:
+            traces.append(retake_trace)
         for s in edit_segments:
             if s.id in drop_ids:
                 s.keep = False
@@ -203,6 +178,7 @@ def build_edl(
         has_alpha=has_alpha,
         alpha_video=alpha_video,
         segments=edit_segments,
+        model_calls=traces,
     )
 
 
