@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -64,7 +65,19 @@ from .visual_qa import audit_video_keyframes
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VIDEOLAB_ROOT = Path(os.getenv("VIDEOLAB_WORKSPACE", str(REPO_ROOT / "output" / "videolab_workspace"))).resolve()
 VIDEOLAB_ROOT.mkdir(parents=True, exist_ok=True)
-UI_DIST_DIR = Path(__file__).resolve().parent / "ui_dist"
+def _resolve_ui_dist_dir() -> Path:
+    local_dir = Path(__file__).resolve().parent / "ui_dist"
+    if (local_dir / "index.html").exists():
+        return local_dir
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "videolab" / "ui_dist"
+        if (bundled / "index.html").exists():
+            return bundled
+    return local_dir
+
+
+UI_DIST_DIR = _resolve_ui_dist_dir()
 
 engine = MultiTrackEngine(VIDEOLAB_ROOT / "projects")
 

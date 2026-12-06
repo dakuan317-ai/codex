@@ -15,6 +15,10 @@ desktop/node_modules/
 desktop/dist/
 desktop/release/
 desktop/resources/
+videolab-desktop/node_modules/
+videolab-desktop/dist/
+videolab-desktop/release/
+videolab-desktop/resources/
 /dist/
 /build/
 *.spec

@@ -194,20 +194,107 @@ def _compute_studio_src_fingerprint(studio_dir: Path) -> str:
     return h.hexdigest()
 
 
+def _resolve_node_bin() -> str | None:
+    env_node = os.getenv("VIDEOLAB_NODE_PATH", "").strip() or os.getenv("AUTOCUT_NODE_PATH", "").strip()
+    if env_node and Path(env_node).exists():
+        return env_node
+    return shutil.which("node")
+
+
+def _resolve_browser_executable(studio_dir: Path) -> str | None:
+    """Resolve browser executable for Remotion on Linux/macOS/Windows without requiring Google downloads.
+    1. Explicit VIDEOLAB_CHROMIUM_PATH / AUTOCUT_CHROMIUM_PATH override.
+    2. If Remotion's pre-bundled chrome-headless-shell is present under studio/node_modules/.remotion,
+       return None so Remotion uses its own bundled offline headless shell directly.
+    3. Otherwise probe PATH and standard Windows Chrome/Edge install paths (every Win10/11 PC has Edge).
+    """
+    explicit = os.getenv("VIDEOLAB_CHROMIUM_PATH", "").strip() or os.getenv("AUTOCUT_CHROMIUM_PATH", "").strip()
+    if explicit and Path(explicit).exists():
+        return explicit
+
+    remotion_browser_dir = studio_dir / "node_modules" / ".remotion"
+    if remotion_browser_dir.exists():
+        for exe_name in ("chrome-headless-shell.exe", "chrome-headless-shell"):
+            if any(remotion_browser_dir.rglob(exe_name)):
+                return None
+
+    for candidate in ("google-chrome", "chromium", "chrome", "msedge"):
+        found = shutil.which(candidate)
+        if found and Path(found).exists():
+            return found
+
+    if os.name == "nt":
+        win_roots = [
+            os.getenv("PROGRAMFILES", r"C:\Program Files"),
+            os.getenv("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+            os.getenv("LOCALAPPDATA", ""),
+        ]
+        rel_candidates = (
+            r"Google\Chrome\Application\chrome.exe",
+            r"Microsoft\Edge\Application\msedge.exe",
+            r"Chromium\Application\chrome.exe",
+        )
+        for root in win_roots:
+            if not root:
+                continue
+            for rel in rel_candidates:
+                p = Path(root) / rel
+                if p.exists():
+                    return str(p)
+    return None
+
+
+def _sync_prebuilt_bundle_to_writable(prebuilt: Path, writable_dir: Path) -> Path:
+    """Copy read-only pre-built Remotion bundle (e.g. under C:\\Program Files) once into writable AppData
+    so per-run public/assets/run_xxx staging never hits Windows Access Denied errors.
+    """
+    sig_parts = []
+    for rel in ("index.html", "bundle.js", "public/grain_256.png"):
+        p = prebuilt / rel
+        if p.exists():
+            st = p.stat()
+            sig_parts.append(f"{rel}:{st.st_mtime_ns}:{st.st_size}")
+    sig = hashlib.sha1("\n".join(sig_parts).encode("utf-8")).hexdigest()
+    marker = writable_dir / ".prebuilt_sig"
+    if (writable_dir / "index.html").exists() and marker.exists():
+        if marker.read_text(encoding="utf-8").strip() == sig:
+            return writable_dir
+    if writable_dir.exists():
+        shutil.rmtree(writable_dir, ignore_errors=True)
+    shutil.copytree(prebuilt, writable_dir)
+    (writable_dir / "public" / "assets").mkdir(parents=True, exist_ok=True)
+    marker.write_text(sig, encoding="utf-8")
+    return writable_dir
+
+
 def _get_or_build_studio_bundle(studio_dir: Path, base_cmd: list[str]) -> Path | None:
-    """Cache pre-built Remotion Webpack bundle keyed by studio/src/ fingerprint.
-    Eliminates ~7s repeated Webpack bundling on every render/preview while auto-invalidating on any .tsx edit.
+    """Cache pre-built Remotion Webpack bundle keyed by studio/src/ fingerprint,
+    or sync packaged read-only VIDEOLAB_STUDIO_BUNDLE into a writable AppData directory on Windows.
     """
     if os.getenv("VIDEOLAB_DISABLE_BUNDLE_CACHE", "").strip() == "1":
         return None
-    bundle_dir = studio_dir / "dist-bundle"
-    hash_file = bundle_dir / ".src_hash"
-    fp = _compute_studio_src_fingerprint(studio_dir)
 
+    env_bundle = os.getenv("VIDEOLAB_STUDIO_BUNDLE", "").strip() or os.getenv("AUTOCUT_STUDIO_BUNDLE", "").strip()
+    writable_override = os.getenv("VIDEOLAB_WRITABLE_BUNDLE_DIR", "").strip()
     with _BUNDLE_LOCK:
+        if env_bundle:
+            prebuilt = Path(env_bundle)
+            if (prebuilt / "index.html").exists():
+                if writable_override:
+                    try:
+                        return _sync_prebuilt_bundle_to_writable(prebuilt, Path(writable_override))
+                    except Exception:
+                        pass
+                return prebuilt
+
+        bundle_dir = studio_dir / "dist-bundle"
+        hash_file = bundle_dir / ".src_hash"
+        fp = _compute_studio_src_fingerprint(studio_dir)
         try:
             if (bundle_dir / "index.html").exists() and hash_file.exists():
                 if hash_file.read_text(encoding="utf-8").strip() == fp:
+                    if writable_override:
+                        return _sync_prebuilt_bundle_to_writable(bundle_dir, Path(writable_override))
                     return bundle_dir
             subprocess.run(
                 [*base_cmd, "bundle", "src/index.ts", "--out-dir", str(bundle_dir), "--bundle-cache", "--quiet"],
@@ -217,8 +304,17 @@ def _get_or_build_studio_bundle(studio_dir: Path, base_cmd: list[str]) -> Path |
             )
             if (bundle_dir / "index.html").exists():
                 hash_file.write_text(fp, encoding="utf-8")
+                if writable_override:
+                    return _sync_prebuilt_bundle_to_writable(bundle_dir, Path(writable_override))
                 return bundle_dir
         except Exception:
+            if (bundle_dir / "index.html").exists():
+                if writable_override:
+                    try:
+                        return _sync_prebuilt_bundle_to_writable(bundle_dir, Path(writable_override))
+                    except Exception:
+                        pass
+                return bundle_dir
             return None
     return None
 
@@ -338,7 +434,7 @@ def render_videolab_storyboard(
 
     # 2. Resolve cached Webpack bundle + Stage media assets into ISOLATED per-run folder
     studio_dir = _resolve_studio_dir()
-    node_bin = shutil.which("node")
+    node_bin = _resolve_node_bin()
     remotion_cli_js = studio_dir / "node_modules" / "@remotion" / "cli" / "remotion-cli.js"
     if node_bin and remotion_cli_js.exists():
         base_cmd = [node_bin, str(remotion_cli_js)]
@@ -374,12 +470,7 @@ def render_videolab_storyboard(
         audio_br = "192k" if is_master else "128k"
         x264_preset = "medium" if is_master else "veryfast"
 
-        chrome_bin = (
-            os.getenv("AUTOCUT_CHROMIUM_PATH", "").strip()
-            or shutil.which("google-chrome")
-            or shutil.which("chromium")
-            or shutil.which("chrome")
-        )
+        chrome_bin = _resolve_browser_executable(studio_dir)
 
         def _build_render_cmd(gl_mode: str, hw_accel_mode: str) -> list[str]:
             c = [
@@ -490,7 +581,7 @@ def render_videolab_still(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     studio_dir = _resolve_studio_dir()
-    node_bin = shutil.which("node")
+    node_bin = _resolve_node_bin()
     remotion_cli_js = studio_dir / "node_modules" / "@remotion" / "cli" / "remotion-cli.js"
     base_cmd = [node_bin, str(remotion_cli_js)] if (node_bin and remotion_cli_js.exists()) else [shutil.which("npx") or "npx", "remotion"]
 
@@ -520,12 +611,7 @@ def render_videolab_still(
         max_f = max(0, int(round(sb_copy.duration_sec * sb_copy.fps)) - 1)
         safe_f = max(0, min(max_f, int(frame_index)))
 
-        chrome_bin = (
-            os.getenv("AUTOCUT_CHROMIUM_PATH", "").strip()
-            or shutil.which("google-chrome")
-            or shutil.which("chromium")
-            or shutil.which("chrome")
-        )
+        chrome_bin = _resolve_browser_executable(studio_dir)
 
         def _build_still_cmd(gl_mode: str) -> list[str]:
             c = [

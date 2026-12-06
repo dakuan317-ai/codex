@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from datetime import datetime, timezone
@@ -29,7 +30,20 @@ from .settings import load_settings
 DraftStatus = Literal["draft", "approved", "tts_ready", "avatar_rendering", "avatar_ready", "nle_imported"]
 SegmentRole = Literal["hook", "pain", "insight", "proof", "cta"]
 
-VENDOR_SKILLS_DIR = Path(__file__).resolve().parent / "vendor_skills"
+
+def _resolve_vendor_skills_dir() -> Path:
+    local_dir = Path(__file__).resolve().parent / "vendor_skills"
+    if local_dir.exists():
+        return local_dir
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        bundled = Path(meipass) / "videolab" / "vendor_skills"
+        if bundled.exists():
+            return bundled
+    return local_dir
+
+
+VENDOR_SKILLS_DIR = _resolve_vendor_skills_dir()
 
 # Chinese Douyin/Xiaohongshu spoken-word compliance & AI-flavor guardrails (from huashu-proofreading)
 _BANNED_WORDS = ("绝对", "国家级", "第一名", "全网最低", "100%有效", "根治", "包治百病", "顶级唯一", "最便宜")

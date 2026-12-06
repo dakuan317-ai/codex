@@ -1,0 +1,57 @@
+name: Build VideoLab Pro Windows Installer (.exe)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to attach the .exe to"
+        required: false
+        default: "videolab-v1.0.0"
+  push:
+    tags:
+      - "videolab-v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-videolab-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build VideoLab Pro Windows Installer (.exe)
+        shell: powershell
+        run: ./videolab-desktop/scripts/build_win.ps1
+
+      - name: Upload Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoLab-Pro-Windows-Installer
+          path: videolab-desktop/release/*.exe
+
+      - name: Publish to GitHub Release (1-Click Direct .exe Download)
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event.inputs.release_tag || github.ref_name || 'videolab-v1.0.0' }}
+        run: |
+          $tag = $env:TAG_NAME
+          if (-not $tag -or $tag -eq "main") { $tag = "videolab-v1.0.0" }
+          $exe = (Get-ChildItem "videolab-desktop\release\*.exe" | Select-Object -First 1).FullName
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $exe --title "VideoLab Pro $tag (Windows .exe)" --notes "Standalone Windows x64 installer bundling VideoLab Pro AI Workbench, FFmpeg, Node.js, and Remotion Studio with automatic GTX 1660 Ti / NVIDIA GPU hardware acceleration."
+          } else {
+            gh release upload $tag $exe --clobber
+          }
