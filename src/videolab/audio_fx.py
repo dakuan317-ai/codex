@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 import wave
 from pathlib import Path
@@ -396,13 +397,27 @@ def mix_events_audio(
     else:
         mix_labels.append("[voice]")
 
-    sfx_gain = max(0.05, min(1.5, float(sfx_volume)))
+    # Allow real recorded studio Foley WAV/MP3 overrides from VIDEOLAB_SFX_DIR or <workspace>/custom_sfx/
+    custom_sfx_dirs: list[Path] = []
+    env_sfx = os.getenv("VIDEOLAB_SFX_DIR", "").strip()
+    if env_sfx:
+        custom_sfx_dirs.append(Path(env_sfx))
+    ws_env = os.getenv("VIDEOLAB_WORKSPACE", "").strip()
+    if ws_env:
+        custom_sfx_dirs.append(Path(ws_env) / "custom_sfx")
+    for cdir in custom_sfx_dirs:
+        if cdir.exists():
+            for ext in (".wav", ".mp3", ".flac", ".m4a"):
+                for fp in cdir.glob(f"*{ext}"):
+                    sfx_bank[fp.stem.lower()] = fp
+
+    sfx_gain = max(0.05, min(1.2, float(sfx_volume) * 0.62))
     for i, (t_sec, kind) in enumerate(valid_events):
         inputs.extend(["-i", str(sfx_bank[kind])])
         delay_ms = max(0, int(round(t_sec * 1000)))
         lbl = f"[sx{i}]"
         filter_parts.append(
-            f"[{idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={sfx_gain:.3f},adelay={delay_ms}|{delay_ms}{lbl}"
+            f"[{idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=45,lowpass=f=6800,volume={sfx_gain:.3f},adelay={delay_ms}|{delay_ms}{lbl}"
         )
         mix_labels.append(lbl)
         idx += 1

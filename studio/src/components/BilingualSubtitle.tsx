@@ -3,13 +3,37 @@ import { AbsoluteFill, interpolate, spring, useCurrentFrame, useVideoConfig } fr
 import { FONT_STACK } from "../theme";
 import { SubtitleCue, SubtitleWord, ThemeSpec } from "../types";
 
-/** Split Chinese/English subtitle into natural 2-4 char kinetic tokens when word timestamps aren't supplied. */
+/** Group single-char Whisper Chinese tokens into natural 2-4 char reading phrases (eliminates letter-by-letter jitter). */
 const synthesizeWordTokens = (cue: SubtitleCue): SubtitleWord[] => {
-  if (cue.words && cue.words.length > 0) return cue.words;
+  if (cue.words && cue.words.length > 0) {
+    const grouped: SubtitleWord[] = [];
+    for (const raw of cue.words) {
+      const w = (raw.word || "").trim();
+      if (!w) continue;
+      const isPunct = /^[，。！？、；：,.!?;:·]$/.test(w);
+      const isSingleZh = w.length === 1 && /[\u4e00-\u9fff]/.test(w);
+      const prev = grouped[grouped.length - 1];
+      if (prev && isPunct) {
+        prev.word += w;
+        prev.end = Math.max(prev.end, raw.end);
+      } else if (
+        prev &&
+        isSingleZh &&
+        /^[\u4e00-\u9fff]+$/.test(prev.word) &&
+        prev.word.length < 3 &&
+        raw.start - prev.end < 0.22
+      ) {
+        prev.word += w;
+        prev.end = Math.max(prev.end, raw.end);
+      } else {
+        grouped.push({ word: w, start: raw.start, end: raw.end });
+      }
+    }
+    if (grouped.length > 0) return grouped;
+  }
   const text = (cue.zh || "").trim();
   if (!text) return [];
   const rawTokens = text.match(/[A-Za-z0-9]+(?:[.%+-][A-Za-z0-9]+)*|[\u4e00-\u9fff]{1,3}|[^\s]/g) || [text];
-  // Merge single punctuation onto preceding token so punctuation doesn't pop alone
   const merged: string[] = [];
   for (const tk of rawTokens) {
     if (merged.length > 0 && /^[，。！？、；：,.!?;:·]$/.test(tk)) {

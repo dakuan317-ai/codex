@@ -115,6 +115,11 @@ export interface PlanningRow {
   component_type: string;
   texture: MotionTexture;
   speaker_layout: string;
+  speaker_x?: number;
+  speaker_y?: number;
+  speaker_scale?: number;
+  speaker_shape?: "full" | "rounded" | "circle" | "cutout";
+  speaker_outline?: boolean;
   title: string;
   subtitle: string;
   visual_action: string;

@@ -24,12 +24,15 @@ def _bootstrap_packaged_env() -> None:
         node_dir = res_dir / "node"
         studio_dir = res_dir / "studio"
         bundle_dir = studio_dir / "dist-bundle"
+        rvm_model = res_dir / "models" / "rvm_mobilenetv3_fp32.onnx"
 
         if studio_dir.exists():
             os.environ.setdefault("VIDEOLAB_STUDIO_DIR", str(studio_dir))
             os.environ.setdefault("AUTOCUT_STUDIO_DIR", str(studio_dir))
         if bundle_dir.exists():
             os.environ.setdefault("VIDEOLAB_STUDIO_BUNDLE", str(bundle_dir))
+        if rvm_model.exists():
+            os.environ.setdefault("VIDEOLAB_MATTING_ONNX", str(rvm_model))
         if (node_dir / "node.exe").exists():
             os.environ.setdefault("VIDEOLAB_NODE_PATH", str(node_dir / "node.exe"))
         elif (node_dir / "node").exists():

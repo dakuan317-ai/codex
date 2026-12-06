@@ -372,9 +372,38 @@ def _resolve_cloud_provider(requested: MattingProvider, workspace_dir: str | Pat
     return "local", {}
 
 
+def _resolve_rvm_onnx_path() -> Path | None:
+    """Locate bundled or local Robust Video Matting (rvm_mobilenetv3_fp32.onnx) model for zero-key hair-level matting."""
+    candidates: list[Path] = []
+    env_p = os.getenv("VIDEOLAB_MATTING_ONNX", "").strip()
+    if env_p:
+        candidates.append(Path(env_p))
+    ws = os.getenv("VIDEOLAB_WORKSPACE", "").strip()
+    if ws:
+        candidates.append(Path(ws) / "models" / "rvm_mobilenetv3_fp32.onnx")
+    try:
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates.append(repo_root / "models" / "rvm_mobilenetv3_fp32.onnx")
+        candidates.append(repo_root / "videolab-desktop" / "resources" / "models" / "rvm_mobilenetv3_fp32.onnx")
+    except Exception:
+        pass
+    for c in candidates:
+        if c.exists() and c.stat().st_size > 1_000_000:
+            return c
+    return None
+
+
 def _detect_available_matting_engine(requested: MattingEngine = "auto") -> str:
     if requested != "auto":
         return requested
+    # 1. Prefer bundled Robust Video Matting (RVM) ONNX — zero flicker, hair-level temporal matting, zero cloud cost!
+    if _resolve_rvm_onnx_path() is not None:
+        try:
+            import onnxruntime  # noqa: F401
+
+            return "onnx"
+        except Exception:
+            pass
     try:
         import mediapipe  # noqa: F401
 
@@ -387,14 +416,6 @@ def _detect_available_matting_engine(requested: MattingEngine = "auto") -> str:
         return "rembg"
     except Exception:
         pass
-    onnx_model = os.getenv("VIDEOLAB_MATTING_ONNX", "").strip()
-    if onnx_model and Path(onnx_model).exists():
-        try:
-            import onnxruntime  # noqa: F401
-
-            return "onnx"
-        except Exception:
-            pass
     return "soft_portrait"
 
 
@@ -474,11 +495,41 @@ def _segment_frame_with_engine(
             if "ort_sess" not in state:
                 import onnxruntime as ort
 
-                model_path = os.getenv("VIDEOLAB_MATTING_ONNX", "")
-                state["ort_sess"] = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+                model_path = _resolve_rvm_onnx_path()
+                if not model_path:
+                    raise FileNotFoundError("RVM ONNX model not found")
+                avail = ort.get_available_providers()
+                provs = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider") if p in avail] or ["CPUExecutionProvider"]
+                state["ort_sess"] = ort.InferenceSession(str(model_path), providers=provs)
+                input_names = [i.name for i in state["ort_sess"].get_inputs()]
+                state["is_rvm"] = "r1i" in input_names and "downsample_ratio" in input_names
+                if state["is_rvm"]:
+                    z = np.zeros((1, 1, 1, 1), dtype=np.float32)
+                    state["rvm_rec"] = [z, z, z, z]
+
             sess = state["ort_sess"]
-            inp_name = sess.get_inputs()[0].name
             h, w, _ = rgb.shape
+            if state.get("is_rvm"):
+                # Recurrent Robust Video Matting (hair-level, temporal zero-flicker!)
+                src = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
+                ds_ratio = np.array([min(1.0, 512.0 / max(h, w))], dtype=np.float32)
+                r1, r2, r3, r4 = state["rvm_rec"]
+                _, pha, r1o, r2o, r3o, r4o = sess.run(
+                    None,
+                    {
+                        "src": src,
+                        "r1i": r1,
+                        "r2i": r2,
+                        "r3i": r3,
+                        "r4i": r4,
+                        "downsample_ratio": ds_ratio,
+                    },
+                )
+                state["rvm_rec"] = [r1o, r2o, r3o, r4o]
+                alpha = np.clip(np.squeeze(pha), 0.0, 1.0)
+                return (alpha * 255.0).astype(np.uint8)
+
+            inp_name = sess.get_inputs()[0].name
             im = Image.fromarray(rgb).resize((320, 320))
             x = (np.array(im, dtype=np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
             out = sess.run(None, {inp_name: x})[0]

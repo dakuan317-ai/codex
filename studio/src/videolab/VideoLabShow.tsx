@@ -9,12 +9,13 @@ import { DiagramFlow } from "../components/DiagramFlow";
 import { NotifyStack } from "../components/NotifyStack";
 import { OpenerWall } from "../components/OpenerWall";
 import { PromptCard } from "../components/PromptCard";
-import { SpeakerLayer } from "../components/SpeakerLayer";
+import { SpeakerCamera, SpeakerLayer } from "../components/SpeakerLayer";
 import { StatCounter } from "../components/StatCounter";
 import { TimelineCard } from "../components/TimelineCard";
 import { ChapterImpact } from "./components/ChapterImpact";
 import { ChartReveal } from "./components/ChartReveal";
 import { ChatBubbleFlow } from "./components/ChatBubbleFlow";
+import { CleanTalkOverlay } from "./components/CleanTalkOverlay";
 import { CodeDiffTerminal } from "./components/CodeDiffTerminal";
 import { HalftoneStickerOverlay } from "./components/HalftoneStickerOverlay";
 import { Kinetic20Wall } from "./components/Kinetic20Wall";
@@ -23,6 +24,7 @@ import { OutroCta } from "./components/OutroCta";
 import { ShaderBackdrop } from "./components/ShaderBackdrop";
 import { SpotlightFocus } from "./components/SpotlightFocus";
 import { TornPaperGallery } from "./components/TornPaperGallery";
+import { TypewriterBoard } from "./components/TypewriterBoard";
 import { TransitionWrapper } from "./components/TransitionWrapper";
 import { VsSplitCard } from "./components/VsSplitCard";
 import { VideoLabScene, VideoLabStoryboardProps } from "./types";
@@ -35,6 +37,19 @@ const VideoLabStage: React.FC<{
   const { width, height, fps } = useVideoConfig();
   const isPortrait = height > width;
   const d = scene.data || {};
+
+  if (scene.type === "clean_talk") {
+    return (
+      <CleanTalkOverlay
+        keyword={d.keyword || scene.trigger_word || ""}
+        kicker={d.kicker || ""}
+        anchor={d.anchor === "top_left" ? "top_left" : "top_right"}
+        triggerTime={scene.trigger_time}
+        startSec={scene.start}
+        theme={props.theme}
+      />
+    );
+  }
 
   if (scene.type === "opener_wall") {
     return (
@@ -52,7 +67,7 @@ const VideoLabStage: React.FC<{
   if (scene.type === "behind_head") {
     return (
       <BehindHeadTitle
-        bigText={d.big_text || scene.title}
+        bigText={d.big_text || scene.trigger_word || scene.title}
         kicker={d.kicker || scene.badge}
         theme={props.theme}
         startFrame={startFrame}
@@ -98,6 +113,7 @@ const VideoLabStage: React.FC<{
     "code_diff_terminal",
     "outro_cta",
     "chart_reveal",
+    "typewriter_board",
   ]);
   const portraitSplitScale = isPortrait && isSplitLayout && TALL_PORTRAIT_CARDS.has(scene.type) ? 0.8 : 1;
 
@@ -152,6 +168,18 @@ const VideoLabStage: React.FC<{
 
   let card: React.ReactNode = null;
   switch (scene.type) {
+    case "typewriter_board":
+      card = (
+        <TypewriterBoard
+          header={d.header}
+          lines={Array.isArray(d.lines) ? d.lines : [scene.title, scene.subtitle].filter(Boolean)}
+          highlight={d.highlight || scene.trigger_word}
+          footer={d.footer}
+          startFrame={startFrame}
+          theme={props.theme}
+        />
+      );
+      break;
     case "magazine_collage":
       card = (
         <MagazineCollage
@@ -373,6 +401,27 @@ const VideoLabStage: React.FC<{
   );
 };
 
+const sceneToCamera = (sc: VideoLabScene | null, hasAlpha: boolean): SpeakerCamera | null => {
+  if (!sc) return null;
+  const layout = sc.speaker_layout || "fullscreen";
+  const shape =
+    sc.speaker_shape ||
+    (hasAlpha && layout !== "split"
+      ? "cutout"
+      : layout === "fullscreen"
+        ? "full"
+        : layout === "pip_bottom_left" || layout === "pip_bottom_center"
+          ? "rounded"
+          : "full");
+  return {
+    x: typeof sc.speaker_x === "number" ? sc.speaker_x : layout === "pip_bottom_left" ? 24 : 50,
+    y: typeof sc.speaker_y === "number" ? sc.speaker_y : layout === "pip_bottom_left" || layout === "pip_bottom_center" ? 75 : 50,
+    scale: typeof sc.speaker_scale === "number" ? sc.speaker_scale : layout === "fullscreen" ? 1.0 : 0.38,
+    shape,
+    layout,
+  };
+};
+
 export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
   const frame = useCurrentFrame();
   const { fps } = useVideoConfig();
@@ -387,32 +436,47 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
   const prevStartFrame = prevScene ? Math.round(prevScene.start * fps) : 0;
   const localSceneFrames = Math.max(0, frame - activeStartFrame);
 
-  const isFullBehindHead =
-    activeScene?.type === "behind_head" && activeScene.speaker_layout === "fullscreen";
   const isFullChapter = activeScene?.type === "chapter_impact";
-  const resolvedLayout = activeScene?.speaker_layout || "pip_bottom_left";
+  const isCleanTalk = activeScene?.type === "clean_talk";
+  const resolvedLayout = activeScene?.speaker_layout || "fullscreen";
+  const resolvedShape = activeScene?.speaker_shape || (props.speaker_has_alpha && resolvedLayout !== "split" ? "cutout" : resolvedLayout === "fullscreen" ? "full" : "rounded");
+  const isCutoutForeground = Boolean(props.speaker_has_alpha || resolvedShape === "cutout") && resolvedLayout !== "hidden";
+  const isFullscreenOpaqueSpeaker = !isCutoutForeground && resolvedLayout === "fullscreen" && resolvedShape === "full";
   const punchInBeat = Boolean(activeScene?.data?.punch_in || activeScene?.data?.seam_cover);
 
-  // True 6-frame physical cross-overlap transition (prevScene fades/glides out behind incoming activeScene)
+  const prevCamera = sceneToCamera(prevScene, props.speaker_has_alpha);
+
+  // Clean 6-frame cross-overlap transition (skipped on clean_talk hard cuts for crisp editorial rhythm)
   const overlapFrames = 6;
-  const transKind = activeScene?.transition_in || "zoom_punch";
+  const transKind = activeScene?.transition_in || "cut";
   const showCrossOverlap =
     Boolean(prevScene) &&
     transKind !== "cut" &&
     !isFullChapter &&
+    !isCleanTalk &&
     prevScene?.type !== "chapter_impact" &&
+    prevScene?.type !== "clean_talk" &&
     localSceneFrames >= 0 &&
     localSceneFrames < overlapFrames;
   const prevOutProgress = showCrossOverlap ? localSceneFrames / overlapFrames : 1;
 
-  // 4-frame diagonal cinematic light sweep on scene change
-  const showLightSweep =
-    resolvedIdx > 0 && transKind !== "cut" && localSceneFrames >= 0 && localSceneFrames < 5;
-  const sweepPct = showLightSweep ? -35 + (localSceneFrames / 4) * 170 : 140;
+  // Restrained Devin Jatho organic exposure ease (only on impactful non-cut transitions, never spammy 39x yellow sweep!)
+  const showExposureEase =
+    resolvedIdx > 0 &&
+    (transKind === "zoom_punch" || transKind === "slam") &&
+    !isCleanTalk &&
+    localSceneFrames >= 0 &&
+    localSceneFrames < 6;
+  const exposureOpacity = showExposureEase ? (1 - localSceneFrames / 5) * 0.14 : 0;
 
-  // Beat-synced 4-frame damped camera micro-shake + 6% accent impact flash on heavy SFX beats
-  const HEAVY_SFX = new Set(["slam", "boom_sub", "stamp_thud", "glitch"]);
-  const hasHeavyBeat = Boolean(activeScene && HEAVY_SFX.has(activeScene.sfx));
+  // Restrained micro-shake strictly on major high-impact reveals (chapter_impact / vs_split / slam / boom_sub)
+  const IMPACT_SCENES = new Set(["chapter_impact", "vs_split", "magazine_collage"]);
+  const HEAVY_SFX = new Set(["slam", "boom_sub", "stamp_thud"]);
+  const hasHeavyBeat = Boolean(
+    activeScene &&
+      IMPACT_SCENES.has(activeScene.type) &&
+      HEAVY_SFX.has(activeScene.sfx)
+  );
   const beatFrame =
     activeScene && activeScene.trigger_time && activeScene.trigger_time > activeScene.start
       ? Math.round(activeScene.trigger_time * fps)
@@ -420,9 +484,26 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
   const beatDelta = frame - beatFrame;
   const inBeatShake = hasHeavyBeat && beatDelta >= 0 && beatDelta < 4;
   const shakeDecay = inBeatShake ? 1 - beatDelta / 4 : 0;
-  const shakeX = inBeatShake ? (beatDelta % 2 === 0 ? 1 : -1) * 2.6 * shakeDecay : 0;
-  const shakeY = inBeatShake ? (beatDelta % 2 === 0 ? -1.4 : 1.4) * shakeDecay : 0;
-  const flashOpacity = inBeatShake ? 0.065 * shakeDecay : 0;
+  const shakeX = inBeatShake ? (beatDelta % 2 === 0 ? 1 : -1) * 2.2 * shakeDecay : 0;
+  const shakeY = inBeatShake ? (beatDelta % 2 === 0 ? -1.2 : 1.2) * shakeDecay : 0;
+
+  const speakerNode = !isFullChapter && resolvedLayout !== "hidden" ? (
+    <SpeakerLayer
+      src={props.speaker_src}
+      layout={resolvedLayout}
+      hasAlpha={props.speaker_has_alpha}
+      theme={props.theme}
+      sceneStartFrame={activeStartFrame}
+      punchIn={punchInBeat}
+      triggerTime={activeScene?.trigger_time}
+      speakerX={activeScene?.speaker_x}
+      speakerY={activeScene?.speaker_y}
+      speakerScale={activeScene?.speaker_scale}
+      speakerShape={resolvedShape}
+      speakerOutline={Boolean(activeScene?.speaker_outline)}
+      prevCamera={prevCamera}
+    />
+  ) : null;
 
   return (
     <AbsoluteFill style={{ backgroundColor: props.theme.bg_primary }}>
@@ -433,33 +514,18 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
           transform: inBeatShake ? `translate3d(${shakeX}px, ${shakeY}px, 0)` : undefined,
         }}
       >
-        {/* Layer 1: Adaptive Style Backdrop (Halftone / Aurora / SVG Film Grain / Vignette) */}
+        {/* Layer 1: Adaptive Style Backdrop */}
         <ShaderBackdrop theme={props.theme} />
 
-        {/* Layer 2: Alpha behind-head text behind fullscreen speaker */}
-        {isFullBehindHead && props.speaker_has_alpha && activeScene && (
-          <VideoLabStage scene={activeScene} startFrame={activeStartFrame} props={props} />
-        )}
-
-        {/* Layer 2b: Fullscreen Speaker */}
-        {!isFullChapter && resolvedLayout === "fullscreen" && (
-          <SpeakerLayer
-            src={props.speaker_src}
-            layout="fullscreen"
-            hasAlpha={props.speaker_has_alpha}
-            theme={props.theme}
-            sceneStartFrame={activeStartFrame}
-            punchIn={punchInBeat}
-            triggerTime={activeScene?.trigger_time}
-          />
-        )}
+        {/* Layer 2: Opaque Fullscreen Speaker sits BEHIND clean_talk / halftone / behind_head overlays */}
+        {isFullscreenOpaqueSpeaker && speakerNode}
 
         {/* Layer 3a: Outgoing previous scene during 6-frame cross-overlap window */}
         {showCrossOverlap && prevScene && (
           <AbsoluteFill
             style={{
               opacity: Math.max(0, 1 - prevOutProgress),
-              transform: `scale(${1 - prevOutProgress * 0.04}) translateX(${-prevOutProgress * 28}px)`,
+              transform: `scale(${1 - prevOutProgress * 0.03})`,
               pointerEvents: "none",
             }}
           >
@@ -467,42 +533,21 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
           </AbsoluteFill>
         )}
 
-        {/* Layer 3b: Active Scene Stage */}
-        {activeScene && (!isFullBehindHead || !props.speaker_has_alpha) && (
+        {/* Layer 3b: Active Scene Stage (motion cards, typewriter board, B-roll, behind-head typography, clean_talk keyword) */}
+        {activeScene && (
           <VideoLabStage scene={activeScene} startFrame={activeStartFrame} props={props} />
         )}
 
-        {/* Layer 4: Split or PIP Speaker on top of non-fullscreen stages */}
-        {!isFullChapter && resolvedLayout !== "fullscreen" && resolvedLayout !== "hidden" && (
-          <SpeakerLayer
-            src={props.speaker_src}
-            layout={resolvedLayout}
-            hasAlpha={props.speaker_has_alpha}
-            theme={props.theme}
-            sceneStartFrame={activeStartFrame}
-            punchIn={punchInBeat}
-            triggerTime={activeScene?.trigger_time}
-          />
-        )}
+        {/* Layer 4: Floating Presenter (rounded / circle / split) OR Global Transparent Cutout Portrait IN FRONT OF ANY STAGE */}
+        {!isFullscreenOpaqueSpeaker && speakerNode}
 
-        {/* Layer 4b: Subtle 4-frame diagonal light sweep on scene transition */}
-        {showLightSweep && (
+        {/* Layer 4b: Subtle organic exposure ease on major visual beats */}
+        {exposureOpacity > 0.004 && (
           <AbsoluteFill
             style={{
               pointerEvents: "none",
-              background: `linear-gradient(115deg, transparent ${sweepPct - 18}%, ${props.theme.accent}28 ${sweepPct}%, transparent ${sweepPct + 18}%)`,
-              mixBlendMode: "screen",
-            }}
-          />
-        )}
-
-        {/* Layer 4c: Beat-synced 4-frame accent impact flash */}
-        {flashOpacity > 0.002 && (
-          <AbsoluteFill
-            style={{
-              pointerEvents: "none",
-              backgroundColor: props.theme.accent,
-              opacity: flashOpacity,
+              backgroundColor: "#FFFFFF",
+              opacity: exposureOpacity,
               mixBlendMode: "screen",
             }}
           />
@@ -511,7 +556,7 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
         {/* Layer 5: HUD & Chapter Progress */}
         {!isFullChapter && <CutDeskHud theme={props.theme} chapters={props.chapters} />}
 
-        {/* Layer 6: Kinetic Word-Pop Highlighted Subtitles (Safe-Zone Aware) */}
+        {/* Layer 6: Short Phrase-Chunked Subtitles (Safe-Zone Aware) */}
         {!isFullChapter && <BilingualSubtitle subtitles={props.subtitles} theme={props.theme} />}
       </AbsoluteFill>
     </AbsoluteFill>

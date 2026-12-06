@@ -79,7 +79,7 @@ if (-not $Healthy) {
 }
 Pop-Location
 
-Write-Host "=== 4. Download static FFmpeg for Windows ==="
+Write-Host "=== 4. Download static FFmpeg & Local RVM Portrait Matting ONNX Model ==="
 $FfmpegZip = Join-Path $env:TEMP "ffmpeg-release-essentials.zip"
 $FfmpegExtract = Join-Path $env:TEMP "ffmpeg-extract"
 if (-not (Test-Path "$ResDir\ffmpeg\ffmpeg.exe")) {
@@ -89,6 +89,10 @@ if (-not (Test-Path "$ResDir\ffmpeg\ffmpeg.exe")) {
   $BinDir = (Get-ChildItem -Path $FfmpegExtract -Directory | Select-Object -First 1).FullName + "\bin"
   Copy-Item "$BinDir\ffmpeg.exe" "$ResDir\ffmpeg\ffmpeg.exe"
   Copy-Item "$BinDir\ffprobe.exe" "$ResDir\ffmpeg\ffprobe.exe"
+}
+New-Item -ItemType Directory -Force -Path "$ResDir\models" | Out-Null
+if (-not (Test-Path "$ResDir\models\rvm_mobilenetv3_fp32.onnx")) {
+  curl.exe -L --retry 3 -o "$ResDir\models\rvm_mobilenetv3_fp32.onnx" "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx"
 }
 
 Write-Host "=== 5. Bundle Remotion Studio, Offline Headless Browser & Portable Node ==="

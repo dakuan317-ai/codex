@@ -37,7 +37,10 @@ export type SpeakerLayout =
   | "split"
   | "pip_bottom_left"
   | "pip_bottom_center"
-  | "hidden";
+  | "hidden"
+  | "custom";
+
+export type SpeakerShape = "full" | "rounded" | "circle" | "cutout";
 
 export interface SceneBlock {
   id: string;

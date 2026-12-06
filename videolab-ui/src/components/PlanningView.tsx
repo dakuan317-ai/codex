@@ -46,29 +46,57 @@ import type {
   VisualQAReport,
 } from "../types";
 import { videolabApi } from "../api";
+import { SpeakerStageMini } from "./SpeakerStageMini";
 
 const COMPONENT_TYPES = [
-  "magazine_collage",
-  "vs_split",
-  "chapter_impact",
-  "kinetic_wall",
-  "halftone_sticker",
-  "spotlight_focus",
-  "code_diff_terminal",
-  "chart_reveal",
-  "chat_bubble_flow",
-  "torn_paper_gallery",
-  "outro_cta",
-  "opener_wall",
+  "clean_talk",
+  "typewriter_board",
   "behind_head",
-  "checklist",
-  "timeline",
-  "prompt_box",
+  "broll_stage",
+  "vs_split",
+  "chart_reveal",
   "stat_counter",
   "diagram_flow",
+  "torn_paper_gallery",
+  "chat_bubble_flow",
+  "code_diff_terminal",
+  "chapter_impact",
+  "checklist",
+  "spotlight_focus",
+  "magazine_collage",
+  "halftone_sticker",
+  "kinetic_wall",
+  "opener_wall",
+  "timeline",
+  "prompt_box",
   "notify_stack",
-  "broll_stage",
+  "outro_cta",
 ];
+
+const COMPONENT_LABELS: Record<string, string> = {
+  clean_talk: "纯净口播 · 轻量弹词",
+  typewriter_board: "打字机板书 B-roll",
+  behind_head: "大字在人后 (景深)",
+  broll_stage: "全屏实拍/录屏空镜",
+  vs_split: "红蓝 VS 对比卡",
+  chart_reveal: "动态数据柱状图",
+  stat_counter: "核心数字翻牌",
+  diagram_flow: "流程节点图",
+  torn_paper_gallery: "撕纸拼贴画廊",
+  chat_bubble_flow: "评论/气泡对话流",
+  code_diff_terminal: "代码/终端演示",
+  chapter_impact: "全屏大字章节砸屏",
+  checklist: "要点清单卡片",
+  spotlight_focus: "聚光灯高亮聚焦",
+  magazine_collage: "杂志红章砸屏 (慎用)",
+  halftone_sticker: "网点抠图贴纸",
+  kinetic_wall: "20格动效墙",
+  opener_wall: "开场多卡墙",
+  timeline: "时间轴推进卡",
+  prompt_box: "AI 提示词框",
+  notify_stack: "弹窗通知堆叠",
+  outro_cta: "结尾关注引导",
+};
 
 const TEXTURES: MotionTexture[] = ["2d_canvas", "spring_ui", "camera_3d", "shader_fx"];
 const SFX_LIST = [
@@ -1314,21 +1342,40 @@ export const PlanningView: React.FC<Props> = ({
                           value={row.roll_type}
                           onChange={(e) => {
                             const nextRoll = e.target.value as "A-roll" | "B-roll" | "Split";
-                            updateRow(idx, {
-                              roll_type: nextRoll,
-                              speaker_layout:
-                                nextRoll === "A-roll"
-                                  ? "fullscreen"
-                                  : isPortraitTable || nextRoll === "Split"
-                                    ? "split"
-                                    : "pip_bottom_left",
-                            });
+                            if (nextRoll === "A-roll") {
+                              updateRow(idx, {
+                                roll_type: nextRoll,
+                                speaker_layout: "fullscreen",
+                                speaker_x: 50,
+                                speaker_y: 50,
+                                speaker_scale: 1.04,
+                                speaker_shape: speakerHasAlpha ? "cutout" : "full",
+                              });
+                            } else if (nextRoll === "B-roll") {
+                              updateRow(idx, {
+                                roll_type: nextRoll,
+                                speaker_layout: "custom",
+                                speaker_x: isPortraitTable ? 77 : 18,
+                                speaker_y: isPortraitTable ? 75 : 68,
+                                speaker_scale: speakerHasAlpha ? 0.72 : 0.38,
+                                speaker_shape: speakerHasAlpha ? "cutout" : "circle",
+                              });
+                            } else {
+                              updateRow(idx, {
+                                roll_type: nextRoll,
+                                speaker_layout: "custom",
+                                speaker_x: isPortraitTable ? 24 : 18,
+                                speaker_y: isPortraitTable ? 75 : 68,
+                                speaker_scale: speakerHasAlpha ? 0.75 : 0.42,
+                                speaker_shape: speakerHasAlpha ? "cutout" : "rounded",
+                              });
+                            }
                           }}
                           className="h-7 rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
                         >
-                          <option value="A-roll">A-roll</option>
-                          <option value="B-roll">B-roll</option>
-                          <option value="Split">Split</option>
+                          <option value="A-roll">全屏口播</option>
+                          <option value="B-roll">动效+浮窗</option>
+                          <option value="Split">画中画/抠像</option>
                         </select>
                       </TableCell>
                       <TableCell>
@@ -1339,7 +1386,7 @@ export const PlanningView: React.FC<Props> = ({
                         >
                           {COMPONENT_TYPES.map((c) => (
                             <option key={c} value={c}>
-                              {c}
+                              {COMPONENT_LABELS[c] || c}
                             </option>
                           ))}
                         </select>
@@ -1433,8 +1480,14 @@ export const PlanningView: React.FC<Props> = ({
                     </TableRow>
                     {isExpanded && (
                       <TableRow className="border-border bg-bg-2/90">
-                        <TableCell colSpan={10} className="p-3 whitespace-normal">
-                          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                        <TableCell colSpan={10} className="p-3 whitespace-normal space-y-3">
+                          <SpeakerStageMini
+                            row={row}
+                            isPortrait={isPortraitTable}
+                            hasAlpha={speakerHasAlpha}
+                            onChange={(patch) => updateRow(idx, patch)}
+                          />
+                          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                             <div className="flex flex-col gap-1 min-w-0">
                               <span className="block text-[10px] text-fg-3">口播字幕文案</span>
                               <Input
@@ -1442,23 +1495,6 @@ export const PlanningView: React.FC<Props> = ({
                                 onChange={(e) => updateRow(idx, { subtitle: e.target.value })}
                                 className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs"
                               />
-                            </div>
-                            <div className="flex flex-col gap-1 min-w-0">
-                              <span className="block text-[10px] text-fg-3">人物布局 (9:16 推荐混排)</span>
-                              <select
-                                value={row.speaker_layout}
-                                onChange={(e) =>
-                                  updateRow(idx, {
-                                    speaker_layout: e.target.value as PlanningRow["speaker_layout"],
-                                  })
-                                }
-                                className="h-7 w-full min-w-0 rounded border border-border bg-bg-1 px-2 text-xs text-fg"
-                              >
-                                <option value="split">50/50 分屏 (split)</option>
-                                <option value="fullscreen">全屏人物 (fullscreen)</option>
-                                <option value="pip_bottom_left">左下小窗 (pip)</option>
-                                <option value="hidden">纯画面隐藏人物 (hidden)</option>
-                              </select>
                             </div>
                             <div className="flex flex-col gap-1 min-w-0">
                               <span className="block text-[10px] text-fg-3">实拍空镜路径 (media_src)</span>
@@ -1503,7 +1539,7 @@ export const PlanningView: React.FC<Props> = ({
                                   onChange={(e) => updateRowData(idx, { punch_in: e.target.checked })}
                                   className="accent-amber-400"
                                 />
-                                <span>重点词 111% Punch-in 推镜</span>
+                                <span>重点词 110% Punch-in 推镜</span>
                               </label>
                             </div>
 

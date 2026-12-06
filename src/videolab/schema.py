@@ -47,7 +47,11 @@ SfxKind = Literal[
 
 TransitionKind = Literal["cut", "crossfade", "wipe_left", "zoom_punch", "slam", "glitch"]
 
+SpeakerShape = Literal["full", "rounded", "circle", "cutout"]
+
 VideoLabSceneType = Literal[
+    "clean_talk",
+    "typewriter_board",
     "opener_wall",
     "behind_head",
     "checklist",
@@ -202,15 +206,20 @@ class PlanningRow(BaseModel):
     trigger_word: str = ""
     trigger_time: float = 0.0
     roll_type: RollType = "B-roll"
-    component_type: VideoLabSceneType = "magazine_collage"
+    component_type: VideoLabSceneType = "clean_talk"
     texture: MotionTexture = "spring_ui"
-    speaker_layout: Literal["fullscreen", "pip_bottom_left", "pip_bottom_center", "split", "hidden"] = "pip_bottom_left"
+    speaker_layout: Literal["fullscreen", "pip_bottom_left", "pip_bottom_center", "split", "hidden", "custom"] = "fullscreen"
+    speaker_x: float = 50.0
+    speaker_y: float = 50.0
+    speaker_scale: float = 1.0
+    speaker_shape: SpeakerShape = "full"
+    speaker_outline: bool = False
     title: str = ""
     subtitle: str = ""
     visual_action: str = ""
     sticker_text: str = ""
-    sfx: SfxKind = "pop"
-    transition_in: TransitionKind = "zoom_punch"
+    sfx: SfxKind = "none"
+    transition_in: TransitionKind = "cut"
     auto_snapped: bool = False
     data: dict[str, Any] = Field(default_factory=dict)
 
@@ -305,12 +314,17 @@ class VideoLabScene(BaseModel):
     end: float
     trigger_word: str = ""
     trigger_time: float = 0.0
-    speaker_layout: Literal["fullscreen", "pip_bottom_left", "pip_bottom_center", "split", "hidden"] = "pip_bottom_left"
+    speaker_layout: Literal["fullscreen", "pip_bottom_left", "pip_bottom_center", "split", "hidden", "custom"] = "fullscreen"
+    speaker_x: float = 50.0
+    speaker_y: float = 50.0
+    speaker_scale: float = 1.0
+    speaker_shape: SpeakerShape = "full"
+    speaker_outline: bool = False
     title: str = ""
     subtitle: str = ""
     badge: str = ""
-    sfx: SfxKind = "pop"
-    transition_in: TransitionKind = "zoom_punch"
+    sfx: SfxKind = "none"
+    transition_in: TransitionKind = "cut"
     data: dict[str, Any] = Field(default_factory=dict)
 
 

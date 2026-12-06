@@ -1,6 +1,8 @@
-import { Chapter, SpeakerLayout, SubtitleCue, ThemeSpec } from "../types";
+import { Chapter, SpeakerLayout, SpeakerShape, SubtitleCue, ThemeSpec } from "../types";
 
 export type VideoLabSceneType =
+  | "clean_talk"
+  | "typewriter_board"
   | "opener_wall"
   | "behind_head"
   | "checklist"
@@ -40,6 +42,11 @@ export interface VideoLabScene {
   trigger_word?: string;
   trigger_time?: number;
   speaker_layout: SpeakerLayout | "split";
+  speaker_x?: number;
+  speaker_y?: number;
+  speaker_scale?: number;
+  speaker_shape?: SpeakerShape;
+  speaker_outline?: boolean;
   title: string;
   subtitle: string;
   badge: string;

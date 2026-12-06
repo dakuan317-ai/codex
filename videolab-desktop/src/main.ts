@@ -114,6 +114,7 @@ function startBackend(port: number): void {
     const nodeDir = path.join(resRoot, "node");
     const studioDir = path.join(resRoot, "studio");
     const bundleDir = path.join(studioDir, "dist-bundle");
+    const rvmModel = path.join(resRoot, "models", "rvm_mobilenetv3_fp32.onnx");
     const backendExe = path.join(resRoot, "backend", "videolab-backend.exe");
 
     env.PATH = `${ffmpegDir}${path.delimiter}${nodeDir}${path.delimiter}${env.PATH || ""}`;
@@ -122,6 +123,9 @@ function startBackend(port: number): void {
     env.AUTOCUT_STUDIO_DIR = studioDir;
     if (fs.existsSync(bundleDir)) {
       env.VIDEOLAB_STUDIO_BUNDLE = bundleDir;
+    }
+    if (fs.existsSync(rvmModel)) {
+      env.VIDEOLAB_MATTING_ONNX = rvmModel;
     }
 
     backendProc = spawn(backendExe, ["--host", "127.0.0.1", "--port", String(port)], {

@@ -27,25 +27,76 @@ from .styles import get_style_preset
 from .timeline import snap_time_to_frame
 
 
+_ZH_STOPWORDS = frozenset({
+    "我", "你", "您", "他", "她", "它", "我们", "你们", "他们", "这个", "那个", "这些", "那些",
+    "就是", "但是", "所以", "因为", "如果", "然后", "而且", "其实", "真的", "非常", "可以",
+    "一个", "一种", "一下", "一点", "这样", "那样", "这里", "那里", "什么", "怎么", "为什么",
+    "已经", "正在", "直接", "完全", "基本", "大家", "今天", "现在", "时候", "东西", "地方",
+    "的", "了", "把", "在", "是", "有", "就", "也", "都", "很", "被", "给", "从", "到", "和", "跟", "对",
+    "啊", "呢", "吗", "吧", "嘛", "呀", "哦", "嗯", "呃",
+})
+
+_DOMAIN_PHRASES = (
+    "全自动", "工作台", "自动剪辑", "数字人", "时间线", "分镜表", "编排表", "提示词", "公众号",
+    "两天不到", "大模型", "零成本", "商业级", "省时间", "一键出片", "字在人后", "人物抠像",
+    "特效库", "素材库", "口播视频", "短视频", "爆款", "核心", "规则", "对比", "区别", "痛点",
+    "割韭菜", "避坑", "秘诀", "效率", "实测", "模板", "动效", "字幕", "配音", "抠像", "渲染", "免费",
+    "翻倍", "降维", "颠覆", "复刻", "卡点", "质感", "第一", "第二", "第三", "关键", "结论",
+    "真相", "方法", "步骤", "流程", "原理", "底层", "开源", "本地", "显卡", "加速", "高能",
+)
+
+
 def _extract_salient_keywords(text: str) -> list[str]:
+    """Extract real 2-4 char high-information keywords (never single broken Chinese chars or stopwords)."""
     hits: list[str] = []
-    # Quoted terms first
+
+    def _add(tok: str) -> None:
+        t = tok.strip(" ，。！？、,.!?:;\"'“”‘’()（）[]【】")
+        if not t or t in _ZH_STOPWORDS:
+            return
+        # Reject lone single Chinese characters (e.g. '频', '您', '把', '剪', '视')
+        if len(t) == 1 and "\u4e00" <= t <= "\u9fff":
+            return
+        if len(t) > 8:
+            t = t[:6]
+        if t not in hits:
+            hits.append(t)
+
+    # 1. Quoted terms first
     for m in re.findall(r"「([^」]+)」|“([^”]+)”|\"([^\"]+)\"", text):
         tok = next((x for x in m if x), "")
-        if tok and tok not in hits:
-            hits.append(tok)
-    # Numbers with units
-    for m in re.findall(r"\d+(?:\.\d+)?(?:%|倍|秒|帧|个|种|条|步|万|亿|ms|fps)?", text):
-        if m and m not in hits:
-            hits.append(m)
-    # English tech tokens
-    for m in re.findall(r"[A-Za-z][A-Za-z0-9_-]{1,18}", text):
-        if m not in hits:
-            hits.append(m)
-    # High-impact Chinese action/contrast verbs & nouns
-    for kw in ("割", "坑", "爆", "对比", "VS", "核心", "规则", "自动", "复刻", "卡点", "质感", "免费", "效率", "第一", "第二", "第三", "关键"):
-        if kw in text and kw not in hits:
-            hits.append(kw)
+        if tok:
+            _add(tok)
+
+    # 2. Numbers with units (e.g. 9:16, 100%, 两天, 3小时, 60fps)
+    for m in re.findall(r"\d+(?:[:.]\d+)?(?:%|倍|秒|帧|个|种|条|步|万|亿|天|小时|分钟|ms|fps|FPS|K|k)?", text):
+        if m:
+            _add(m)
+
+    # 3. English tech tokens (2-14 chars)
+    for m in re.findall(r"[A-Za-z][A-Za-z0-9_+.-]{1,14}", text):
+        if m.lower() not in ("the", "and", "for", "with", "this", "that", "from"):
+            _add(m)
+
+    # 4. Curated 2-4 char Chinese domain/impact phrases
+    for kw in _DOMAIN_PHRASES:
+        if kw in text:
+            _add(kw)
+
+    # 5. Fallback: extract clean 2-4 char Chinese noun/verb chunks from clauses
+    if not hits:
+        clauses = [c.strip() for c in re.split(r"[，。！？、；：,.!?;:\s]+", text) if c.strip()]
+        for cl in sorted(clauses, key=len, reverse=True):
+            cleaned = re.sub(r"^(因为|所以|但是|然后|而且|其实|我就|我直接|你看|大家|这个|那个|就是|把|从|给)+", "", cl)
+            zh_runs = re.findall(r"[\u4e00-\u9fff]{2,4}", cleaned)
+            for run in zh_runs:
+                if run not in _ZH_STOPWORDS:
+                    _add(run)
+                    if len(hits) >= 2:
+                        break
+            if len(hits) >= 2:
+                break
+
     return hits[:3]
 
 
@@ -56,46 +107,135 @@ def find_keyword_beat(
     words: list[dict[str, Any]] | None = None,
     fps: int = 30,
 ) -> tuple[str, float, bool]:
-    """Locate the exact millisecond timestamp when the salient keyword is spoken
-    (instead of snapping to sentence start, fixing systematic early-beat drift).
-    Returns (trigger_word, trigger_time_sec, matched_from_word_ts).
+    """Locate the exact millisecond timestamp when the 2-4 char salient keyword starts being spoken.
+    Matches multi-char phrases even when Whisper emits single-character Chinese word tokens.
     """
     keywords = _extract_salient_keywords(text)
-    target = keywords[0] if keywords else (text.strip()[:3] if text.strip() else "核心")
+    target = keywords[0] if keywords else "核心亮点"
 
     if words:
+        joined_chars: list[str] = []
+        char_starts: list[float] = []
         for w in words:
             wtxt = str(w.get("word", "")).strip()
             if not wtxt:
                 continue
-            if target.lower() in wtxt.lower() or any(k.lower() in wtxt.lower() for k in keywords):
-                t = float(w.get("start", seg_start))
-                t = max(seg_start, min(seg_end - 0.05, t))
-                return (target, snap_time_to_frame(t, fps), True)
+            ws = float(w.get("start", seg_start))
+            for ch in wtxt:
+                joined_chars.append(ch.lower())
+                char_starts.append(ws)
+        joined = "".join(joined_chars)
 
-        # Fallback: pick word around 35%-60% into the utterance (never raw sentence start 0%)
-        mid_word = words[min(len(words) - 1, max(0, len(words) // 2))]
-        t = float(mid_word.get("start", (seg_start + seg_end) * 0.45))
-        return (str(mid_word.get("word", target)).strip() or target, snap_time_to_frame(t, fps), True)
+        for kw in keywords:
+            pos = joined.find(kw.lower())
+            if pos >= 0 and pos < len(char_starts):
+                t = max(seg_start, min(seg_end - 0.05, char_starts[pos]))
+                return (kw, snap_time_to_frame(t, fps), True)
 
-    # Character-position interpolation when word timestamps are absent
+        idx = min(len(words) - 1, max(0, int(len(words) * 0.35)))
+        t = float(words[idx].get("start", seg_start + (seg_end - seg_start) * 0.35))
+        t = max(seg_start, min(seg_end - 0.05, t))
+        return (target, snap_time_to_frame(t, fps), True)
+
     clean = text.strip()
     if clean and target in clean:
         pos = clean.index(target)
-        ratio = max(0.15, min(0.85, pos / max(1, len(clean))))
+        ratio = max(0.15, min(0.80, pos / max(1, len(clean))))
     else:
-        ratio = 0.42
+        ratio = 0.35
     t = seg_start + (seg_end - seg_start) * ratio
     return (target, snap_time_to_frame(t, fps), False)
 
 
 def _pick_headline(text: str, fallback: str = "核心拆解") -> str:
-    clean = re.sub(r"^(好[，,]?\s*)?(大家好|哈喽大家好|兄弟们)[，,\s]*", "", text).strip()
-    clauses = [c.strip() for c in re.split(r"[，。！？、,.!?:;\"'“”‘’]+", clean) if c.strip()]
+    clean = re.sub(r"^(好[，,]?\s*)?(大家好|哈喽大家好|兄弟们|那么|然后|其实|所以)[，,\s]*", "", text).strip()
+    clauses = [c.strip() for c in re.split(r"[，。！？、,.!?:;\"'“”‘’]+", clean) if len(c.strip()) >= 3]
     if not clauses:
-        return fallback
-    best = max(clauses, key=len)
-    return best[:8]
+        return clean[:12] if clean else fallback
+    best = max(clauses, key=lambda c: (len(c) if len(c) <= 12 else 12 - (len(c) - 12) * 0.3))
+    return best[:12]
+
+
+def _build_semantic_windows(
+    segments: list[dict[str, Any]],
+    total: float,
+    fps: int,
+    fallback_step: float = 3.6,
+) -> list[dict[str, Any]]:
+    """Group Whisper segments by real sentence/breath boundaries (3.0-5.8s complete thoughts)
+    instead of mechanically slicing mid-sentence every 2.6s.
+    """
+    if not segments:
+        out: list[dict[str, Any]] = []
+        cur = 0.0
+        while cur < total - (2.0 / fps):
+            nxt = min(total, cur + fallback_step)
+            if total - nxt < 1.8:
+                nxt = total
+            out.append({"start": snap_time_to_frame(cur, fps), "end": snap_time_to_frame(nxt, fps), "text": "", "words": []})
+            cur = nxt
+        return out
+
+    norm: list[dict[str, Any]] = []
+    for seg in segments:
+        ss = max(0.0, float(seg.get("out_start", seg.get("start", 0.0))))
+        se = min(total, float(seg.get("out_end", seg.get("end", ss + 2.5))))
+        txt = str(seg.get("text", "")).strip()
+        words = list(seg.get("words") or [])
+        if se <= ss + 0.12:
+            continue
+        if (se - ss) > 6.5 and len(txt) >= 16:
+            clauses = [c.strip() for c in re.split(r"(?<=[，。！？；])", txt) if c.strip()]
+            if len(clauses) >= 2:
+                buckets: list[str] = []
+                cur_b = ""
+                for c in clauses:
+                    if cur_b and len(cur_b) + len(c) > 18:
+                        buckets.append(cur_b)
+                        cur_b = c
+                    else:
+                        cur_b += c
+                if cur_b:
+                    buckets.append(cur_b)
+                tot_len = sum(max(1, len(b)) for b in buckets) or 1
+                sub_t = ss
+                for b in buckets:
+                    sub_dur = (se - ss) * (max(1, len(b)) / tot_len)
+                    sub_end = min(se, sub_t + sub_dur)
+                    sub_words = [w for w in words if sub_t - 0.05 <= float(w.get("start", sub_t)) <= sub_end + 0.05]
+                    norm.append({"start": sub_t, "end": sub_end, "text": b, "words": sub_words})
+                    sub_t = sub_end
+                continue
+        norm.append({"start": ss, "end": se, "text": txt, "words": words})
+
+    if not norm:
+        return [{"start": 0.0, "end": total, "text": "", "words": []}]
+
+    merged: list[dict[str, Any]] = []
+    for item in norm:
+        if not merged:
+            merged.append(dict(item))
+            continue
+        prev = merged[-1]
+        prev_dur = prev["end"] - prev["start"]
+        combined_dur = item["end"] - prev["start"]
+        if (prev_dur < 2.5 or (item["end"] - item["start"]) < 1.8) and combined_dur <= 5.8:
+            prev["end"] = item["end"]
+            prev["text"] = f"{prev['text']} {item['text']}".strip()
+            prev["words"] = list(prev["words"]) + list(item["words"])
+        else:
+            merged.append(dict(item))
+
+    merged[0]["start"] = 0.0
+    for i in range(len(merged)):
+        merged[i]["start"] = snap_time_to_frame(merged[i]["start"], fps)
+        if i + 1 < len(merged):
+            nxt_s = snap_time_to_frame(merged[i + 1]["start"], fps)
+            merged[i]["end"] = max(merged[i]["start"] + (4.0 / fps), nxt_s)
+            merged[i + 1]["start"] = merged[i]["end"]
+        else:
+            merged[i]["end"] = total
+    return merged
 
 
 def generate_planning_table(
@@ -107,98 +247,155 @@ def generate_planning_table(
     style_preset: StylePresetId = "magazine_collage",
     style_rules: StyleRulePack | None = None,
 ) -> VisualPlanningTable:
-    """Generate a《视觉编排表》with 2-3.5s A/B-roll alternation and keyword millisecond snapping."""
+    """Generate a viral-creator-grade《视觉编排表》modeled on Devin Jatho / Iman Gadzhi / 小Lin说:
+    - Semantic sentence-boundary beats (3.0-5.8s complete thoughts, no mid-sentence 2.6s chopping)
+    - Zero default ugly 50/50 split on 9:16 portrait (free animated speaker camera: full / floating rounded / circle / cutout)
+    - ~35-40% clean breathing talking-head shots (`clean_talk`) with restrained SFX & cut transitions
+    - Strict anti-repetition: max 2 red-stamp `magazine_collage` shots per video & 4-shot sliding diversity window
+    """
     preset = get_style_preset(style_preset)
     width, height = (1080, 1920) if aspect == "9:16" else (1920, 1080)
+    is_portrait = height > width
     total = snap_time_to_frame(max(1.5, duration_sec), fps)
     main_title = title.strip() or (_pick_headline(segments[0]["text"], "AI 导演全自动剪辑") if segments else "AI 导演成片")
 
-    target_step = style_rules.avg_shot_sec if style_rules else preset.avg_shot_sec
-    target_step = max(2.0, min(3.5, target_step))
-
-    # Build ~2.4-3.5s windows snapped to integer frames
-    windows: list[tuple[float, float]] = []
-    cur = 0.0
-    while cur < total - (2.0 / fps):
-        nxt = min(total, cur + target_step)
-        if total - nxt < 1.5:
-            nxt = total
-        s_t = snap_time_to_frame(cur, fps)
-        e_t = snap_time_to_frame(nxt, fps)
-        if e_t > s_t:
-            windows.append((s_t, e_t))
-        cur = e_t
-
-    def _collect_window(s_t: float, e_t: float) -> tuple[str, list[dict[str, Any]]]:
-        texts: list[str] = []
-        words: list[dict[str, Any]] = []
-        for seg in segments:
-            ss = float(seg.get("out_start", seg.get("start", 0.0)))
-            se = float(seg.get("out_end", seg.get("end", 0.0)))
-            if se > s_t and ss < e_t:
-                texts.append(str(seg.get("text", "")))
-                for w in seg.get("words", []):
-                    ws = float(w.get("start", ss))
-                    if s_t <= ws <= e_t:
-                        words.append(w)
-        return (" ".join(texts).strip() or main_title, words)
+    target_step = style_rules.avg_shot_sec if style_rules else max(3.2, preset.avg_shot_sec)
+    windows = _build_semantic_windows(segments, total, fps, fallback_step=target_step)
 
     rows: list[PlanningRow] = []
-    b_streak = 0
-    a_streak = 0
+    recent_visuals: list[str] = []
+    red_stamp_count = 0
+    clean_talk_streak = 0
+    visual_streak = 0
 
-    for idx, (s_t, e_t) in enumerate(windows):
-        txt, win_words = _collect_window(s_t, e_t)
+    diverse_pool: list[VideoLabSceneType] = [
+        "typewriter_board",
+        "diagram_flow",
+        "torn_paper_gallery",
+        "chart_reveal",
+        "checklist",
+        "chat_bubble_flow",
+        "spotlight_focus",
+        "broll_stage",
+        "stat_counter",
+        "code_diff_terminal",
+    ]
+    pool_cursor = 0
+
+    def _pick_non_repeating(preferred: VideoLabSceneType) -> VideoLabSceneType:
+        nonlocal pool_cursor, red_stamp_count
+        if preferred == "magazine_collage" and red_stamp_count >= 2:
+            preferred = "typewriter_board"
+        if preferred not in recent_visuals[-4:]:
+            if preferred == "magazine_collage":
+                red_stamp_count += 1
+            return preferred
+        for _ in range(len(diverse_pool)):
+            cand = diverse_pool[pool_cursor % len(diverse_pool)]
+            pool_cursor += 1
+            if cand not in recent_visuals[-4:]:
+                return cand
+        return "typewriter_board"
+
+    total_rows = len(windows)
+    for idx, win in enumerate(windows):
+        s_t = float(win["start"])
+        e_t = float(win["end"])
+        txt = str(win.get("text", "")).strip() or main_title
+        win_words = list(win.get("words") or [])
         trig_word, trig_time, snapped = find_keyword_beat(txt, s_t, e_t, win_words, fps=fps)
 
-        # Enforce A-roll / B-roll alternation (never >2 consecutive same type)
+        spk_x, spk_y, spk_scale = 50.0, 50.0, 1.0
+        spk_shape: str = "full"
+        spk_outline = False
+        trans: str = "cut"
+
         if idx == 0:
-            roll: RollType = "B-roll"
-            comp: VideoLabSceneType = "opener_wall" if style_preset != "magazine_collage" else "magazine_collage"
-            layout = "split" if height > width else "pip_bottom_left"
-            sfx = "whoosh"
-            b_streak = 1
-        elif b_streak >= 2 or (idx % 3 == 1 and a_streak < 2):
-            roll = "A-roll"
-            comp = "behind_head" if idx % 2 == 1 else "halftone_sticker"
+            roll: RollType = "A-roll"
+            comp: VideoLabSceneType = "behind_head" if len(trig_word) <= 4 else "clean_talk"
             layout = "fullscreen"
-            sfx = "whoosh" if comp == "behind_head" else "pop"
-            a_streak += 1
-            b_streak = 0
+            spk_x, spk_y, spk_scale, spk_shape = 50.0, 50.0, 1.06, "full"
+            sfx = "whoosh"
+            trans = "zoom_punch"
+            clean_talk_streak = 1
+            visual_streak = 0
+        elif idx == total_rows - 1 and total_rows >= 4 and any(k in txt for k in ("关注", "点赞", "收藏", "评论", "总结", "记得", "下期", "试试")):
+            roll = "B-roll"
+            comp = "outro_cta"
+            layout = "custom"
+            spk_x, spk_y, spk_scale, spk_shape = (50.0, 74.0, 0.42, "circle") if is_portrait else (20.0, 54.0, 0.46, "circle")
+            sfx = "chime"
+            trans = "crossfade"
+            recent_visuals.append(comp)
+            clean_talk_streak = 0
+            visual_streak += 1
+        elif visual_streak >= 2 or (idx % 3 == 1 and clean_talk_streak == 0):
+            roll = "A-roll"
+            comp = "clean_talk"
+            layout = "fullscreen"
+            spk_x, spk_y, spk_scale, spk_shape = 50.0, 48.0, (1.10 if idx % 2 == 1 else 1.02), "full"
+            sfx = "none"
+            trans = "cut"
+            clean_talk_streak += 1
+            visual_streak = 0
         else:
             roll = "B-roll"
-            a_streak = 0
-            b_streak += 1
-            card_layout = "split" if height > width else "pip_bottom_left"
-            if any(k in txt for k in ("VS", "对比", "以前", "现在", "传统", "区别")):
-                roll = "Split"
-                comp = "vs_split"
-                layout = card_layout
-                sfx = "slam"
-            elif any(k in txt for k in ("第一", "第二", "01", "02", "章节", "开始", "首先")):
-                comp = "chapter_impact"
-                layout = "hidden"
-                sfx = "slam"
-            elif re.search(r"\d+(?:\.\d+)?", txt):
-                comp = "stat_counter"
-                layout = card_layout
-                sfx = "tick"
-            elif any(k in txt for k in ("提示词", "命令", "代码", "Prompt", "Agent")):
-                comp = "prompt_box"
-                layout = card_layout
-                sfx = "pop"
-            elif any(k in txt for k in ("动效", "风格", "20", "画布", "质感")):
-                comp = "kinetic_wall"
-                layout = card_layout
-                sfx = "chime"
-            elif style_preset == "magazine_collage":
-                comp = "magazine_collage"
-                layout = card_layout
-                sfx = "slam" if trig_word else "shutter"
+            clean_talk_streak = 0
+            visual_streak += 1
+            cam_slot = idx % 3
+            if is_portrait:
+                if cam_slot == 0:
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 77.0, 64.0, 0.36, "circle"
+                elif cam_slot == 1:
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 24.0, 64.0, 0.38, "rounded"
+                else:
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "hidden", 50.0, 50.0, 1.0, "full"
             else:
-                comp = "checklist"
-                layout = card_layout
-                sfx = "pop"
+                if cam_slot == 0:
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 18.0, 68.0, 0.42, "rounded"
+                elif cam_slot == 1:
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 82.0, 68.0, 0.40, "circle"
+                else:
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "hidden", 50.0, 50.0, 1.0, "full"
+
+            if any(k in txt for k in ("VS", "对比", "以前", "传统", "区别", "手剪", "人工")):
+                comp = _pick_non_repeating("vs_split")
+                sfx = "slam"
+                trans = "zoom_punch"
+            elif any(k in txt for k in ("第一", "第二", "第三", "01", "02", "03", "重点", "核心", "真相")):
+                comp = _pick_non_repeating("chapter_impact")
+                layout = "hidden"
+                sfx = "boom_sub"
+                trans = "slam"
+            elif re.search(r"\d+(?:\.\d+)?(?:%|倍|万|亿|小时|分钟|秒|天|套|个)", txt):
+                comp = _pick_non_repeating("stat_counter" if idx % 2 == 0 else "chart_reveal")
+                sfx = "tick"
+                trans = "crossfade"
+            elif any(k in txt for k in ("代码", "提示词", "命令", "Prompt", "Agent", "CLI", "终端", "API")):
+                comp = _pick_non_repeating("code_diff_terminal" if idx % 2 == 0 else "typewriter_board")
+                sfx = "keyboard"
+                trans = "crossfade"
+            elif any(k in txt for k in ("流程", "步骤", "逻辑", "工作流", "自动", "串联", "流水线")):
+                comp = _pick_non_repeating("diagram_flow")
+                sfx = "whoosh"
+                trans = "crossfade"
+            elif any(k in txt for k in ("评论", "有人问", "吐槽", "粉丝", "网友", "公众号", "文章")):
+                comp = _pick_non_repeating("chat_bubble_flow" if idx % 2 == 0 else "typewriter_board")
+                sfx = "notification"
+                trans = "crossfade"
+            elif any(k in txt for k in ("素材", "特效", "界面", "UI", "工作台", "预览", "实拍")):
+                comp = _pick_non_repeating("broll_stage" if idx % 2 == 0 else "torn_paper_gallery")
+                sfx = "whoosh"
+                trans = "crossfade"
+            elif style_preset == "magazine_collage" and red_stamp_count < 2 and idx in (2, max(4, total_rows // 2)):
+                comp = _pick_non_repeating("magazine_collage")
+                sfx = "stamp_thud"
+                trans = "zoom_punch"
+            else:
+                comp = _pick_non_repeating("typewriter_board")
+                sfx = "keyboard" if comp == "typewriter_board" else "pop"
+                trans = "crossfade"
+            recent_visuals.append(comp)
 
         texture = "2d_canvas" if comp == "kinetic_wall" else preset.default_texture
         headline = main_title if idx == 0 else _pick_headline(txt, main_title)
@@ -211,6 +408,8 @@ def generate_planning_table(
             topic_title=main_title,
             words=win_words or None,
         )
+        if comp == "clean_talk" and idx % 2 == 1:
+            data["punch_in"] = True
 
         rows.append(
             PlanningRow(
@@ -223,11 +422,17 @@ def generate_planning_table(
                 component_type=comp,
                 texture=texture,
                 speaker_layout=layout,  # type: ignore[arg-type]
+                speaker_x=spk_x,
+                speaker_y=spk_y,
+                speaker_scale=spk_scale,
+                speaker_shape=spk_shape,  # type: ignore[arg-type]
+                speaker_outline=spk_outline,
                 title=headline,
-                subtitle=txt[:36],
-                visual_action=f"在 {trig_time:.2f}s 关键词「{trig_word}」处触发 {comp} ({texture})",
+                subtitle=txt[:42],
+                visual_action=f"在 {trig_time:.2f}s 关键词「{trig_word}」处触发 {comp}",
                 sticker_text=trig_word[:6] if comp in ("magazine_collage", "halftone_sticker") else "",
                 sfx=sfx,  # type: ignore[arg-type]
+                transition_in=trans,  # type: ignore[arg-type]
                 auto_snapped=snapped,
                 data=data,
             )
@@ -275,6 +480,25 @@ def build_structured_scene_data(
         base["visual_cue"] = visual_cue
     if words:
         base["words"] = words
+
+    if comp == "clean_talk":
+        return {
+            **base,
+            "keyword": primary_kw[:8] if primary_kw else "",
+            "kicker": (role or "").upper()[:10],
+            "anchor": "top_right" if idx % 2 == 0 else "top_left",
+            "punch_in": bool(idx % 2 == 1),
+        }
+
+    if comp == "typewriter_board":
+        lines = [c[:18] for c in clauses[:3]] or [headline[:18]]
+        return {
+            **base,
+            "header": f"NOTE // {clean_topic[:14]}",
+            "lines": lines,
+            "highlight": primary_kw[:8],
+            "footer": f"KEY: {primary_kw}" if primary_kw else "",
+        }
 
     if comp == "magazine_collage":
         return {
@@ -640,6 +864,11 @@ def planning_table_to_storyboard(
                 trigger_word=row.trigger_word,
                 trigger_time=trig_t,
                 speaker_layout=row.speaker_layout,
+                speaker_x=row.speaker_x,
+                speaker_y=row.speaker_y,
+                speaker_scale=row.speaker_scale,
+                speaker_shape=row.speaker_shape,
+                speaker_outline=row.speaker_outline,
                 title=row.title,
                 subtitle=row.subtitle,
                 badge=row.roll_type.upper(),
@@ -652,38 +881,88 @@ def planning_table_to_storyboard(
     total = snap_time_to_frame(max(table.duration_sec, scenes[-1].end if scenes else 3.0), table.fps)
     chapters = _derive_dynamic_chapters(scenes, total, table.fps)
 
+    def _chunk_short_caption(
+        text: str,
+        s_t: float,
+        e_t: float,
+        words: list[dict[str, Any]],
+        max_chars: int = 12,
+    ) -> list[tuple[float, float, str, list[dict[str, Any]]]]:
+        clean = text.strip()
+        if not clean:
+            return []
+        if len(clean) <= max_chars + 2:
+            return [(s_t, max(s_t + 0.25, e_t), clean, words)]
+        # Split by Chinese/English punctuation first, then balance into 7-12 char single-line chunks
+        raw_parts = [p.strip() for p in re.split(r"[，。！？；、,.!?;]+", clean) if p.strip()]
+        chunks: list[str] = []
+        for part in raw_parts:
+            if len(part) <= max_chars + 2:
+                if chunks and len(chunks[-1]) + len(part) <= max_chars:
+                    chunks[-1] = f"{chunks[-1]} {part}"
+                else:
+                    chunks.append(part)
+            else:
+                step = max(6, min(max_chars, (len(part) + 1) // 2))
+                for k in range(0, len(part), step):
+                    seg_p = part[k : k + step].strip()
+                    if seg_p:
+                        chunks.append(seg_p)
+        if not chunks:
+            return [(s_t, max(s_t + 0.25, e_t), clean, words)]
+
+        total_len = sum(max(1, len(c)) for c in chunks) or 1
+        out_chunks: list[tuple[float, float, str, list[dict[str, Any]]]] = []
+        cur_t = s_t
+        for ci, ch in enumerate(chunks):
+            dur = (e_t - s_t) * (max(1, len(ch)) / total_len)
+            nxt_t = e_t if ci == len(chunks) - 1 else snap_time_to_frame(min(e_t, cur_t + dur), table.fps)
+            nxt_t = max(cur_t + 0.22, nxt_t)
+            ch_words = [w for w in words if cur_t - 0.04 <= float(w.get("start", cur_t)) <= nxt_t + 0.04]
+            out_chunks.append((cur_t, nxt_t, ch, ch_words))
+            cur_t = nxt_t
+        return out_chunks
+
     subtitles: list[VideoLabSubtitle] = []
+    sub_id = 1
+    max_sub_chars = 11 if table.height > table.width else 18
     if segments:
-        for i, seg in enumerate(segments):
+        for seg in segments:
             s_t = snap_time_to_frame(float(seg.get("out_start", seg.get("start", 0.0))), table.fps)
             e_t = snap_time_to_frame(float(seg.get("out_end", seg.get("end", s_t + 1.0))), table.fps)
             txt = str(seg.get("text", "")).strip()
             seg_words = seg.get("words") if isinstance(seg.get("words"), list) else []
-            subtitles.append(
-                VideoLabSubtitle(
-                    id=i + 1,
-                    start=s_t,
-                    end=max(s_t + 0.2, e_t),
-                    zh=txt,
-                    en=str(seg.get("en", "")),
-                    highlights=_extract_salient_keywords(txt)[:2],
-                    words=seg_words,
+            for cs, ce, ctxt, cwords in _chunk_short_caption(txt, s_t, e_t, seg_words, max_chars=max_sub_chars):
+                subtitles.append(
+                    VideoLabSubtitle(
+                        id=sub_id,
+                        start=cs,
+                        end=ce,
+                        zh=ctxt,
+                        en=str(seg.get("en", "")),
+                        highlights=_extract_salient_keywords(ctxt)[:2],
+                        words=cwords,
+                    )
                 )
-            )
+                sub_id += 1
     else:
-        for i, row in enumerate(table.rows):
+        for row in table.rows:
             row_words = row.data.get("words") if isinstance(row.data.get("words"), list) else []
-            subtitles.append(
-                VideoLabSubtitle(
-                    id=i + 1,
-                    start=row.start,
-                    end=row.end,
-                    zh=row.subtitle or row.title,
-                    en="",
-                    highlights=[row.trigger_word] if row.trigger_word else [],
-                    words=row_words,
+            txt = row.subtitle or row.title
+            for cs, ce, ctxt, cwords in _chunk_short_caption(txt, row.start, row.end, row_words, max_chars=max_sub_chars):
+                hl = [row.trigger_word] if (row.trigger_word and row.trigger_word in ctxt) else _extract_salient_keywords(ctxt)[:1]
+                subtitles.append(
+                    VideoLabSubtitle(
+                        id=sub_id,
+                        start=cs,
+                        end=ce,
+                        zh=ctxt,
+                        en="",
+                        highlights=hl,
+                        words=cwords,
+                    )
                 )
-            )
+                sub_id += 1
 
     return VideoLabStoryboard(
         title=table.title,
