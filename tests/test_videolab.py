@@ -1969,6 +1969,25 @@ def test_permanent_regression_gates_20_components_routes_and_av_qa(tmp_path: Pat
     assert cpu_8gb["gl"] == "auto"
     assert cpu_8gb["hardware_acceleration"] == "disable"
 
+    # Verify /api/videolab/health exposes render_hardware and bundle fingerprint tracks studio/public static assets
+    from fastapi.testclient import TestClient
+    from videolab.render_bridge import _compute_studio_src_fingerprint
+
+    hc = TestClient(videolab_app).get("/api/videolab/health")
+    assert hc.status_code == 200
+    rh = hc.json().get("render_hardware") or {}
+    assert "concurrency" in rh and "gl" in rh and "hardware_acceleration" in rh
+
+    fake_studio = tmp_path / "fake_studio"
+    (fake_studio / "src").mkdir(parents=True)
+    (fake_studio / "public").mkdir(parents=True)
+    (fake_studio / "src" / "index.ts").write_text("export {};\n", encoding="utf-8")
+    (fake_studio / "public" / "grain_256.png").write_bytes(b"v1")
+    fp1 = _compute_studio_src_fingerprint(fake_studio)
+    (fake_studio / "public" / "grain_256.png").write_bytes(b"v2_changed")
+    fp2 = _compute_studio_src_fingerprint(fake_studio)
+    assert fp1 != fp2, "Bundle fingerprint must invalidate when studio/public static asset changes"
+
 
 
 

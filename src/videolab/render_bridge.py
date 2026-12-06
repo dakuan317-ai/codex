@@ -180,6 +180,13 @@ def _compute_studio_src_fingerprint(studio_dir: Path) -> str:
             if p.is_file() and p.suffix in (".ts", ".tsx", ".css", ".json"):
                 st = p.stat()
                 h.update(f"{p.relative_to(studio_dir)}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
+    pub_dir = studio_dir / "public"
+    if pub_dir.exists():
+        for p in sorted(pub_dir.iterdir()):
+            # Include static studio assets like grain_256.png while skipping transient per-run public/assets/
+            if p.is_file():
+                st = p.stat()
+                h.update(f"{p.relative_to(studio_dir)}:{st.st_mtime_ns}:{st.st_size}\n".encode("utf-8"))
     pkg = studio_dir / "package.json"
     if pkg.exists():
         st = pkg.stat()

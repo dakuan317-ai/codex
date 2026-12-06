@@ -236,6 +236,8 @@ def seed_demo_media() -> dict[str, Any]:
 
 @app.get("/api/videolab/health")
 def health() -> dict[str, Any]:
+    from .render_bridge import detect_render_hardware
+
     return {
         "status": "ok",
         "module": "videolab",
@@ -244,6 +246,7 @@ def health() -> dict[str, Any]:
         "ffprobe": shutil.which("ffprobe") or "",
         "chrome": shutil.which("google-chrome") or shutil.which("chromium") or "",
         "ui_attached": (UI_DIST_DIR / "index.html").exists(),
+        "render_hardware": detect_render_hardware("commercial"),
         "neon_alias_cmd": 'echo "alias neon=\'agy --model gemini-4-neon-high --dangerously-skip-permissions\'" >> ~/.zshrc && source ~/.zshrc',
     }
 

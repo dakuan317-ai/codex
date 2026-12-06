@@ -209,6 +209,16 @@ export interface HealthInfo {
   ffprobe: string;
   chrome: string;
   ui_attached: boolean;
+  render_hardware?: {
+    cpu_count: number;
+    ram_gb: number;
+    has_gpu: boolean;
+    gpu_name: string;
+    vram_mb: number;
+    concurrency: number;
+    gl: string;
+    hardware_acceleration: string;
+  };
   neon_alias_cmd: string;
 }
 
