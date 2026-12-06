@@ -179,12 +179,59 @@ export const PlanningView: React.FC<Props> = ({
     }
   };
 
-  const handleVideoIngest = async () => {
-    const target = refVideoPath.trim() || demoMedia?.before_video;
-    if (!target) {
-      onToast("请先输入口播视频路径或点击顶部「演示素材」");
-      return;
+  const cleanFilePath = (raw: string): string =>
+    raw
+      .trim()
+      .replace(/^["'“”]+|["'“”]+$/g, "")
+      .trim();
+
+  const videoInputRef = React.useRef<HTMLInputElement | null>(null);
+  const pendingVideoActionRef = React.useRef<((pickedPath: string) => void) | null>(null);
+
+  const pickVideoFile = async (onPicked?: (pickedPath: string) => void): Promise<string> => {
+    const desktopApi = (window as unknown as { videolabDesktop?: { selectVideoFile?: () => Promise<string> } }).videolabDesktop;
+    if (desktopApi?.selectVideoFile) {
+      const picked = cleanFilePath((await desktopApi.selectVideoFile()) || "");
+      if (picked) {
+        setRefVideoPath(picked);
+        onPicked?.(picked);
+      }
+      return picked;
     }
+    if (videoInputRef.current) {
+      pendingVideoActionRef.current = onPicked || null;
+      videoInputRef.current.click();
+    }
+    return "";
+  };
+
+  const handleBrowserVideoUpload = async (file?: File | null) => {
+    if (!file) return;
+    setBusy("upload_video");
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await fetch("/api/videolab/upload", { method: "POST", body: fd });
+      if (!res.ok) throw new Error(await res.text());
+      const data = (await res.json()) as { path?: string };
+      const uploaded = cleanFilePath(data.path || "");
+      if (uploaded) {
+        setRefVideoPath(uploaded);
+        onToast(`已选择视频：${file.name}`);
+        const cb = pendingVideoActionRef.current;
+        pendingVideoActionRef.current = null;
+        if (cb) cb(uploaded);
+      }
+    } catch (e) {
+      onToast(`视频上传失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const runVideoIngestWithPath = async (rawTarget: string) => {
+    const target = cleanFilePath(rawTarget);
+    if (!target) return;
     setBusy("ingest");
     try {
       const res = await videolabApi.videoToPlanning({
@@ -219,10 +266,28 @@ export const PlanningView: React.FC<Props> = ({
     }
   };
 
+  const handleVideoIngest = async () => {
+    const cleaned = cleanFilePath(refVideoPath);
+    if (cleaned) {
+      if (cleaned !== refVideoPath) setRefVideoPath(cleaned);
+      await runVideoIngestWithPath(cleaned);
+      return;
+    }
+    const picked = await pickVideoFile((p) => {
+      void runVideoIngestWithPath(p);
+    });
+    if (!picked && demoMedia?.before_video) {
+      await runVideoIngestWithPath(demoMedia.before_video);
+    }
+  };
+
   const handleMattePortrait = async () => {
-    const target = refVideoPath.trim() || ingestedSpeaker || demoMedia?.before_video;
+    let target = cleanFilePath(refVideoPath) || ingestedSpeaker || demoMedia?.before_video || "";
     if (!target) {
-      onToast("请先指定口播视频路径或点击顶部「演示素材」");
+      target = await pickVideoFile();
+    }
+    if (!target) {
+      onToast("请先选择口播视频文件");
       return;
     }
     setBusy("matting");
@@ -253,9 +318,12 @@ export const PlanningView: React.FC<Props> = ({
   };
 
   const handleDetectFace = async () => {
-    const target = refVideoPath.trim() || ingestedSpeaker || demoMedia?.before_video;
+    let target = cleanFilePath(refVideoPath) || ingestedSpeaker || demoMedia?.before_video || "";
     if (!target) {
-      onToast("请先指定口播视频路径或点击顶部「演示素材」");
+      target = await pickVideoFile();
+    }
+    if (!target) {
+      onToast("请先选择口播视频文件");
       return;
     }
     setBusy("face");
@@ -316,9 +384,12 @@ export const PlanningView: React.FC<Props> = ({
   };
 
   const handleAnalyzeRef = async () => {
-    const target = refVideoPath.trim() || demoMedia?.after_video;
+    let target = cleanFilePath(refVideoPath) || demoMedia?.after_video || "";
     if (!target) {
-      onToast("请先输入对标视频路径或点击顶部「演示素材」");
+      target = await pickVideoFile();
+    }
+    if (!target) {
+      onToast("请先选择对标视频文件");
       return;
     }
     setBusy("style");
@@ -335,9 +406,12 @@ export const PlanningView: React.FC<Props> = ({
   };
 
   const handleMakeSticker = async () => {
-    const target = refVideoPath.trim() || ingestedSpeaker || demoMedia?.before_video;
+    let target = cleanFilePath(refVideoPath) || ingestedSpeaker || demoMedia?.before_video || "";
     if (!target) {
-      onToast("请先指定源视频路径或生成演示素材");
+      target = await pickVideoFile();
+    }
+    if (!target) {
+      onToast("请先选择源视频文件");
       return;
     }
     setBusy("sticker");
@@ -969,13 +1043,28 @@ export const PlanningView: React.FC<Props> = ({
             )}
           </CardHeader>
           <CardContent className="px-4 space-y-2.5">
+            <input
+              ref={videoInputRef}
+              type="file"
+              accept="video/*,.mp4,.mov,.mkv,.avi,.webm,.m4v"
+              className="hidden"
+              onChange={(e) => {
+                const f = e.target.files?.[0];
+                void handleBrowserVideoUpload(f);
+                e.currentTarget.value = "";
+              }}
+            />
             <div className="flex gap-2">
               <Input
                 value={refVideoPath}
-                onChange={(e) => setRefVideoPath(e.target.value)}
-                placeholder={demoMedia?.after_video || "输入口播/对标视频路径 (MP4)..."}
+                onChange={(e) => setRefVideoPath(cleanFilePath(e.target.value))}
+                placeholder={demoMedia?.after_video || "点击「选择视频」或粘贴本地视频路径..."}
                 className="h-8 bg-bg-2 border-border text-xs"
               />
+              <Button size="sm" variant="outline" onClick={() => void pickVideoFile()} disabled={!!busy}>
+                <Upload className="h-3.5 w-3.5" />
+                选择视频
+              </Button>
               <Button size="sm" variant="outline" onClick={handleAnalyzeRef} disabled={!!busy}>
                 拆解风格
               </Button>

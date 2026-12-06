@@ -314,9 +314,10 @@ def _guard_local_path(raw_path: str) -> str:
 
     if not raw_path or not raw_path.strip():
         return raw_path
-    if raw_path.strip().startswith(("http://", "https://", "data:")):
-        return raw_path.strip()
-    return str(assert_safe_local_path(raw_path, VIDEOLAB_ROOT))
+    cleaned = raw_path.strip().strip('"').strip("'").strip("“”").strip()
+    if cleaned.startswith(("http://", "https://", "data:")):
+        return cleaned
+    return str(assert_safe_local_path(cleaned, VIDEOLAB_ROOT))
 
 
 @app.get("/api/videolab/files/{rel_path:path}")

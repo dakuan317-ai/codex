@@ -204,11 +204,15 @@ async function createWindow() {
 }
 
 ipcMain.handle("dialog:selectVideo", async () => {
-  const res = await dialog.showOpenDialog({
+  const opts: Electron.OpenDialogOptions = {
     title: "选择口播或数字人视频",
     properties: ["openFile"],
-    filters: [{ name: "视频文件", extensions: ["mp4", "mov", "mkv", "avi", "webm"] }],
-  });
+    filters: [
+      { name: "视频文件", extensions: ["mp4", "mov", "mkv", "avi", "webm", "m4v"] },
+      { name: "所有文件", extensions: ["*"] },
+    ],
+  };
+  const res = mainWindow ? await dialog.showOpenDialog(mainWindow, opts) : await dialog.showOpenDialog(opts);
   if (res.canceled || res.filePaths.length === 0) return "";
   return res.filePaths[0];
 });

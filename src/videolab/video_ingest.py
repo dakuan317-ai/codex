@@ -78,9 +78,10 @@ def ingest_video_to_planning_table(
     faster-whisper word-level ASR -> intelligent rough cut -> optional VP9-Alpha portrait matting ->
     keyword-millisecond beat-sync《视觉编排表》-> optional LLM enrichment -> Preflight Auto-Fix.
     """
-    vid = Path(video_path).resolve()
+    cleaned_path = str(video_path).strip().strip('"').strip("'").strip("“”").strip()
+    vid = Path(cleaned_path).resolve()
     if not vid.exists():
-        raise FileNotFoundError(f"输入视频不存在: {video_path}")
+        raise FileNotFoundError(f"输入视频不存在: {cleaned_path}")
     wdir = Path(work_dir).resolve()
     wdir.mkdir(parents=True, exist_ok=True)
 
