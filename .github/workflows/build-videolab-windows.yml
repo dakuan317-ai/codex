@@ -41,17 +41,16 @@ jobs:
           path: videolab-desktop/release/*.exe
 
       - name: Publish to GitHub Release (1-Click Direct .exe Download)
-        shell: powershell
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.event.inputs.release_tag || github.ref_name || 'videolab-v1.0.0' }}
         run: |
-          $tag = $env:TAG_NAME
-          if (-not $tag -or $tag -eq "main") { $tag = "videolab-v1.0.0" }
-          $exe = (Get-ChildItem "videolab-desktop\release\*.exe" | Select-Object -First 1).FullName
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $exe --title "VideoLab Pro $tag (Windows .exe)" --notes "Standalone Windows x64 installer bundling VideoLab Pro AI Workbench, FFmpeg, Node.js, and Remotion Studio with automatic GTX 1660 Ti / NVIDIA GPU hardware acceleration."
-          } else {
-            gh release upload $tag $exe --clobber
-          }
+          tag="$TAG_NAME"
+          if [ -z "$tag" ] || [ "$tag" = "main" ]; then tag="videolab-v1.0.0"; fi
+          exe="$(ls videolab-desktop/release/*.exe | head -n 1)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$exe" --clobber
+          else
+            gh release create "$tag" "$exe" --title "VideoLab Pro $tag (Windows .exe)" --notes "Standalone Windows x64 installer bundling VideoLab Pro AI Workbench, FFmpeg, Node.js, offline Remotion headless browser, and Remotion Studio with automatic GTX 1660 Ti / NVIDIA GPU hardware acceleration."
+          fi
