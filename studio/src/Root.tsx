@@ -3,6 +3,8 @@ import { Composition } from "remotion";
 import { TalkingHeadShow } from "./compositions/TalkingHeadShow";
 import { DEFAULT_THEME } from "./theme";
 import { StoryboardProps } from "./types";
+import { VideoLabShow } from "./videolab/VideoLabShow";
+import { VideoLabStoryboardProps } from "./videolab/types";
 
 const defaultProps: StoryboardProps = {
   title: "AI 自动剪辑模板预览",
@@ -100,6 +102,58 @@ export const RemotionRoot: React.FC = () => {
         height={1920}
         defaultProps={{ ...defaultProps, width: 1080, height: 1920 }}
         calculateMetadata={({ props }: { props: StoryboardProps }) => ({
+          durationInFrames: Math.max(30, Math.round(props.duration_sec * props.fps)),
+          fps: props.fps || 30,
+          width: props.width || 1080,
+          height: props.height || 1920,
+        })}
+      />
+      <Composition
+        id="VideoLabLandscape"
+        component={VideoLabShow}
+        durationInFrames={360}
+        fps={30}
+        width={1920}
+        height={1080}
+        defaultProps={{
+          ...(defaultProps as unknown as VideoLabStoryboardProps),
+          theme: {
+            ...DEFAULT_THEME,
+            preset_id: "magazine_collage",
+            enable_halftone: true,
+            enable_stop_motion_jitter: true,
+            bg_primary: "#0F172A",
+            danger: "#E11D48",
+          },
+        }}
+        calculateMetadata={({ props }: { props: VideoLabStoryboardProps }) => ({
+          durationInFrames: Math.max(30, Math.round(props.duration_sec * props.fps)),
+          fps: props.fps || 30,
+          width: props.width || 1920,
+          height: props.height || 1080,
+        })}
+      />
+      <Composition
+        id="VideoLabPortrait"
+        component={VideoLabShow}
+        durationInFrames={360}
+        fps={30}
+        width={1080}
+        height={1920}
+        defaultProps={{
+          ...(defaultProps as unknown as VideoLabStoryboardProps),
+          width: 1080,
+          height: 1920,
+          theme: {
+            ...DEFAULT_THEME,
+            preset_id: "magazine_collage",
+            enable_halftone: true,
+            enable_stop_motion_jitter: true,
+            bg_primary: "#0F172A",
+            danger: "#E11D48",
+          },
+        }}
+        calculateMetadata={({ props }: { props: VideoLabStoryboardProps }) => ({
           durationInFrames: Math.max(30, Math.round(props.duration_sec * props.fps)),
           fps: props.fps || 30,
           width: props.width || 1080,

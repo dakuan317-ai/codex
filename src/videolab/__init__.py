@@ -1,0 +1,43 @@
+"""VideoLab: Standalone Multi-Track, Vibe Motion, Magazine Beat-Sync & Visual QA Workbench."""
+
+from .schema import (
+    ColorPalette,
+    KeyframeAudit,
+    MotionScene,
+    MotionTexture,
+    NormalizedRect,
+    PlanningRow,
+    PreflightIssue,
+    PreflightReport,
+    ShotcraftRecipe,
+    StylePreset,
+    StyleRulePack,
+    TimelineClip,
+    TimelineProject,
+    Track,
+    TransitionSpec,
+    VideoLabStoryboard,
+    VisualPlanningTable,
+    VisualQAReport,
+)
+
+__all__ = [
+    "ColorPalette",
+    "KeyframeAudit",
+    "MotionScene",
+    "MotionTexture",
+    "NormalizedRect",
+    "PlanningRow",
+    "PreflightIssue",
+    "PreflightReport",
+    "ShotcraftRecipe",
+    "StylePreset",
+    "StyleRulePack",
+    "TimelineClip",
+    "TimelineProject",
+    "Track",
+    "TransitionSpec",
+    "VideoLabStoryboard",
+    "VisualPlanningTable",
+    "VisualQAReport",
+]

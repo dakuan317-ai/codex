@@ -1,0 +1,1461 @@
+import React, { useEffect, useState } from "react";
+import {
+  CheckCircle2,
+  Download,
+  Eye,
+  FileText,
+  Film,
+  Image as ImageIcon,
+  KeyRound,
+  Layers,
+  Music,
+  Palette,
+  Pencil,
+  Play,
+  ShieldCheck,
+  Sparkles,
+  Sticker,
+  Upload,
+  Wand2,
+  X,
+} from "lucide-react";
+import { Badge } from "./ui/badge";
+import { Button } from "./ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "./ui/card";
+import { Input } from "./ui/input";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "./ui/table";
+import { Textarea } from "./ui/textarea";
+import type {
+  AssetAmmunition,
+  BridgedMedia,
+  MotionTexture,
+  PackagingResult,
+  PlanningRow,
+  PreflightReport,
+  StylePreset,
+  StylePresetId,
+  StyleRulePack,
+  VisualPlanningTable,
+  VisualQAReport,
+} from "../types";
+import { videolabApi } from "../api";
+
+const COMPONENT_TYPES = [
+  "magazine_collage",
+  "vs_split",
+  "chapter_impact",
+  "kinetic_wall",
+  "halftone_sticker",
+  "spotlight_focus",
+  "code_diff_terminal",
+  "chart_reveal",
+  "chat_bubble_flow",
+  "torn_paper_gallery",
+  "outro_cta",
+  "opener_wall",
+  "behind_head",
+  "checklist",
+  "timeline",
+  "prompt_box",
+  "stat_counter",
+  "diagram_flow",
+  "notify_stack",
+  "broll_stage",
+];
+
+const TEXTURES: MotionTexture[] = ["2d_canvas", "spring_ui", "camera_3d", "shader_fx"];
+const SFX_LIST = [
+  "none", "pop", "whoosh", "swoosh_deep", "tick", "chime", "slam", "stamp_thud",
+  "paper_rip", "glitch", "riser", "shutter", "keyboard", "notification", "sparkle",
+  "error_buzz", "countdown_beep",
+];
+const TRANSITIONS = ["zoom_punch", "slam", "wipe_left", "glitch", "crossfade", "cut"];
+
+interface Props {
+  stylePreset: StylePresetId;
+  presets: StylePreset[];
+  assets: AssetAmmunition | null;
+  onPresetChange: (id: StylePresetId) => void;
+  table: VisualPlanningTable;
+  onTableChange: (t: VisualPlanningTable) => void;
+  preflight: PreflightReport | null;
+  onPreflightChange: (r: PreflightReport) => void;
+  styleRules: StyleRulePack | null;
+  onStyleRulesChange: (r: StyleRulePack) => void;
+  demoMedia: { before_video: string; after_video: string } | null;
+  bridgedMedia?: BridgedMedia | null;
+  onRenderedOutput: (url: string, path: string, qa?: VisualQAReport) => void;
+  onOpenSettings?: () => void;
+  onToast: (msg: string) => void;
+}
+
+export const PlanningView: React.FC<Props> = ({
+  stylePreset,
+  presets,
+  assets,
+  onPresetChange,
+  table,
+  onTableChange,
+  preflight,
+  onPreflightChange,
+  styleRules,
+  onStyleRulesChange,
+  demoMedia,
+  bridgedMedia,
+  onRenderedOutput,
+  onOpenSettings,
+  onToast,
+}) => {
+  const [scriptInput, setScriptInput] = useState(
+    "以前手剪一条口播要3小时，VS现在AI只需19秒。\n第一条核心规则就是不要割韭菜，直接喂一条对标视频。\n这20种动效风格全用2D画布画出来，8G内存也不会爆。"
+  );
+  const [refVideoPath, setRefVideoPath] = useState(demoMedia?.after_video || "");
+  const [aspect, setAspect] = useState<"16:9" | "9:16">(table.height > table.width ? "9:16" : "16:9");
+  const [stickerPreview, setStickerPreview] = useState("");
+  const [stickerPath, setStickerPath] = useState("");
+  const [ingestedSpeaker, setIngestedSpeaker] = useState(
+    bridgedMedia?.alpha_video_path || bridgedMedia?.avatar_video_path || ""
+  );
+  const [ingestedAudio, setIngestedAudio] = useState(bridgedMedia?.audio_path || "");
+  const [speakerHasAlpha, setSpeakerHasAlpha] = useState(
+    Boolean(bridgedMedia?.has_real_alpha ?? table.speaker_has_alpha)
+  );
+  const [mattingQuality, setMattingQuality] = useState<"fast" | "high">("fast");
+  const [mattingProvider, setMattingProvider] = useState<"auto" | "fal_bria" | "replicate_rvm" | "custom_http" | "local">("auto");
+  const [mattingSegmentsOnly, setMattingSegmentsOnly] = useState(true);
+  const [enhanceVoiceOn, setEnhanceVoiceOn] = useState(true);
+  const [qualityPreset, setQualityPreset] = useState<"commercial" | "preview">("commercial");
+  const [customBgmList, setCustomBgmList] = useState<Array<{ id: string; name: string; path: string; url: string; size_kb: number }>>([]);
+  const [selectedBgmPath, setSelectedBgmPath] = useState("");
+  const [dualOutputs, setDualOutputs] = useState<{ portraitUrl?: string; landscapeUrl?: string } | null>(null);
+  const [expandedRowId, setExpandedRowId] = useState<number | null>(null);
+  const [stillPreview, setStillPreview] = useState<{ rowId: number; url: string; timestamp: number; comp: string } | null>(null);
+  const [coverAspect, setCoverAspect] = useState<"9:16" | "3:4" | "16:9">("9:16");
+  const [coverResult, setCoverResult] = useState<{ preview_url: string; download_url: string; aspect: string; width: number; height: number } | null>(null);
+  const [packaging, setPackaging] = useState<PackagingResult | null>(null);
+  const [busy, setBusy] = useState<string>("");
+
+  useEffect(() => {
+    void videolabApi.listBgmLibrary().then((res) => {
+      setCustomBgmList(res.custom_bgm || []);
+    }).catch(() => {});
+    void videolabApi.getSettings().then((cfg) => {
+      if (cfg.render_quality_preset === "preview" || cfg.render_quality_preset === "commercial") {
+        setQualityPreset(cfg.render_quality_preset);
+      }
+    }).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (!bridgedMedia) return;
+    const spk = bridgedMedia.alpha_video_path || bridgedMedia.avatar_video_path;
+    if (spk) setIngestedSpeaker(spk);
+    if (bridgedMedia.audio_path) setIngestedAudio(bridgedMedia.audio_path);
+    setSpeakerHasAlpha(Boolean(bridgedMedia.has_real_alpha));
+  }, [bridgedMedia]);
+
+  const activePreset = presets.find((p) => p.id === stylePreset);
+  const palette = styleRules?.palette || activePreset?.palette;
+
+  const handleApplyTemplate = async (tplId: string) => {
+    setBusy("tpl");
+    try {
+      const res = await videolabApi.applyTemplate(tplId);
+      onTableChange(res.planning_table);
+      onPresetChange(res.planning_table.style_preset);
+      onPreflightChange(res.preflight);
+      onToast(`已一键套用整片模板「${res.planning_table.title}」(${res.planning_table.rows.length} 镜头)`);
+    } catch (e) {
+      onToast(`套用失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleVideoIngest = async () => {
+    const target = refVideoPath.trim() || demoMedia?.before_video;
+    if (!target) {
+      onToast("请先输入口播视频路径或点击顶部「演示素材」");
+      return;
+    }
+    setBusy("ingest");
+    try {
+      const res = await videolabApi.videoToPlanning({
+        video_path: target,
+        aspect,
+        fps: table.fps || 30,
+        style_preset: stylePreset,
+        bgm_mood: table.bgm_mood || "magazine_funk",
+        rough_cut: true,
+        use_llm: true,
+        enhance_voice: enhanceVoiceOn,
+        detect_face: true,
+        matte_portrait: speakerHasAlpha,
+        matting_quality: mattingQuality,
+        fallback_script: scriptInput,
+      });
+      setIngestedSpeaker(res.clean_video);
+      setIngestedAudio(res.clean_audio);
+      if (res.planning_table.speaker_has_alpha) setSpeakerHasAlpha(true);
+      onTableChange({
+        ...res.planning_table,
+        subtitle_position: table.subtitle_position || "standard",
+        subtitle_size: table.subtitle_size || "md",
+        subtitle_style: table.subtitle_style || "stroke",
+      });
+      onPreflightChange(res.preflight);
+      onToast(`视频 ASR + 广播级人声 + 动态人脸探测完成 (${res.asr_mode})，已生成 ${res.planning_table.rows.length} 行毫秒卡点编排表`);
+    } catch (e) {
+      onToast(`视频解析失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleMattePortrait = async () => {
+    const target = refVideoPath.trim() || ingestedSpeaker || demoMedia?.before_video;
+    if (!target) {
+      onToast("请先指定口播视频路径或点击顶部「演示素材」");
+      return;
+    }
+    setBusy("matting");
+    try {
+      const bhRow = table.rows.find((r) => r.component_type === "chapter_impact" || r.component_type === "magazine_collage") || table.rows[0];
+      const sliceArgs =
+        mattingSegmentsOnly && bhRow
+          ? { start_sec: bhRow.start, end_sec: Math.max(bhRow.start + 1.0, bhRow.end) }
+          : {};
+      const res = await videolabApi.mattePortrait({
+        video_path: target,
+        quality: mattingQuality,
+        engine: "auto",
+        provider: mattingProvider,
+        ...sliceArgs,
+      });
+      setIngestedSpeaker(res.alpha_video);
+      setSpeakerHasAlpha(true);
+      onTableChange({ ...table, speaker_has_alpha: true });
+      const saveTip = res.cost_saved_pct ? ` · 仅抠目标片段省费 ${res.cost_saved_pct}%` : "";
+      const fbTip = res.fallback_reason ? ` (${res.fallback_reason})` : "";
+      onToast(`人像透明抠像完成 [${res.engine_used} · ${res.frame_count}帧${saveTip}]${fbTip}，已开启「字在人后」三层合成！`);
+    } catch (e) {
+      onToast(`人像抠像失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleDetectFace = async () => {
+    const target = refVideoPath.trim() || ingestedSpeaker || demoMedia?.before_video;
+    if (!target) {
+      onToast("请先指定口播视频路径或点击顶部「演示素材」");
+      return;
+    }
+    setBusy("face");
+    try {
+      const fb = await videolabApi.detectFace(target);
+      const nextTable = { ...table, face_box: fb };
+      const pre = await videolabApi.preflightPlanning(nextTable, true);
+      onTableChange(pre.planning_table);
+      onPreflightChange(pre.preflight);
+      onToast(`动态人脸框探测完成 (${fb.engine_used})：中心 (${fb.cx}, ${fb.cy})，贴纸推荐锚点 ${fb.recommended_anchor}`);
+    } catch (e) {
+      onToast(`人脸探测失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleGenerate = async () => {
+    setBusy("generate");
+    try {
+      const lines = scriptInput
+        .split(/\n+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const segDur = 3.0;
+      const segments = lines.map((text, idx) => ({
+        id: idx + 1,
+        out_start: idx * segDur,
+        out_end: (idx + 1) * segDur,
+        text,
+      }));
+      const res = await videolabApi.generatePlanning({
+        title: table.title || "AI 导演全自动剪辑实战",
+        duration_sec: Math.max(6, lines.length * segDur),
+        aspect,
+        fps: table.fps || 30,
+        style_preset: stylePreset,
+        segments,
+        auto_fix: true,
+      });
+      onTableChange({
+        ...res.planning_table,
+        bgm_mood: table.bgm_mood || "magazine_funk",
+        speaker_has_alpha: speakerHasAlpha,
+        subtitle_position: table.subtitle_position || "standard",
+        subtitle_size: table.subtitle_size || "md",
+        subtitle_style: table.subtitle_style || "stroke",
+        face_box: table.face_box,
+        style_rules: styleRules || res.planning_table.style_rules,
+      });
+      onPreflightChange(res.preflight);
+      onToast(`已生成 ${res.planning_table.rows.length} 行毫秒卡点《视觉编排表》`);
+    } catch (e) {
+      onToast(`生成失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleAnalyzeRef = async () => {
+    const target = refVideoPath.trim() || demoMedia?.after_video;
+    if (!target) {
+      onToast("请先输入对标视频路径或点击顶部「演示素材」");
+      return;
+    }
+    setBusy("style");
+    try {
+      const pack = await videolabApi.analyzeStyle(target, stylePreset);
+      onStyleRulesChange(pack);
+      onTableChange({ ...table, style_rules: pack });
+      onToast(`对标风格拆解完成：平均 ${pack.avg_shot_sec}s 切镜，已锁定三色板`);
+    } catch (e) {
+      onToast(`拆解失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleMakeSticker = async () => {
+    const target = refVideoPath.trim() || ingestedSpeaker || demoMedia?.before_video;
+    if (!target) {
+      onToast("请先指定源视频路径或生成演示素材");
+      return;
+    }
+    setBusy("sticker");
+    try {
+      const alphaPath = speakerHasAlpha && ingestedSpeaker ? ingestedSpeaker : "";
+      const res = await videolabApi.createSticker(target, palette?.accent || "#F5C518", alphaPath);
+      setStickerPreview(res.preview_url);
+      setStickerPath(res.sticker_png);
+      onToast(alphaPath ? "已基于真实透明人像通道生成高精度网点贴纸" : "黑白报纸网点抠图贴纸已生成");
+    } catch (e) {
+      onToast(`贴纸生成失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleUploadBgm = async (file?: File) => {
+    if (!file) return;
+    setBusy("bgm_upload");
+    try {
+      const up = await videolabApi.uploadBgmTrack(file);
+      setCustomBgmList((prev) => [up, ...prev.filter((x) => x.path !== up.path)]);
+      setSelectedBgmPath(up.path);
+      onToast(`已上传真实商用 BGM「${up.name}」(${up.duration_sec || "--"}s)，终渲时将自动侧链闪避混音`);
+    } catch (e) {
+      onToast(`BGM 上传失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handlePreflightFix = async () => {
+    setBusy("preflight");
+    try {
+      const res = await videolabApi.preflightPlanning(table, true);
+      onTableChange(res.planning_table);
+      onPreflightChange(res.preflight);
+      onToast(`去坑体检完成：得分 ${res.preflight.score}/100，自动修复 ${res.preflight.fixed_count} 项`);
+    } catch (e) {
+      onToast(`体检失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const [renderProg, setRenderProg] = useState<{ running: boolean; progress: number; step: string }>({
+    running: false,
+    progress: 0,
+    step: "",
+  });
+
+  const handleRender = async () => {
+    setBusy("render");
+    setDualOutputs(null);
+    setRenderProg({ running: true, progress: 6, step: "已提交 Remotion 后台渲染队列..." });
+    try {
+      const job = await videolabApi.renderFromPlanningAsync({
+        table,
+        speaker_src: ingestedSpeaker || demoMedia?.before_video || "",
+        speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
+        audio_src: ingestedAudio,
+        sticker_src: stickerPath,
+        bgm_path: selectedBgmPath,
+        auto_enhance_voice: enhanceVoiceOn,
+        quality_preset: qualityPreset,
+        run_visual_qa: true,
+      });
+      const jid = job.job_id;
+      for (let i = 0; i < 600; i++) {
+        await new Promise((r) => window.setTimeout(r, 1200));
+        const st = await videolabApi.getBackgroundJob(jid);
+        setRenderProg({ running: st.status === "running", progress: st.progress || 10, step: st.step || "渲染中..." });
+        if (st.status === "completed") {
+          const res = (st.result || {}) as {
+            preflight?: PreflightReport;
+            download_url?: string;
+            out_mp4?: string;
+            voice_mastered?: boolean;
+            bgm_source?: string;
+            crf?: number;
+            visual_qa?: VisualQAReport;
+          };
+          if (res.preflight) onPreflightChange(res.preflight);
+          if (res.download_url && res.out_mp4) onRenderedOutput(res.download_url, res.out_mp4, res.visual_qa);
+          const masterTag = res.voice_mastered ? " · -16 LUFS 母带" : "";
+          const bgmTag = res.bgm_source === "custom" ? " · 真实商用 BGM" : "";
+          const crfTag = res.crf ? ` · CRF ${res.crf}` : "";
+          onToast(`Remotion 商业成片渲染 + 视觉 QA 已完成${masterTag}${bgmTag}${crfTag}！`);
+          return;
+        }
+        if (st.status === "failed" || st.status === "canceled" || st.status === "interrupted") {
+          throw new Error(st.error || st.step || "渲染中断");
+        }
+      }
+      throw new Error("后台渲染轮询超时");
+    } catch (e) {
+      onToast(`渲染失败：${String(e)}`);
+    } finally {
+      setRenderProg((p) => ({ ...p, running: false }));
+      setBusy("");
+    }
+  };
+
+  const handleRenderDual = async () => {
+    setBusy("render_dual");
+    setDualOutputs(null);
+    setRenderProg({ running: true, progress: 5, step: "已提交「一鱼两吃」9:16 竖屏 + 16:9 横屏双版渲染队列..." });
+    try {
+      const job = await videolabApi.renderDualAspectAsync({
+        table,
+        speaker_src: ingestedSpeaker || demoMedia?.before_video || "",
+        speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
+        audio_src: ingestedAudio,
+        sticker_src: stickerPath,
+        bgm_path: selectedBgmPath,
+        auto_enhance_voice: enhanceVoiceOn,
+        quality_preset: qualityPreset,
+        run_visual_qa: true,
+      });
+      const jid = job.job_id;
+      for (let i = 0; i < 900; i++) {
+        await new Promise((r) => window.setTimeout(r, 1500));
+        const st = await videolabApi.getBackgroundJob(jid);
+        setRenderProg({ running: st.status === "running", progress: st.progress || 10, step: st.step || "双比例渲染中..." });
+        if (st.status === "completed") {
+          const res = (st.result || {}) as {
+            download_url?: string;
+            out_mp4?: string;
+            portrait?: { download_url?: string; out_mp4?: string; visual_qa?: VisualQAReport };
+            landscape?: { download_url?: string; out_mp4?: string };
+          };
+          setDualOutputs({
+            portraitUrl: res.portrait?.download_url,
+            landscapeUrl: res.landscape?.download_url,
+          });
+          if (res.download_url && res.out_mp4) onRenderedOutput(res.download_url, res.out_mp4, res.portrait?.visual_qa);
+          onToast("🎉 一鱼两吃完成！已同时生成 9:16 竖屏（抖音/小红书）与 16:9 横屏（B站）商业成片！");
+          return;
+        }
+        if (st.status === "failed" || st.status === "canceled" || st.status === "interrupted") {
+          throw new Error(st.error || st.step || "双比例渲染中断");
+        }
+      }
+      throw new Error("双比例渲染轮询超时");
+    } catch (e) {
+      onToast(`双比例渲染失败：${String(e)}`);
+    } finally {
+      setRenderProg((p) => ({ ...p, running: false }));
+      setBusy("");
+    }
+  };
+
+  const handlePreviewRow = async (rowId: number) => {
+    setBusy(`still_${rowId}`);
+    try {
+      const res = await videolabApi.previewPlanningFrame({
+        table,
+        row_id: rowId,
+        speaker_src: ingestedSpeaker || demoMedia?.before_video || "",
+        speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
+        sticker_src: stickerPath,
+      });
+      setStillPreview({
+        rowId,
+        url: `${res.preview_url}?t=${Date.now()}`,
+        timestamp: res.timestamp_sec,
+        comp: res.composition,
+      });
+      onToast(`已秒级渲染第 #${rowId} 镜头真实 Remotion 单帧预览 (@${res.timestamp_sec}s)`);
+    } catch (e) {
+      onToast(`单帧预览失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleGenerateCover = async (overrideTitle?: string, overrideAspect?: "9:16" | "3:4" | "16:9") => {
+    const useAspect = overrideAspect || coverAspect;
+    const useTitle = (overrideTitle || table.title || table.rows[0]?.title || "爆款干货实测").trim();
+    const useSub = table.rows[0]?.subtitle?.slice(0, 22) || "";
+    setBusy("cover");
+    try {
+      const res = await videolabApi.generateViralCover({
+        title: useTitle,
+        subtitle: useSub,
+        aspect: useAspect,
+        portrait_media: ingestedSpeaker || refVideoPath.trim() || demoMedia?.before_video || "",
+        badge_text: table.rows[0]?.trigger_word?.slice(0, 8) || "深度实测",
+        style_preset: stylePreset,
+      });
+      setCoverResult({ ...res, preview_url: `${res.preview_url}?t=${Date.now()}` });
+      onToast(`已生成 ${useAspect} (${res.width}×${res.height}) 高清商业封面 PNG${res.has_portrait ? "（含透明人像抠图）" : ""}`);
+    } catch (e) {
+      onToast(`封面生成失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleAiAutoBroll = async () => {
+    setBusy("ai_broll");
+    try {
+      const res = await videolabApi.aiAutoBroll(table, true);
+      onTableChange(res.planning_table);
+      onPreflightChange(res.preflight);
+      const brollCount = res.planning_table.rows.filter(
+        (r) => Boolean((r.data as Record<string, unknown>)?.broll_query)
+      ).length;
+      const dlCount = Number((res.trace as Record<string, unknown>)?.broll_downloaded_rows || 0);
+      onToast(
+        dlCount > 0
+          ? `AI 导演 + 实拍空镜完成：已下载并装填 ${dlCount} 段真实高清空镜入编排表（共 ${brollCount} 行配词）`
+          : `AI 导演 + 实拍空镜配词完成：已为 ${brollCount}/${res.planning_table.rows.length} 个镜头补齐英文检索词（配置 Pexels/Pixabay Key 后自动下载实拍视频）`
+      );
+    } catch (e) {
+      onToast(`AI 导演配镜失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleAiPolishPackaging = async () => {
+    setBusy("ai_pack");
+    try {
+      const segs = table.rows.map((r) => ({
+        id: r.row_id,
+        out_start: r.start,
+        out_end: r.end,
+        text: r.subtitle || r.title,
+      }));
+      const res = await videolabApi.aiPolishPackaging(segs, table.title);
+      setPackaging(res);
+      if (Array.isArray(res.segments) && res.segments.length === table.rows.length) {
+        const updatedRows = table.rows.map((r, i) => ({
+          ...r,
+          subtitle: String(res.segments[i]?.text || r.subtitle),
+        }));
+        onTableChange({ ...table, rows: updatedRows });
+      }
+      onToast(`字幕精校 + 爆款包装完成：已生成 ${res.cover_titles.length} 版封面标题与 ${res.hashtags.length} 个话题标签`);
+    } catch (e) {
+      onToast(`字幕精校失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const updateRow = (idx: number, patch: Partial<PlanningRow>) => {
+    const rows = table.rows.map((r, i) => (i === idx ? { ...r, ...patch } : r));
+    onTableChange({ ...table, rows });
+  };
+
+  const updateRowData = (idx: number, dataPatch: Record<string, unknown>) => {
+    const rows = table.rows.map((r, i) =>
+      i === idx ? { ...r, data: { ...(r.data || {}), ...dataPatch } } : r
+    );
+    onTableChange({ ...table, rows });
+  };
+
+  const beatCount = table.rows.filter((r) => r.trigger_word).length;
+
+  return (
+    <div className="h-full overflow-y-auto bg-bg p-5 space-y-4">
+      {/* Top KPI Row — Shadcn Admin style */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        <Card className="bg-bg-1 border-border py-3.5 gap-2">
+          <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
+            <CardDescription className="text-xs text-fg-3">去坑体检得分</CardDescription>
+            <Badge variant={preflight?.passed !== false ? "default" : "destructive"}>
+              {preflight ? `${preflight.fixed_count} 项已修` : "待检"}
+            </Badge>
+          </CardHeader>
+          <CardContent className="px-4">
+            <div className="text-2xl font-bold font-mono text-fg">
+              {preflight ? `${preflight.score}` : "100"}
+              <span className="text-sm text-fg-3 font-normal"> / 100</span>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="bg-bg-1 border-border py-3.5 gap-2">
+          <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
+            <CardDescription className="text-xs text-fg-3">毫秒关键词卡点</CardDescription>
+            <Badge variant="outline" className="text-accent border-accent/40">
+              Word Beat
+            </Badge>
+          </CardHeader>
+          <CardContent className="px-4">
+            <div className="text-2xl font-bold font-mono text-fg">
+              {beatCount}
+              <span className="text-sm text-fg-3 font-normal"> / {table.rows.length} 镜头</span>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="bg-bg-1 border-border py-3.5 gap-2">
+          <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
+            <CardDescription className="text-xs text-fg-3">输出画幅与帧率</CardDescription>
+            <Badge variant="secondary">{stylePreset}</Badge>
+          </CardHeader>
+          <CardContent className="px-4">
+            <div className="text-2xl font-bold font-mono text-fg">
+              {table.width}×{table.height}
+              <span className="text-sm text-fg-3 font-normal"> · {table.fps}fps</span>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="bg-bg-1 border-border py-3.5 gap-2">
+          <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
+            <CardDescription className="text-xs text-fg-3">对标锁定三色板</CardDescription>
+            <Palette className="h-3.5 w-3.5 text-fg-3" />
+          </CardHeader>
+          <CardContent className="px-4 flex items-center gap-2">
+            {[palette?.bg_primary || "#0F172A", palette?.accent || "#F5C518", palette?.danger || "#E11D48"].map(
+              (hex, i) => (
+                <div key={i} className="flex items-center gap-1.5 rounded border border-border bg-bg-2 px-2 py-1">
+                  <span className="h-3.5 w-3.5 rounded-sm border border-white/20" style={{ background: hex }} />
+                  <span className="font-mono text-[11px] text-fg-2">{hex}</span>
+                </div>
+              )
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* 4 Whole-Video Production Templates Bar */}
+      {assets && assets.templates.length > 0 && (
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          {assets.templates.map((tpl) => (
+            <button
+              key={tpl.id}
+              type="button"
+              disabled={!!busy}
+              onClick={() => void handleApplyTemplate(tpl.id)}
+              className="text-left rounded-lg border border-border bg-bg-1 hover:border-accent p-3 transition-colors space-y-1"
+            >
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-xs font-semibold text-fg truncate">{tpl.name}</span>
+                <Badge variant="outline" className="font-mono text-[10px] shrink-0">
+                  {tpl.aspect} · {tpl.duration_sec}s
+                </Badge>
+              </div>
+              <p className="text-[11px] text-fg-3 line-clamp-2">{tpl.desc}</p>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* Reference Style Cloner + Script Input Grid */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+        <Card className="lg:col-span-7 bg-bg-1 border-border py-4 gap-3">
+          <CardHeader className="px-4 pb-0">
+            <CardTitle className="text-sm flex items-center gap-2 text-fg">
+              <Wand2 className="h-4 w-4 text-accent" />
+              口播文稿 / 视频 ASR → 毫秒卡点《视觉编排表》
+            </CardTitle>
+            <CardDescription className="text-xs text-fg-3">
+              支持纯文稿生成、口播视频 faster-whisper 词级粗剪入表、或套用上方 4 套整片模板
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="px-4 space-y-3">
+            <Textarea
+              rows={3}
+              value={scriptInput}
+              onChange={(e) => setScriptInput(e.target.value)}
+              className="bg-bg-2 border-border text-fg text-xs font-sans"
+              placeholder="每行一句口播文稿..."
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={stylePreset}
+                onChange={(e) => onPresetChange(e.target.value as StylePresetId)}
+                className="h-8 rounded-md border border-border bg-bg-2 px-2.5 text-xs text-fg"
+              >
+                {presets.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={aspect}
+                onChange={(e) => {
+                  const next = e.target.value as "16:9" | "9:16";
+                  setAspect(next);
+                  onTableChange({
+                    ...table,
+                    width: next === "9:16" ? 1080 : 1920,
+                    height: next === "9:16" ? 1920 : 1080,
+                  });
+                }}
+                className="h-8 rounded-md border border-border bg-bg-2 px-2.5 text-xs text-fg"
+              >
+                <option value="16:9">16:9 横屏 (1920×1080)</option>
+                <option value="9:16">9:16 竖屏 (1080×1920)</option>
+              </select>
+              <select
+                value={table.fps || 30}
+                onChange={(e) => onTableChange({ ...table, fps: Number(e.target.value) === 60 ? 60 : 30 })}
+                className="h-8 rounded-md border border-border bg-bg-2 px-2 text-xs text-fg font-mono"
+                title="30fps 标准高效渲染；60fps 丝滑高帧率商业输出"
+              >
+                <option value={30}>30fps 标准</option>
+                <option value={60}>60fps 丝滑</option>
+              </select>
+              <select
+                value={table.subtitle_position || "standard"}
+                onChange={(e) =>
+                  onTableChange({ ...table, subtitle_position: e.target.value as "low" | "standard" | "high" })
+                }
+                className="h-8 rounded-md border border-border bg-bg-2 px-2 text-xs text-fg"
+                title="竖屏避开抖音/小红书底部操作栏的安全区高度"
+              >
+                <option value="low">字幕·低位</option>
+                <option value="standard">字幕·标准</option>
+                <option value="high">字幕·高位</option>
+              </select>
+              <select
+                value={table.subtitle_size || "md"}
+                onChange={(e) =>
+                  onTableChange({ ...table, subtitle_size: e.target.value as "sm" | "md" | "lg" })
+                }
+                className="h-8 rounded-md border border-border bg-bg-2 px-2 text-xs text-fg"
+                title="动效字幕字号"
+              >
+                <option value="sm">字号 S</option>
+                <option value="md">字号 M</option>
+                <option value="lg">字号 L</option>
+              </select>
+              <select
+                value={table.subtitle_style || "stroke"}
+                onChange={(e) =>
+                  onTableChange({ ...table, subtitle_style: e.target.value as "stroke" | "pill" | "magazine" })
+                }
+                className="h-8 rounded-md border border-border bg-bg-2 px-2 text-xs text-fg"
+                title="字幕质感样式：无框描边不挡人物胸口；磨砂胶囊影院感；杂志色条高反差"
+              >
+                <option value="stroke">样式·无框描边</option>
+                <option value="pill">样式·磨砂胶囊</option>
+                <option value="magazine">样式·杂志色条</option>
+              </select>
+              <select
+                value={table.bgm_mood || "magazine_funk"}
+                onChange={(e) => onTableChange({ ...table, bgm_mood: e.target.value })}
+                className="h-8 rounded-md border border-border bg-bg-2 px-2.5 text-xs text-fg"
+              >
+                <option value="">无自动 BGM</option>
+                {(assets?.bgm || [
+                  { id: "magazine_funk", name: "杂志律动 Funk (112 BPM)" },
+                  { id: "cyber_pulse", name: "赛博脉冲 Arpeggio (124 BPM)" },
+                  { id: "lofi_focus", name: "暖调 Lo-Fi Rhodes (84 BPM)" },
+                  { id: "launch_epic", name: "发布会清透 Pluck (118 BPM)" },
+                  { id: "tension_cinematic", name: "悬念对比 Pulse (96 BPM)" },
+                  { id: "minimal_ambient", name: "极简氛围床 (76 BPM)" },
+                ]).map((b) => (
+                  <option key={b.id} value={b.id}>
+                    BGM: {b.name}
+                  </option>
+                ))}
+              </select>
+              <Button size="sm" onClick={handleGenerate} disabled={!!busy}>
+                <Sparkles className="h-3.5 w-3.5" />
+                {busy === "generate" ? "编排中..." : "文稿生成"}
+              </Button>
+              <Button size="sm" variant="outline" onClick={handleVideoIngest} disabled={!!busy}>
+                <Film className="h-3.5 w-3.5" />
+                {busy === "ingest" ? "ASR 识别中..." : "视频 ASR 入表"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="border-accent/50 text-accent hover:bg-accent/15"
+                onClick={handleAiAutoBroll}
+                disabled={!!busy}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {busy === "ai_broll" ? "AI 配镜中..." : "AI 导演 + 自动配实拍空镜"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/15"
+                onClick={handleAiPolishPackaging}
+                disabled={!!busy}
+              >
+                <FileText className="h-3.5 w-3.5" />
+                {busy === "ai_pack" ? "精校生成中..." : "字幕精校 + 封面文案"}
+              </Button>
+              <Button size="sm" variant="outline" onClick={handlePreflightFix} disabled={!!busy}>
+                <ShieldCheck className="h-3.5 w-3.5" />
+                一键去坑
+              </Button>
+              <select
+                value={qualityPreset}
+                onChange={(e) => setQualityPreset(e.target.value as "commercial" | "preview")}
+                className="h-8 rounded-md border border-border bg-bg-2 px-2 text-xs text-fg"
+                title="商业母带档 CRF 17 + 192k 音频；快速预览档 CRF 24"
+              >
+                <option value="commercial">母带 CRF17</option>
+                <option value="preview">预览 CRF24</option>
+              </select>
+              <Button size="sm" variant="default" className="bg-emerald-600 hover:bg-emerald-500 text-white" onClick={handleRender} disabled={!!busy}>
+                <Play className="h-3.5 w-3.5" />
+                {busy === "render" ? `后台终渲 ${renderProg.progress}%` : "渲染商业成片 (Remotion + QA)"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                className="border-cyan-500/50 text-cyan-300 hover:bg-cyan-500/15"
+                onClick={handleRenderDual}
+                disabled={!!busy}
+                title="同一套编排表一键同时渲染 9:16 竖屏（抖音/小红书）和 16:9 横屏（B站/YouTube）双版成片"
+              >
+                <Layers className="h-3.5 w-3.5" />
+                {busy === "render_dual" ? `双版渲染 ${renderProg.progress}%` : "一鱼两吃 (9:16+16:9)"}
+              </Button>
+            </div>
+            {dualOutputs && (dualOutputs.portraitUrl || dualOutputs.landscapeUrl) && (
+              <div className="flex flex-wrap items-center gap-2 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs">
+                <span className="text-cyan-200 font-medium">🎉 双版商业成片已就绪：</span>
+                {dualOutputs.portraitUrl && (
+                  <a href={dualOutputs.portraitUrl} download className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-500">
+                    <Download className="h-3 w-3" /> 下载 9:16 竖屏版
+                  </a>
+                )}
+                {dualOutputs.landscapeUrl && (
+                  <a href={dualOutputs.landscapeUrl} download className="inline-flex items-center gap-1 rounded bg-sky-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-sky-500">
+                    <Download className="h-3 w-3" /> 下载 16:9 横屏版
+                  </a>
+                )}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-bg-2/70 px-2.5 py-1.5 text-[11px]">
+              <Music className="h-3.5 w-3.5 text-accent shrink-0" />
+              <span className="text-fg-2 shrink-0">商用 BGM：</span>
+              <select
+                value={selectedBgmPath}
+                onChange={(e) => setSelectedBgmPath(e.target.value)}
+                className="h-6 rounded border border-border bg-bg-1 px-2 text-[11px] text-fg max-w-[230px]"
+                title="优先选择上传的真实无版权商用 BGM，自动侧链闪避避让人声"
+              >
+                <option value="">内置伴奏 ({table.bgm_mood || "magazine_funk"})</option>
+                {customBgmList.map((b) => (
+                  <option key={b.path} value={b.path}>
+                    ★ {b.name} ({b.size_kb}KB)
+                  </option>
+                ))}
+              </select>
+              <label className="inline-flex items-center gap-1 rounded border border-accent/40 bg-accent/10 hover:bg-accent/20 px-2 py-0.5 text-[11px] text-accent cursor-pointer">
+                <Upload className="h-3 w-3" />
+                <span>{busy === "bgm_upload" ? "上传中..." : "上传真实 MP3/WAV"}</span>
+                <input
+                  type="file"
+                  accept=".mp3,.wav,.m4a,.ogg,.flac,.aac"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    void handleUploadBgm(f);
+                    e.currentTarget.value = "";
+                  }}
+                />
+              </label>
+              <div className="flex items-center gap-1.5 ml-auto">
+                <select
+                  value={coverAspect}
+                  onChange={(e) => setCoverAspect(e.target.value as "9:16" | "3:4" | "16:9")}
+                  className="h-6 rounded border border-border bg-bg-1 px-1.5 text-[11px] text-fg"
+                >
+                  <option value="9:16">封面 9:16 (抖音)</option>
+                  <option value="3:4">封面 3:4 (小红书)</option>
+                  <option value="16:9">封面 16:9 (B站)</option>
+                </select>
+                <Button size="sm" variant="outline" className="h-6 px-2 text-[11px] border-amber-400/50 text-amber-300" onClick={() => void handleGenerateCover()} disabled={!!busy}>
+                  <ImageIcon className="h-3 w-3" /> {busy === "cover" ? "出图中..." : "一键封面 PNG"}
+                </Button>
+              </div>
+            </div>
+            {coverResult && (
+              <div className="flex items-center gap-3 rounded-md border border-amber-400/40 bg-bg-2 p-2">
+                <img src={coverResult.preview_url} alt="Cover preview" className="h-20 w-auto rounded border border-border object-contain" />
+                <div className="flex-1 text-xs space-y-1">
+                  <div className="font-semibold text-amber-300">
+                    爆款封面图已合成 ({coverResult.aspect} · {coverResult.width}×{coverResult.height})
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <a href={coverResult.download_url} download className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-0.5 text-[11px] font-bold text-slate-950 hover:bg-amber-400">
+                      <Download className="h-3 w-3" /> 下载高清封面 PNG
+                    </a>
+                    <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => setCoverResult(null)}>
+                      关闭
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
+            {(renderProg.running || renderProg.progress > 0) && (
+              <div className="rounded-md border border-border bg-bg-2 px-3 py-2 space-y-1">
+                <div className="flex items-center justify-between text-[11px] font-mono">
+                  <span className="text-cyan-300 truncate">{renderProg.step || "就绪"}</span>
+                  <span className="text-emerald-300">{renderProg.progress}%</span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-bg-1 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-400 transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.max(4, renderProg.progress))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        <Card className="lg:col-span-5 bg-bg-1 border-border py-4 gap-3">
+          <CardHeader className="px-4 pb-0 flex flex-row items-start justify-between gap-2">
+            <div>
+              <CardTitle className="text-sm flex items-center gap-2 text-fg">
+                <Film className="h-4 w-4 text-accent" />
+                对标风格克隆 & 网点抠图贴纸
+              </CardTitle>
+              <CardDescription className="text-xs text-fg-3">
+                本地抽帧 + 多模态看图反推色板/切镜密度，并零成本生成黑白报纸网点贴纸
+              </CardDescription>
+            </div>
+            {onOpenSettings && (
+              <Button size="sm" variant="outline" className="h-7 text-[11px] shrink-0" onClick={onOpenSettings}>
+                <KeyRound className="h-3 w-3 text-accent" /> Key / 模型
+              </Button>
+            )}
+          </CardHeader>
+          <CardContent className="px-4 space-y-2.5">
+            <div className="flex gap-2">
+              <Input
+                value={refVideoPath}
+                onChange={(e) => setRefVideoPath(e.target.value)}
+                placeholder={demoMedia?.after_video || "输入口播/对标视频路径 (MP4)..."}
+                className="h-8 bg-bg-2 border-border text-xs"
+              />
+              <Button size="sm" variant="outline" onClick={handleAnalyzeRef} disabled={!!busy}>
+                拆解风格
+              </Button>
+              <Button size="sm" variant="outline" onClick={handleMakeSticker} disabled={!!busy}>
+                <Sticker className="h-3.5 w-3.5" />
+                网点贴纸
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-bg-2/70 p-2 text-[11px]">
+              <label className="flex items-center gap-1.5 text-fg-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={speakerHasAlpha}
+                  onChange={(e) => {
+                    setSpeakerHasAlpha(e.target.checked);
+                    onTableChange({ ...table, speaker_has_alpha: e.target.checked });
+                  }}
+                  className="accent-emerald-400"
+                />
+                <span>字在人后抠像</span>
+              </label>
+              <select
+                value={mattingProvider}
+                onChange={(e) => setMattingProvider(e.target.value as typeof mattingProvider)}
+                className="h-6 rounded border border-border bg-bg-1 px-1.5 text-[11px] text-fg"
+                title="选择云端 GPU 抠像 API 或本地 CPU 引擎（在右上角 ⚙ Key/模型 中填 Key）"
+              >
+                <option value="auto">抠像: 自动(云端优先)</option>
+                <option value="fal_bria">云端 fal.ai Bria 3.0</option>
+                <option value="replicate_rvm">云端 Replicate RVM</option>
+                <option value="custom_http">自定义 HTTP API</option>
+                <option value="local">纯本地 CPU</option>
+              </select>
+              <select
+                value={mattingQuality}
+                onChange={(e) => setMattingQuality(e.target.value as "fast" | "high")}
+                className="h-6 rounded border border-border bg-bg-1 px-1.5 text-[11px] text-fg"
+              >
+                <option value="fast">快速预览档</option>
+                <option value="high">成片精细档</option>
+              </select>
+              <label className="flex items-center gap-1 text-emerald-300 cursor-pointer" title="仅切片上传「字在人后」所在片段，省 75%+ 云端费用">
+                <input
+                  type="checkbox"
+                  checked={mattingSegmentsOnly}
+                  onChange={(e) => setMattingSegmentsOnly(e.target.checked)}
+                  className="accent-emerald-400"
+                />
+                <span>仅抠目标段(省费)</span>
+              </label>
+              <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={handleMattePortrait} disabled={!!busy}>
+                {busy === "matting" ? "抠像中..." : "生成透明人像"}
+              </Button>
+              <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={handleDetectFace} disabled={!!busy}>
+                {busy === "face" ? "探测中..." : "动态人脸探测"}
+              </Button>
+              <label className="flex items-center gap-1 text-fg-3 cursor-pointer ml-auto">
+                <input
+                  type="checkbox"
+                  checked={enhanceVoiceOn}
+                  onChange={(e) => setEnhanceVoiceOn(e.target.checked)}
+                  className="accent-emerald-400"
+                />
+                <span>-16 LUFS 降噪</span>
+              </label>
+            </div>
+            {table.face_box && (
+              <div className="text-[10px] font-mono text-emerald-400">
+                ✓ 动态人脸框 ({table.face_box.engine_used})：中心 ({table.face_box.cx}, {table.face_box.cy}) · 贴纸避让锚点 {table.face_box.recommended_anchor}
+              </div>
+            )}
+            <div className="flex items-start gap-3">
+              <div className="flex-1 space-y-1">
+                {(styleRules?.rules || [
+                  "色板锁定：芥末黄 + 深藏青 + 暖朱红",
+                  "节奏规则：每 2–3.5s 交替 A-roll 与 B-roll",
+                  "安全区规范：贴纸仅放胸前或角落，严禁挡脸",
+                ])
+                  .slice(0, 3)
+                  .map((rule, i) => (
+                    <div key={i} className="flex items-center gap-1.5 text-[11px] text-fg-2">
+                      <CheckCircle2 className="h-3 w-3 shrink-0 text-accent" />
+                      <span className="truncate">{rule}</span>
+                    </div>
+                  ))}
+              </div>
+              {stickerPreview && (
+                <img
+                  src={stickerPreview}
+                  alt="Halftone sticker"
+                  className="h-16 w-16 rounded border border-border bg-bg-2 object-contain p-1"
+                />
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+
+      {/* Stage 5 Packaging Output Card: 3 Viral Cover Titles + Social Copy + Hashtags */}
+      {packaging && (
+        <Card className="bg-bg-1 border-emerald-500/40 py-4 gap-3">
+          <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
+            <div>
+              <CardTitle className="text-sm flex items-center gap-2 text-emerald-300">
+                <FileText className="h-4 w-4" />
+                AI 字幕精校 & 爆款发布包装（3 版封面标题 + 简介 + 话题标签）
+              </CardTitle>
+              <CardDescription className="text-xs text-fg-3">
+                已保持原始时间戳毫秒不动，仅修正专有名词并自动生成配套发布素材
+              </CardDescription>
+            </div>
+            <Button size="sm" variant="ghost" className="h-6 text-[11px]" onClick={() => setPackaging(null)}>
+              收起
+            </Button>
+          </CardHeader>
+          <CardContent className="px-4 grid grid-cols-1 lg:grid-cols-12 gap-3 text-xs">
+            <div className="lg:col-span-6 space-y-1.5">
+              <div className="text-[11px] font-semibold text-fg-2">3 版高点击封面大字标题：</div>
+              {packaging.cover_titles.map((ct, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-md border border-border bg-bg-2 px-2.5 py-1.5 flex items-center justify-between gap-2 text-fg"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Badge variant="outline" className="font-mono text-[10px] text-accent border-accent/40 shrink-0">
+                      V{idx + 1}
+                    </Badge>
+                    <span className="font-medium truncate">{ct}</span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-[10px] shrink-0 border-amber-400/50 text-amber-300"
+                    disabled={!!busy}
+                    onClick={() => void handleGenerateCover(ct)}
+                  >
+                    做封面 PNG
+                  </Button>
+                </div>
+              ))}
+            </div>
+            <div className="lg:col-span-6 space-y-2">
+              <div className="text-[11px] font-semibold text-fg-2">发布文案与推荐标签：</div>
+              <div className="rounded-md border border-border bg-bg-2 p-2.5 text-fg-2 leading-relaxed">
+                {packaging.social_caption}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {packaging.hashtags.map((tag, i) => (
+                  <Badge key={i} variant="secondary" className="text-[11px] text-accent">
+                    {tag}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Main Visual Planning Table — Authentic Shadcn Admin DataTable */}
+      <Card className="bg-bg-1 border-border py-4 gap-3">
+        <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
+          <div>
+            <CardTitle className="text-sm text-fg">
+              《视觉编排表》Visual Planning Table ({table.rows.length} 镜头)
+            </CardTitle>
+            <CardDescription className="text-xs text-fg-3">
+              每行可直接修改关键词卡点、A/B-roll、动效组件、四质感、音效与 AI 空镜词
+            </CardDescription>
+          </div>
+          <Badge variant="outline" className="font-mono text-xs">
+            总时长 {table.duration_sec.toFixed(2)}s · {table.fps}fps 整数帧对齐
+          </Badge>
+        </CardHeader>
+        <CardContent className="px-4">
+          <Table>
+            <TableHeader>
+              <TableRow className="border-border hover:bg-transparent">
+                <TableHead className="w-12 text-fg-3">#</TableHead>
+                <TableHead className="w-32 text-fg-3">时间段 (整数帧)</TableHead>
+                <TableHead className="w-40 text-fg-3">关键词卡点 (ms)</TableHead>
+                <TableHead className="w-24 text-fg-3">A/B-roll</TableHead>
+                <TableHead className="w-40 text-fg-3">动效组件</TableHead>
+                <TableHead className="w-32 text-fg-3">四质感</TableHead>
+                <TableHead className="w-28 text-fg-3">音效 (24)</TableHead>
+                <TableHead className="w-28 text-fg-3">转场</TableHead>
+                <TableHead className="text-fg-3">画面主标题 & AI 空镜词</TableHead>
+                <TableHead className="w-28 text-right text-fg-3">预览 / 细调</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {table.rows.map((row, idx) => {
+                const rowData = (row.data || {}) as Record<string, unknown>;
+                const bq = String(rowData.broll_query || "");
+                const hasStock = Boolean(rowData.media_src);
+                const isExpanded = expandedRowId === row.row_id;
+                const isPortraitTable = table.height > table.width;
+                return (
+                  <React.Fragment key={row.row_id}>
+                    <TableRow className="border-border hover:bg-bg-2/60">
+                      <TableCell className="font-mono text-xs text-fg-3">
+                        {String(row.row_id).padStart(2, "0")}
+                      </TableCell>
+                      <TableCell className="font-mono text-xs text-fg">
+                        {row.start.toFixed(2)}s – {row.end.toFixed(2)}s
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex items-center gap-1.5">
+                          <Input
+                            value={row.trigger_word}
+                            onChange={(e) => updateRow(idx, { trigger_word: e.target.value })}
+                            className="h-7 w-16 bg-bg-2 border-border text-xs px-1.5"
+                          />
+                          <span className="font-mono text-[11px] text-amber-400">
+                            @{row.trigger_time.toFixed(2)}s
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <select
+                          value={row.roll_type}
+                          onChange={(e) => {
+                            const nextRoll = e.target.value as "A-roll" | "B-roll" | "Split";
+                            updateRow(idx, {
+                              roll_type: nextRoll,
+                              speaker_layout:
+                                nextRoll === "A-roll"
+                                  ? "fullscreen"
+                                  : isPortraitTable || nextRoll === "Split"
+                                    ? "split"
+                                    : "pip_bottom_left",
+                            });
+                          }}
+                          className="h-7 rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
+                        >
+                          <option value="A-roll">A-roll</option>
+                          <option value="B-roll">B-roll</option>
+                          <option value="Split">Split</option>
+                        </select>
+                      </TableCell>
+                      <TableCell>
+                        <select
+                          value={row.component_type}
+                          onChange={(e) => updateRow(idx, { component_type: e.target.value })}
+                          className="h-7 w-full rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
+                        >
+                          {COMPONENT_TYPES.map((c) => (
+                            <option key={c} value={c}>
+                              {c}
+                            </option>
+                          ))}
+                        </select>
+                      </TableCell>
+                      <TableCell>
+                        <select
+                          value={row.texture}
+                          onChange={(e) => updateRow(idx, { texture: e.target.value as MotionTexture })}
+                          className="h-7 w-full rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
+                        >
+                          {TEXTURES.map((t) => (
+                            <option key={t} value={t}>
+                              {t}
+                            </option>
+                          ))}
+                        </select>
+                      </TableCell>
+                      <TableCell>
+                        <select
+                          value={row.sfx}
+                          onChange={(e) => updateRow(idx, { sfx: e.target.value })}
+                          className="h-7 w-full rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
+                        >
+                          {SFX_LIST.map((s) => (
+                            <option key={s} value={s}>
+                              {s}
+                            </option>
+                          ))}
+                        </select>
+                      </TableCell>
+                      <TableCell>
+                        <select
+                          value={row.transition_in || "zoom_punch"}
+                          onChange={(e) => updateRow(idx, { transition_in: e.target.value })}
+                          className="h-7 w-full rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
+                        >
+                          {TRANSITIONS.map((tr) => (
+                            <option key={tr} value={tr}>
+                              {tr}
+                            </option>
+                          ))}
+                        </select>
+                      </TableCell>
+                      <TableCell>
+                        <div className="space-y-1">
+                          <Input
+                            value={row.title}
+                            onChange={(e) => updateRow(idx, { title: e.target.value })}
+                            className="h-7 bg-bg-2 border-border text-xs"
+                          />
+                          {(bq || hasStock) && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              {bq && (
+                                <Badge variant="outline" className="text-[10px] font-mono text-sky-300 border-sky-400/40 px-1.5 py-0">
+                                  B-roll: {bq}
+                                </Badge>
+                              )}
+                              {hasStock && (
+                                <Badge variant="secondary" className="text-[10px] font-mono text-emerald-300 px-1.5 py-0">
+                                  ✓ 实拍已就绪
+                                </Badge>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex items-center justify-end gap-1">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 px-2 text-[11px]"
+                            disabled={!!busy}
+                            onClick={() => void handlePreviewRow(row.row_id)}
+                            title="3 秒秒级渲染该镜头真实 Remotion 单帧 PNG"
+                          >
+                            <Eye className="h-3 w-3 text-cyan-300" />
+                            {busy === `still_${row.row_id}` ? "..." : "预览"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={isExpanded ? "secondary" : "ghost"}
+                            className="h-7 px-2 text-[11px]"
+                            onClick={() => setExpandedRowId(isExpanded ? null : row.row_id)}
+                            title="展开编辑该卡片内部文案、构图与推镜开关"
+                          >
+                            <Pencil className="h-3 w-3 text-accent" />
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                    {isExpanded && (
+                      <TableRow className="border-border bg-bg-2/90">
+                        <TableCell colSpan={10} className="p-3">
+                          <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
+                            <div className="space-y-1">
+                              <span className="text-[10px] text-fg-3">口播字幕文案</span>
+                              <Input
+                                value={row.subtitle}
+                                onChange={(e) => updateRow(idx, { subtitle: e.target.value })}
+                                className="h-7 bg-bg-1 border-border text-xs"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <span className="text-[10px] text-fg-3">人物布局 (9:16 推荐 split)</span>
+                              <select
+                                value={row.speaker_layout}
+                                onChange={(e) =>
+                                  updateRow(idx, {
+                                    speaker_layout: e.target.value as PlanningRow["speaker_layout"],
+                                  })
+                                }
+                                className="h-7 w-full rounded border border-border bg-bg-1 px-2 text-xs text-fg"
+                              >
+                                <option value="split">50/50 分屏 (split)</option>
+                                <option value="fullscreen">全屏人物 (fullscreen)</option>
+                                <option value="pip_bottom_left">左下小窗 (pip)</option>
+                                <option value="hidden">纯画面隐藏人物 (hidden)</option>
+                              </select>
+                            </div>
+                            <div className="space-y-1">
+                              <span className="text-[10px] text-fg-3">实拍空镜路径 (media_src)</span>
+                              <Input
+                                value={String(rowData.media_src || "")}
+                                onChange={(e) => updateRowData(idx, { media_src: e.target.value })}
+                                placeholder="可选 MP4 / JPG 路径"
+                                className="h-7 bg-bg-1 border-border font-mono text-[11px]"
+                              />
+                            </div>
+                            <div className="flex items-end pb-1">
+                              <label className="flex items-center gap-1.5 text-[11px] text-amber-300 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(rowData.punch_in)}
+                                  onChange={(e) => updateRowData(idx, { punch_in: e.target.checked })}
+                                  className="accent-amber-400"
+                                />
+                                <span>重点词 111% Punch-in 推镜</span>
+                              </label>
+                            </div>
+
+                            {row.component_type === "vs_split" && (
+                              <>
+                                <div className="space-y-1">
+                                  <span className="text-[10px] text-fg-3">VS 左侧痛点标题</span>
+                                  <Input value={String(rowData.left_title || "")} onChange={(e) => updateRowData(idx, { left_title: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                                <div className="space-y-1">
+                                  <span className="text-[10px] text-fg-3">VS 左侧说明</span>
+                                  <Input value={String(rowData.left_desc || "")} onChange={(e) => updateRowData(idx, { left_desc: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                                <div className="space-y-1">
+                                  <span className="text-[10px] text-fg-3">VS 右侧解法标题</span>
+                                  <Input value={String(rowData.right_title || "")} onChange={(e) => updateRowData(idx, { right_title: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                                <div className="space-y-1">
+                                  <span className="text-[10px] text-fg-3">VS 右侧说明</span>
+                                  <Input value={String(rowData.right_desc || "")} onChange={(e) => updateRowData(idx, { right_desc: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                              </>
+                            )}
+                            {row.component_type === "magazine_collage" && (
+                              <>
+                                <div className="space-y-1">
+                                  <span className="text-[10px] text-fg-3">杂志大标题 (headline)</span>
+                                  <Input value={String(rowData.headline || row.title)} onChange={(e) => updateRowData(idx, { headline: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                                <div className="space-y-1">
+                                  <span className="text-[10px] text-fg-3">砸屏红章字 (stamp)</span>
+                                  <Input value={String(rowData.stamp || row.trigger_word)} onChange={(e) => updateRowData(idx, { stamp: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                                <div className="md:col-span-2 space-y-1">
+                                  <span className="text-[10px] text-fg-3">卡片正文 (body)</span>
+                                  <Input value={String(rowData.body || row.subtitle)} onChange={(e) => updateRowData(idx, { body: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                              </>
+                            )}
+                            {row.component_type === "outro_cta" && (
+                              <>
+                                <div className="space-y-1">
+                                  <span className="text-[10px] text-fg-3">博主账号 (handle)</span>
+                                  <Input value={String(rowData.handle || "")} onChange={(e) => updateRowData(idx, { handle: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                                <div className="space-y-1">
+                                  <span className="text-[10px] text-fg-3">主按钮文案 (cta_main)</span>
+                                  <Input value={String(rowData.cta_main || "")} onChange={(e) => updateRowData(idx, { cta_main: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                </div>
+                                <div className="md:col-span-2 space-y-1">
+                                  <span className="text-[10px] text-fg-3">话题标签（逗号分隔）</span>
+                                  <Input
+                                    value={Array.isArray(rowData.tags) ? (rowData.tags as string[]).join(",") : ""}
+                                    onChange={(e) => updateRowData(idx, { tags: e.target.value.split(/[，,]+/).map((s) => s.trim()).filter(Boolean) })}
+                                    className="h-7 bg-bg-1 border-border text-xs"
+                                  />
+                                </div>
+                              </>
+                            )}
+                            {row.component_type === "behind_head" && (
+                              <div className="space-y-1">
+                                <span className="text-[10px] text-fg-3">背后超大字 (2-5字最佳)</span>
+                                <Input value={String(rowData.big_text || row.trigger_word)} onChange={(e) => updateRowData(idx, { big_text: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                              </div>
+                            )}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </React.Fragment>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
+
+      {/* Instant Single-Frame Remotion Still Preview Lightbox */}
+      {stillPreview && (
+        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6" onClick={() => setStillPreview(null)}>
+          <div className="bg-bg-1 border border-border rounded-xl max-w-4xl max-h-[90vh] p-4 space-y-3 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between gap-4">
+              <div className="text-sm font-semibold text-fg flex items-center gap-2">
+                <Eye className="h-4 w-4 text-cyan-300" />
+                <span>第 #{stillPreview.rowId} 镜头 · Remotion 真帧预览 ({stillPreview.comp} @{stillPreview.timestamp}s)</span>
+              </div>
+              <Button size="sm" variant="ghost" onClick={() => setStillPreview(null)}>
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
+            <img src={stillPreview.url} alt="Single frame preview" className="max-h-[75vh] w-auto mx-auto rounded-lg border border-border object-contain" />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

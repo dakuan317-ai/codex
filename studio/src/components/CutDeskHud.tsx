@@ -67,28 +67,33 @@ export const CutDeskHud: React.FC<{
           gap: 16,
         }}
       >
-        {/* Top-left tag */}
+        {/* Top-left tag (hidden in white-label mode when author_tag is empty) */}
         <div
           style={{
             display: "flex",
             alignItems: "center",
             gap: 8,
+            minWidth: isPortrait ? 120 : 140,
             fontFamily: MONO_STACK,
             fontSize: isPortrait ? 18 : 14,
             letterSpacing: 1.4,
             color: theme.text_muted,
           }}
         >
-          <span
-            style={{
-              width: 8,
-              height: 8,
-              borderRadius: 2,
-              backgroundColor: theme.accent,
-              display: "inline-block",
-            }}
-          />
-          <span>{theme.author_tag}</span>
+          {Boolean(theme.author_tag && theme.author_tag.trim()) && (
+            <>
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 2,
+                  backgroundColor: theme.accent,
+                  display: "inline-block",
+                }}
+              />
+              <span>{theme.author_tag}</span>
+            </>
+          )}
         </div>
 
         {/* Center chapter bar */}
@@ -165,29 +170,34 @@ export const CutDeskHud: React.FC<{
         {/* Top-right timecode */}
         <div
           style={{
+            minWidth: isPortrait ? 120 : 140,
+            textAlign: "right",
             fontFamily: MONO_STACK,
             fontSize: isPortrait ? 18 : 14,
             color: theme.text_muted,
             letterSpacing: 1.2,
+            fontVariantNumeric: "tabular-nums",
           }}
         >
           ● {formatTC(frame, fps)}
         </div>
       </div>
 
-      {/* Bottom-left subtle disclaimer */}
-      <div
-        style={{
-          position: "absolute",
-          bottom: isPortrait ? 18 : 14,
-          left: padX,
-          fontSize: isPortrait ? 14 : 12,
-          color: "rgba(255,255,255,0.34)",
-          letterSpacing: 0.6,
-        }}
-      >
-        {theme.disclaimer}
-      </div>
+      {/* Bottom-left subtle disclaimer (hidden in white-label mode when empty) */}
+      {Boolean(theme.disclaimer && theme.disclaimer.trim()) && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: isPortrait ? 18 : 14,
+            left: padX,
+            fontSize: isPortrait ? 14 : 12,
+            color: "rgba(255,255,255,0.34)",
+            letterSpacing: 0.6,
+          }}
+        >
+          {theme.disclaimer}
+        </div>
+      )}
     </AbsoluteFill>
   );
 };

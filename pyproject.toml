@@ -29,9 +29,12 @@ dev = ["pytest>=8.0.0", "pyinstaller>=6.10.0"]
 [project.scripts]
 autocut = "autocut.cli:main"
 autocut-mcp = "autocut.mcp_server:main"
+videolab = "videolab.cli:main"
+videolab-mcp = "videolab.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
 autocut = ["web/*.html"]
+videolab = ["ui_dist/*.html"]

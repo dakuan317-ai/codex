@@ -1,24 +1,28 @@
 import React from "react";
-import { Img, OffthreadVideo, interpolate, spring, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
-import { FONT_STACK, MONO_STACK } from "../theme";
+import { Img, Loop, OffthreadVideo, Sequence, interpolate, spring, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
+import { FONT_STACK, MONO_STACK, getColorGradeFilter } from "../theme";
 import { ThemeSpec } from "../types";
 
 export const BrollStage: React.FC<{
   mediaSrc?: string;
+  mediaDurationSec?: number;
   caption: string;
   query?: string;
   theme: ThemeSpec;
   startFrame: number;
-}> = ({ mediaSrc, caption, query = "VISUAL B-ROLL", theme, startFrame }) => {
+}> = ({ mediaSrc, mediaDurationSec, caption, query = "VISUAL B-ROLL", theme, startFrame }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
   const isPortrait = height > width;
   const local = Math.max(0, frame - startFrame);
 
   const s = spring({ frame: local, fps, config: { damping: 16, stiffness: 130 } });
-  const zoom = interpolate(local, [0, 120], [1.0, 1.07], { extrapolateRight: "clamp" });
+  const zoom = interpolate(local, [0, 120], [1.02, 1.09], { extrapolateRight: "clamp" });
+  const panX = interpolate(local, [0, 120], [-8, 8], { extrapolateRight: "clamp" });
+  const brollGrade = getColorGradeFilter(theme.preset_id, "broll");
 
   const isImage = mediaSrc && /\.(jpg|jpeg|png|webp)$/i.test(mediaSrc);
+  const loopFrames = Math.max(15, Math.floor((mediaDurationSec && mediaDurationSec > 0.5 ? mediaDurationSec : 4.0) * fps));
 
   return (
     <div
@@ -39,14 +43,30 @@ export const BrollStage: React.FC<{
         isImage ? (
           <Img
             src={staticFile(mediaSrc)}
-            style={{ width: "100%", height: "100%", objectFit: "cover", transform: `scale(${zoom})` }}
+            style={{
+              width: "100%",
+              height: "100%",
+              objectFit: "cover",
+              transform: `scale(${zoom}) translateX(${panX}px)`,
+              filter: brollGrade,
+            }}
           />
         ) : (
-          <OffthreadVideo
-            src={staticFile(mediaSrc)}
-            muted
-            style={{ width: "100%", height: "100%", objectFit: "cover", transform: `scale(${zoom})` }}
-          />
+          <Sequence from={startFrame} layout="none">
+            <Loop durationInFrames={loopFrames} layout="none">
+              <OffthreadVideo
+                src={staticFile(mediaSrc)}
+                muted
+                style={{
+                  width: "100%",
+                  height: "100%",
+                  objectFit: "cover",
+                  transform: `scale(${zoom}) translateX(${panX}px)`,
+                  filter: brollGrade,
+                }}
+              />
+            </Loop>
+          </Sequence>
         )
       ) : (
         <div
@@ -70,7 +90,8 @@ export const BrollStage: React.FC<{
         style={{
           position: "absolute",
           inset: 0,
-          background: "linear-gradient(180deg, rgba(0,0,0,0.15) 55%, rgba(0,0,0,0.82) 100%)",
+          background:
+            "radial-gradient(ellipse at 50% 45%, rgba(0,0,0,0) 52%, rgba(0,0,0,0.38) 100%), linear-gradient(180deg, rgba(0,0,0,0.12) 52%, rgba(0,0,0,0.84) 100%)",
         }}
       />
       <div

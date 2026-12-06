@@ -10,6 +10,7 @@ studio/out/
 studio/dist-bundle/
 studio/public/assets/
 web-ui/node_modules/
+videolab-ui/node_modules/
 desktop/node_modules/
 desktop/dist/
 desktop/release/
@@ -17,3 +18,4 @@ desktop/resources/
 /dist/
 /build/
 *.spec
+videolab_settings.json

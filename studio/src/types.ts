@@ -5,6 +5,12 @@ export interface Chapter {
   end: number;
 }
 
+export interface SubtitleWord {
+  word: string;
+  start: number;
+  end: number;
+}
+
 export interface SubtitleCue {
   id: number;
   start: number;
@@ -12,6 +18,7 @@ export interface SubtitleCue {
   zh: string;
   en: string;
   highlights: string[];
+  words?: SubtitleWord[];
 }
 
 export type SceneType =
@@ -27,6 +34,7 @@ export type SceneType =
 
 export type SpeakerLayout =
   | "fullscreen"
+  | "split"
   | "pip_bottom_left"
   | "pip_bottom_center"
   | "hidden";
@@ -57,6 +65,10 @@ export interface ThemeSpec {
   show_hex_grid: boolean;
   author_tag: string;
   disclaimer: string;
+  preset_id?: string;
+  subtitle_position?: "low" | "standard" | "high";
+  subtitle_size?: "sm" | "md" | "lg";
+  subtitle_style?: "stroke" | "pill" | "magazine";
 }
 
 export type StoryboardProps = {
