@@ -185,23 +185,23 @@ export const App: React.FC = () => {
 
   const navItems: Array<{ id: WorkbenchMode; label: string; icon: React.ComponentType<{ className?: string }> }> = [
     { id: "script", label: "创意与数字人", icon: FileText },
-    { id: "nle", label: "多轨剪辑 (OpenReel)", icon: Clapperboard },
-    { id: "motion", label: "Vibe Motion 24特效", icon: Sparkles },
-    { id: "planning", label: "对标编排表 (Shadcn)", icon: Table2 },
-    { id: "qa", label: "视觉 QA (Shadcn)", icon: Eye },
+    { id: "nle", label: "多轨剪辑", icon: Clapperboard },
+    { id: "motion", label: "24特效", icon: Sparkles },
+    { id: "planning", label: "对标编排表", icon: Table2 },
+    { id: "qa", label: "视觉 QA", icon: Eye },
   ];
 
   return (
     <div className="editor-shell h-screen w-screen bg-bg text-fg flex flex-col overflow-hidden select-none">
       {/* OpenReel Studio Top Bar */}
-      <header className="h-11 shrink-0 border-b border-border bg-bg-1 px-3 flex items-center justify-between gap-3">
-        {/* Left: Brand + 4-Mode Segmented Switcher */}
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex items-center gap-2 shrink-0">
+      <header className="h-11 shrink-0 border-b border-border bg-bg-1 px-2.5 flex items-center justify-between gap-2 overflow-x-auto">
+        {/* Left: Brand + 5-Mode Segmented Switcher */}
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <div className="h-7 w-7 rounded-md bg-accent/15 border border-accent/40 flex items-center justify-center">
               <Film className="h-4 w-4 text-accent" />
             </div>
-            <span className="text-sm font-bold tracking-tight text-fg">VideoLab NLE</span>
+            <span className="text-sm font-bold tracking-tight text-fg">VideoLab</span>
           </div>
 
           <div className="flex items-center rounded-lg border border-border bg-bg-2 p-0.5 gap-0.5">
@@ -213,13 +213,13 @@ export const App: React.FC = () => {
                   key={item.id}
                   type="button"
                   onClick={() => setMode(item.id)}
-                  className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
                     active
                       ? "bg-bg-1 text-accent shadow-sm border border-border"
                       : "text-fg-2 hover:text-fg hover:bg-bg-3/60"
                   }`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5 shrink-0" />
                   <span>{item.label}</span>
                 </button>
               );
@@ -228,18 +228,18 @@ export const App: React.FC = () => {
         </div>
 
         {/* Right: Preflight Pill, Low-Memory Toggle, Key/Model Center, Demo Seed & Download */}
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={handleGlobalPreflight}
-            className="flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-mono text-emerald-400 hover:bg-emerald-500/20"
+            className="flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[11px] font-mono whitespace-nowrap text-emerald-400 hover:bg-emerald-500/20"
             title="点击立即执行 9 条去坑体检"
           >
-            <ShieldCheck className="h-3.5 w-3.5" />
-            <span>去坑体检 {preflight ? `${preflight.score}/100` : "100/100"} PASS</span>
+            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+            <span>体检 {preflight ? `${preflight.score}/100` : "100/100"}</span>
           </button>
 
-          <label className="hidden xl:flex items-center gap-1.5 text-[11px] text-fg-2 cursor-pointer">
+          <label className="hidden 2xl:flex items-center gap-1.5 text-[11px] text-fg-2 cursor-pointer whitespace-nowrap">
             <span>2D 低内存保护</span>
             <Switch checked={lowMem2d} onCheckedChange={setLowMem2d} />
           </label>
@@ -247,7 +247,7 @@ export const App: React.FC = () => {
           <Button
             size="sm"
             variant="outline"
-            className="h-7 text-xs relative"
+            className="h-7 px-2 text-xs relative whitespace-nowrap"
             onClick={() => setSettingsOpen(true)}
             title="配置 Pexels / Pixabay 实拍空镜 Key 及 5 环节大模型导演"
           >
@@ -260,18 +260,18 @@ export const App: React.FC = () => {
             />
           </Button>
 
-          <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => void handleSeedDemo()}>
+          <Button size="sm" variant="outline" className="h-7 px-2 text-xs whitespace-nowrap" onClick={() => void handleSeedDemo()}>
             <Wand2 className="h-3.5 w-3.5" /> 演示素材
           </Button>
 
           {lastOutputUrl ? (
-            <Button size="sm" className="h-7 text-xs" asChild>
+            <Button size="sm" className="h-7 px-2.5 text-xs whitespace-nowrap" asChild>
               <a href={lastOutputUrl} download>
-                <Download className="h-3.5 w-3.5" /> 下载最新 MP4
+                <Download className="h-3.5 w-3.5" /> 下载 MP4
               </a>
             </Button>
           ) : (
-            <Button size="sm" className="h-7 text-xs" onClick={() => setMode("planning")}>
+            <Button size="sm" className="h-7 px-2.5 text-xs whitespace-nowrap" onClick={() => setMode("planning")}>
               <Film className="h-3.5 w-3.5" /> 渲染导出
             </Button>
           )}

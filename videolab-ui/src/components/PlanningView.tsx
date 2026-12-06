@@ -1433,18 +1433,18 @@ export const PlanningView: React.FC<Props> = ({
                     </TableRow>
                     {isExpanded && (
                       <TableRow className="border-border bg-bg-2/90">
-                        <TableCell colSpan={10} className="p-3">
-                          <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5 text-xs">
-                            <div className="space-y-1">
-                              <span className="text-[10px] text-fg-3">口播字幕文案</span>
+                        <TableCell colSpan={10} className="p-3 whitespace-normal">
+                          <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+                            <div className="flex flex-col gap-1 min-w-0">
+                              <span className="block text-[10px] text-fg-3">口播字幕文案</span>
                               <Input
                                 value={row.subtitle}
                                 onChange={(e) => updateRow(idx, { subtitle: e.target.value })}
-                                className="h-7 bg-bg-1 border-border text-xs"
+                                className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs"
                               />
                             </div>
-                            <div className="space-y-1">
-                              <span className="text-[10px] text-fg-3">人物布局 (9:16 推荐 split)</span>
+                            <div className="flex flex-col gap-1 min-w-0">
+                              <span className="block text-[10px] text-fg-3">人物布局 (9:16 推荐混排)</span>
                               <select
                                 value={row.speaker_layout}
                                 onChange={(e) =>
@@ -1452,7 +1452,7 @@ export const PlanningView: React.FC<Props> = ({
                                     speaker_layout: e.target.value as PlanningRow["speaker_layout"],
                                   })
                                 }
-                                className="h-7 w-full rounded border border-border bg-bg-1 px-2 text-xs text-fg"
+                                className="h-7 w-full min-w-0 rounded border border-border bg-bg-1 px-2 text-xs text-fg"
                               >
                                 <option value="split">50/50 分屏 (split)</option>
                                 <option value="fullscreen">全屏人物 (fullscreen)</option>
@@ -1460,16 +1460,42 @@ export const PlanningView: React.FC<Props> = ({
                                 <option value="hidden">纯画面隐藏人物 (hidden)</option>
                               </select>
                             </div>
-                            <div className="space-y-1">
-                              <span className="text-[10px] text-fg-3">实拍空镜路径 (media_src)</span>
-                              <Input
-                                value={String(rowData.media_src || "")}
-                                onChange={(e) => updateRowData(idx, { media_src: e.target.value })}
-                                placeholder="可选 MP4 / JPG 路径"
-                                className="h-7 bg-bg-1 border-border font-mono text-[11px]"
-                              />
+                            <div className="flex flex-col gap-1 min-w-0">
+                              <span className="block text-[10px] text-fg-3">实拍空镜路径 (media_src)</span>
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <Input
+                                  value={String(rowData.media_src || "")}
+                                  onChange={(e) => updateRowData(idx, { media_src: cleanFilePath(e.target.value) })}
+                                  placeholder="可选 MP4 / JPG 路径"
+                                  className="h-7 flex-1 min-w-0 bg-bg-1 border-border font-mono text-[11px]"
+                                />
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 px-2 text-[11px] shrink-0"
+                                  onClick={async () => {
+                                    const dApi = (
+                                      window as unknown as {
+                                        videolabDesktop?: {
+                                          selectMediaFile?: () => Promise<string>;
+                                          selectVideoFile?: () => Promise<string>;
+                                        };
+                                      }
+                                    ).videolabDesktop;
+                                    const fn = dApi?.selectMediaFile || dApi?.selectVideoFile;
+                                    if (fn) {
+                                      const p = cleanFilePath((await fn()) || "");
+                                      if (p) updateRowData(idx, { media_src: p });
+                                    } else {
+                                      await pickVideoFile((p) => updateRowData(idx, { media_src: p }));
+                                    }
+                                  }}
+                                >
+                                  选文件
+                                </Button>
+                              </div>
                             </div>
-                            <div className="flex items-end pb-1">
+                            <div className="flex items-end pb-1 min-w-0">
                               <label className="flex items-center gap-1.5 text-[11px] text-amber-300 cursor-pointer">
                                 <input
                                   type="checkbox"
@@ -1483,64 +1509,64 @@ export const PlanningView: React.FC<Props> = ({
 
                             {row.component_type === "vs_split" && (
                               <>
-                                <div className="space-y-1">
-                                  <span className="text-[10px] text-fg-3">VS 左侧痛点标题</span>
-                                  <Input value={String(rowData.left_title || "")} onChange={(e) => updateRowData(idx, { left_title: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">VS 左侧痛点标题</span>
+                                  <Input value={String(rowData.left_title || "")} onChange={(e) => updateRowData(idx, { left_title: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
-                                <div className="space-y-1">
-                                  <span className="text-[10px] text-fg-3">VS 左侧说明</span>
-                                  <Input value={String(rowData.left_desc || "")} onChange={(e) => updateRowData(idx, { left_desc: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">VS 左侧说明</span>
+                                  <Input value={String(rowData.left_desc || "")} onChange={(e) => updateRowData(idx, { left_desc: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
-                                <div className="space-y-1">
-                                  <span className="text-[10px] text-fg-3">VS 右侧解法标题</span>
-                                  <Input value={String(rowData.right_title || "")} onChange={(e) => updateRowData(idx, { right_title: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">VS 右侧解法标题</span>
+                                  <Input value={String(rowData.right_title || "")} onChange={(e) => updateRowData(idx, { right_title: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
-                                <div className="space-y-1">
-                                  <span className="text-[10px] text-fg-3">VS 右侧说明</span>
-                                  <Input value={String(rowData.right_desc || "")} onChange={(e) => updateRowData(idx, { right_desc: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">VS 右侧说明</span>
+                                  <Input value={String(rowData.right_desc || "")} onChange={(e) => updateRowData(idx, { right_desc: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
                               </>
                             )}
                             {row.component_type === "magazine_collage" && (
                               <>
-                                <div className="space-y-1">
-                                  <span className="text-[10px] text-fg-3">杂志大标题 (headline)</span>
-                                  <Input value={String(rowData.headline || row.title)} onChange={(e) => updateRowData(idx, { headline: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">杂志大标题 (headline)</span>
+                                  <Input value={String(rowData.headline || row.title)} onChange={(e) => updateRowData(idx, { headline: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
-                                <div className="space-y-1">
-                                  <span className="text-[10px] text-fg-3">砸屏红章字 (stamp)</span>
-                                  <Input value={String(rowData.stamp || row.trigger_word)} onChange={(e) => updateRowData(idx, { stamp: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">砸屏红章字 (stamp)</span>
+                                  <Input value={String(rowData.stamp || row.trigger_word)} onChange={(e) => updateRowData(idx, { stamp: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
-                                <div className="md:col-span-2 space-y-1">
-                                  <span className="text-[10px] text-fg-3">卡片正文 (body)</span>
-                                  <Input value={String(rowData.body || row.subtitle)} onChange={(e) => updateRowData(idx, { body: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="md:col-span-2 flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">卡片正文 (body)</span>
+                                  <Input value={String(rowData.body || row.subtitle)} onChange={(e) => updateRowData(idx, { body: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
                               </>
                             )}
                             {row.component_type === "outro_cta" && (
                               <>
-                                <div className="space-y-1">
-                                  <span className="text-[10px] text-fg-3">博主账号 (handle)</span>
-                                  <Input value={String(rowData.handle || "")} onChange={(e) => updateRowData(idx, { handle: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">博主账号 (handle)</span>
+                                  <Input value={String(rowData.handle || "")} onChange={(e) => updateRowData(idx, { handle: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
-                                <div className="space-y-1">
-                                  <span className="text-[10px] text-fg-3">主按钮文案 (cta_main)</span>
-                                  <Input value={String(rowData.cta_main || "")} onChange={(e) => updateRowData(idx, { cta_main: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">主按钮文案 (cta_main)</span>
+                                  <Input value={String(rowData.cta_main || "")} onChange={(e) => updateRowData(idx, { cta_main: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                                 </div>
-                                <div className="md:col-span-2 space-y-1">
-                                  <span className="text-[10px] text-fg-3">话题标签（逗号分隔）</span>
+                                <div className="md:col-span-2 flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">话题标签（逗号分隔）</span>
                                   <Input
                                     value={Array.isArray(rowData.tags) ? (rowData.tags as string[]).join(",") : ""}
                                     onChange={(e) => updateRowData(idx, { tags: e.target.value.split(/[，,]+/).map((s) => s.trim()).filter(Boolean) })}
-                                    className="h-7 bg-bg-1 border-border text-xs"
+                                    className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs"
                                   />
                                 </div>
                               </>
                             )}
                             {row.component_type === "behind_head" && (
-                              <div className="space-y-1">
-                                <span className="text-[10px] text-fg-3">背后超大字 (2-5字最佳)</span>
-                                <Input value={String(rowData.big_text || row.trigger_word)} onChange={(e) => updateRowData(idx, { big_text: e.target.value })} className="h-7 bg-bg-1 border-border text-xs" />
+                              <div className="flex flex-col gap-1 min-w-0">
+                                <span className="block text-[10px] text-fg-3">背后超大字 (2-5字最佳)</span>
+                                <Input value={String(rowData.big_text || row.trigger_word)} onChange={(e) => updateRowData(idx, { big_text: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
                               </div>
                             )}
                           </div>

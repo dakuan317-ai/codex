@@ -217,6 +217,20 @@ ipcMain.handle("dialog:selectVideo", async () => {
   return res.filePaths[0];
 });
 
+ipcMain.handle("dialog:selectMedia", async () => {
+  const opts: Electron.OpenDialogOptions = {
+    title: "选择实拍空镜视频或图片素材",
+    properties: ["openFile"],
+    filters: [
+      { name: "视频与图片", extensions: ["mp4", "mov", "mkv", "avi", "webm", "m4v", "jpg", "jpeg", "png", "webp"] },
+      { name: "所有文件", extensions: ["*"] },
+    ],
+  };
+  const res = mainWindow ? await dialog.showOpenDialog(mainWindow, opts) : await dialog.showOpenDialog(opts);
+  if (res.canceled || res.filePaths.length === 0) return "";
+  return res.filePaths[0];
+});
+
 ipcMain.handle("shell:openPath", async (_ev, targetPath: string) => {
   if (targetPath) {
     await shell.openPath(targetPath);
