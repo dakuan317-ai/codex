@@ -767,6 +767,19 @@ export const videolabApi = {
       throw new Error("视频语音识别与粗剪需连接本地 `videolab serve` 后端运行");
     }),
 
+  videoToPlanningAsync: (body: Record<string, unknown>) =>
+    tryFetchJson<{ job_id: string; status: string; step: string }>(
+      "/api/videolab/planning/from-video-async",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      () => {
+        throw new Error("视频语音识别与粗剪需连接本地 `videolab serve` 后端运行");
+      }
+    ),
+
   applyTemplate: (templateId: string) =>
     tryFetchJson<{ template: string; planning_table: VisualPlanningTable; preflight: PreflightReport }>(
       `/api/videolab/templates/${templateId}/apply`,

@@ -714,7 +714,7 @@ class VideoToPlanningReq(BaseModel):
     style_preset: StylePresetId = "magazine_collage"
     bgm_mood: str = "magazine_funk"
     rough_cut: bool = True
-    use_llm: bool = True
+    use_llm: bool = False
     fallback_script: str = ""
     enhance_voice: bool = True
     detect_face: bool = True
@@ -725,10 +725,11 @@ class VideoToPlanningReq(BaseModel):
 @app.post("/api/videolab/planning/from-video")
 def video_to_planning_endpoint(req: VideoToPlanningReq) -> dict[str, Any]:
     try:
+        safe_vpath = _guard_local_path(req.video_path)
         run_id = uuid.uuid4().hex[:8]
         work_dir = VIDEOLAB_ROOT / "ingest" / run_id
         return ingest_video_to_planning_table(
-            req.video_path,
+            safe_vpath,
             work_dir,
             aspect=req.aspect,
             fps=req.fps,
@@ -742,8 +743,49 @@ def video_to_planning_endpoint(req: VideoToPlanningReq) -> dict[str, Any]:
             matte_portrait=req.matte_portrait,
             matting_quality=req.matting_quality,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/videolab/planning/from-video-async")
+def video_to_planning_async_endpoint(req: VideoToPlanningReq) -> dict[str, Any]:
+    """Run local video ASR + rough cut + initial planning table in a tracked background job with live progress."""
+    from .commercial_ops import run_background_job
+
+    try:
+        safe_vpath = _guard_local_path(req.video_path)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    def _task(on_prog: Any) -> dict[str, Any]:
+        run_id = uuid.uuid4().hex[:8]
+        work_dir = VIDEOLAB_ROOT / "ingest" / run_id
+        return ingest_video_to_planning_table(
+            safe_vpath,
+            work_dir,
+            aspect=req.aspect,
+            fps=req.fps,
+            style_preset=req.style_preset,
+            bgm_mood=req.bgm_mood,
+            rough_cut=req.rough_cut,
+            use_llm=req.use_llm,
+            fallback_script=req.fallback_script,
+            enhance_voice=req.enhance_voice,
+            detect_face=req.detect_face,
+            matte_portrait=req.matte_portrait,
+            matting_quality=req.matting_quality,
+            on_progress=on_prog,
+        )
+
+    return run_background_job(
+        "video_asr_ingest",
+        _task,
+        target_id=Path(safe_vpath).name or "video",
+        initial_step="1/5 视频 ASR 识别任务已入队...",
+        workspace_dir=VIDEOLAB_ROOT,
+    )
 
 
 # ---------------- Rich Asset Ammunition Library (SFX / BGM / Stickers / Textures / B-roll / Templates) ----------------

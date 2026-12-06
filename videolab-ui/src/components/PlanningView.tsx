@@ -233,33 +233,60 @@ export const PlanningView: React.FC<Props> = ({
     const target = cleanFilePath(rawTarget);
     if (!target) return;
     setBusy("ingest");
+    setRenderProg({ running: true, progress: 5, step: "1/5 正在提交本地视频 ASR 识别任务..." });
     try {
-      const res = await videolabApi.videoToPlanning({
+      const job = await videolabApi.videoToPlanningAsync({
         video_path: target,
         aspect,
         fps: table.fps || 30,
         style_preset: stylePreset,
         bgm_mood: table.bgm_mood || "magazine_funk",
         rough_cut: true,
-        use_llm: true,
+        use_llm: false,
         enhance_voice: enhanceVoiceOn,
         detect_face: true,
         matte_portrait: speakerHasAlpha,
         matting_quality: mattingQuality,
         fallback_script: scriptInput,
       });
-      setIngestedSpeaker(res.clean_video);
-      setIngestedAudio(res.clean_audio);
-      if (res.planning_table.speaker_has_alpha) setSpeakerHasAlpha(true);
-      onTableChange({
-        ...res.planning_table,
-        subtitle_position: table.subtitle_position || "standard",
-        subtitle_size: table.subtitle_size || "md",
-        subtitle_style: table.subtitle_style || "stroke",
-      });
-      onPreflightChange(res.preflight);
-      onToast(`视频 ASR + 广播级人声 + 动态人脸探测完成 (${res.asr_mode})，已生成 ${res.planning_table.rows.length} 行毫秒卡点编排表`);
+
+      for (let i = 0; i < 600; i++) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const st = await videolabApi.getBackgroundJob(job.job_id);
+        setRenderProg({
+          running: st.status === "running",
+          progress: st.progress || 10,
+          step: st.step || "ASR 识别处理中...",
+        });
+        if (st.status === "completed" && st.result) {
+          const res = st.result as {
+            clean_video: string;
+            clean_audio: string;
+            asr_mode: string;
+            planning_table: VisualPlanningTable;
+            preflight: PreflightReport;
+          };
+          setIngestedSpeaker(res.clean_video);
+          setIngestedAudio(res.clean_audio);
+          if (res.planning_table.speaker_has_alpha) setSpeakerHasAlpha(true);
+          onTableChange({
+            ...res.planning_table,
+            subtitle_position: table.subtitle_position || "standard",
+            subtitle_size: table.subtitle_size || "md",
+            subtitle_style: table.subtitle_style || "stroke",
+          });
+          onPreflightChange(res.preflight);
+          setRenderProg({ running: false, progress: 100, step: `ASR 入表完成（${res.planning_table.rows.length} 镜头，未调 AI）` });
+          onToast(`ASR 识别与初版入表完成 (${res.asr_mode} · ${res.planning_table.rows.length} 行)。请先核对字幕，再按需点「字幕精校」或「AI 导演配空镜」`);
+          return;
+        }
+        if (st.status === "failed" || st.status === "interrupted") {
+          throw new Error(st.error || st.step || "ASR 识别中断");
+        }
+      }
+      throw new Error("ASR 识别轮询超时");
     } catch (e) {
+      setRenderProg({ running: false, progress: 0, step: "" });
       onToast(`视频解析失败：${String(e)}`);
     } finally {
       setBusy("");
@@ -879,7 +906,7 @@ export const PlanningView: React.FC<Props> = ({
               </Button>
               <Button size="sm" variant="outline" onClick={handleVideoIngest} disabled={!!busy}>
                 <Film className="h-3.5 w-3.5" />
-                {busy === "ingest" ? "ASR 识别中..." : "视频 ASR 入表"}
+                {busy === "ingest" ? `ASR 入表 ${renderProg.progress}%` : "视频 ASR 入表"}
               </Button>
               <Button
                 size="sm"

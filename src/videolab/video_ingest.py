@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .director_pro import generate_planning_table
 from .preflight import preflight_planning_table
@@ -66,18 +66,27 @@ def ingest_video_to_planning_table(
     style_preset: StylePresetId = "magazine_collage",
     bgm_mood: str = "magazine_funk",
     rough_cut: bool = True,
-    use_llm: bool = True,
+    use_llm: bool = False,
     fallback_script: str = "",
     enhance_voice: bool = True,
     detect_face: bool = True,
     matte_portrait: bool = False,
     matting_quality: str = "fast",
+    on_progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
-    """Full end-to-end talking-head bridge:
-    Raw MP4 -> broadcast vocal chain (-16 LUFS + denoise) -> dynamic face box detection ->
-    faster-whisper word-level ASR -> intelligent rough cut -> optional VP9-Alpha portrait matting ->
-    keyword-millisecond beat-sync《视觉编排表》-> optional LLM enrichment -> Preflight Auto-Fix.
+    """Fast local talking-head ingest:
+    Raw MP4/MOV -> preprocess -> faster-whisper word-level ASR -> optional rough cut ->
+    broadcast vocal chain (-16 LUFS) -> face safe-zone -> initial beat-sync《视觉编排表》.
+    Heavy AI stages (subtitle polish, AI director, B-roll fetch) are decoupled by default (`use_llm=False`)
+    so users can inspect raw ASR subtitles first and trigger each AI tool explicitly.
     """
+    def _prog(pct: int, step: str) -> None:
+        if on_progress:
+            try:
+                on_progress(pct, step)
+            except Exception:
+                pass
+
     cleaned_path = str(video_path).strip().strip('"').strip("'").strip("“”").strip()
     vid = Path(cleaned_path).resolve()
     if not vid.exists():
@@ -85,6 +94,7 @@ def ingest_video_to_planning_table(
     wdir = Path(work_dir).resolve()
     wdir.mkdir(parents=True, exist_ok=True)
 
+    _prog(6, "1/5 正在读取视频信息与标准化音视频...")
     info = probe_media_real_duration(vid)
     clean_video = str(vid)
     clean_audio = ""
@@ -100,9 +110,12 @@ def ingest_video_to_planning_table(
 
         cfg = load_config()
         cfg = {**cfg, "rough_cut": {**cfg.get("rough_cut", {}), "enabled": rough_cut}}
+        _prog(12, "1/5 正在标准化音视频并提取 16kHz 语音轨...")
         prep = preprocess_media(vid, wdir / "prep", cfg)
+        _prog(28, "2/5 正在执行 faster-whisper 词级语音识别...")
         transcript = transcribe_media(prep["audio_16k"], cfg)
         if transcript:
+            _prog(56, f"3/5 识别完成 ({len(transcript)} 句)，正在切气口/停顿并合并粗剪视频...")
             edl = build_edl(
                 source_video=prep["video"],
                 transcript=transcript,
@@ -138,6 +151,7 @@ def ingest_video_to_planning_table(
     # Broadcast vocal preprocessing chain (highpass + FFT denoise + compressor + -16 LUFS)
     voice_enhanced = False
     if enhance_voice and info.has_audio:
+        _prog(72, "4/5 正在执行广播级 -16 LUFS 人声调音...")
         try:
             from .audio_fx import enhance_voice_broadcast
 
@@ -150,6 +164,7 @@ def ingest_video_to_planning_table(
     # Dynamic speaker face safe-zone detection
     face_box: dict[str, Any] | None = None
     if detect_face:
+        _prog(80, "4/5 正在探测人物脸部安全区...")
         try:
             from .matting import detect_speaker_face_box
 
@@ -162,6 +177,7 @@ def ingest_video_to_planning_table(
     speaker_has_alpha = False
     matting_info: dict[str, Any] | None = None
     if matte_portrait:
+        _prog(84, "正在生成透明通道人像（字在人后）...")
         try:
             from .matting import matte_portrait_video
 
@@ -189,23 +205,23 @@ def ingest_video_to_planning_table(
             for i, txt in enumerate(lines)
         ]
 
-    from .ai_pipeline import (
-        ai_director_and_auto_broll,
-        polish_subtitles_and_packaging,
-        semantic_rough_cut_segments,
-    )
-    from .settings import load_settings
-
-    vl_settings = load_settings()
     llm_traces: list[dict[str, Any]] = []
     packaging: dict[str, Any] = {}
 
     if use_llm:
-        # Stage 1: Semantic Rough Cut (drop NG retakes & filler-only segments)
+        from .ai_pipeline import (
+            ai_director_and_auto_broll,
+            polish_subtitles_and_packaging,
+            semantic_rough_cut_segments,
+        )
+        from .settings import load_settings
+
+        vl_settings = load_settings()
+        _prog(86, "AI 语义粗剪中...")
         segments_dicts, t1 = semantic_rough_cut_segments(segments_dicts, vl_settings)
         llm_traces.append(t1)
 
-        # Stage 5: Subtitle Proper-Noun Polish + Cover Titles & Social Copy
+        _prog(90, "AI 字幕精校与封面文案生成中...")
         pkg = polish_subtitles_and_packaging(segments_dicts, topic_hint=vid.stem, settings=vl_settings)
         segments_dicts = pkg["segments"]
         packaging = {
@@ -215,6 +231,7 @@ def ingest_video_to_planning_table(
         }
         llm_traces.append(pkg["trace"])
 
+    _prog(90, "5/5 正在生成毫秒卡点初版《视觉编排表》...")
     table = generate_planning_table(
         segments=segments_dicts,
         duration_sec=duration_out,
@@ -227,11 +244,16 @@ def ingest_video_to_planning_table(
     table.speaker_has_alpha = speaker_has_alpha
 
     if use_llm:
-        # Stage 2: AI Director Planning + English B-roll query & Pexels/Pixabay fetch
+        from .ai_pipeline import ai_director_and_auto_broll
+        from .settings import load_settings
+
+        vl_settings = load_settings()
+        _prog(94, "AI 导演分镜与空镜配词中...")
         table, t2 = ai_director_and_auto_broll(table, auto_fetch_broll=True, settings=vl_settings)
         llm_traces.append(t2)
 
     preflight = preflight_planning_table(table, auto_fix=True)
+    _prog(100, f"ASR 识别与初版入表完成（{len(table.rows)} 镜头）")
 
     return {
         "clean_video": alpha_video or clean_video,
