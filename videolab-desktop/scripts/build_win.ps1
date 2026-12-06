@@ -25,6 +25,7 @@ pyinstaller --noconfirm --onedir --name videolab-backend `
   --add-data "config;config" `
   --add-data "src\videolab\ui_dist;videolab\ui_dist" `
   --add-data "src\videolab\vendor_skills;videolab\vendor_skills" `
+  --collect-all PIL `
   --collect-all faster_whisper `
   --collect-all ctranslate2 `
   --collect-all onnxruntime `
@@ -40,6 +41,41 @@ pyinstaller --noconfirm --onedir --name videolab-backend `
 Copy-Item -Recurse -Force "dist\videolab-backend\*" "$ResDir\backend\"
 if (Test-Path "config") {
   Copy-Item -Recurse -Force "config" "$ResDir\backend\config"
+}
+
+Write-Host "=== 3b. Smoke-testing packaged videolab-backend.exe live on Windows ==="
+$SmokeOut = Join-Path $env:TEMP "videolab-smoke-stdout.log"
+$SmokeErr = Join-Path $env:TEMP "videolab-smoke-stderr.log"
+$BackendProc = Start-Process -FilePath "$ResDir\backend\videolab-backend.exe" `
+  -ArgumentList "--host", "127.0.0.1", "--port", "17899" `
+  -PassThru -NoNewWindow -RedirectStandardOutput $SmokeOut -RedirectStandardError $SmokeErr
+$Healthy = $false
+for ($i = 0; $i -lt 40; $i++) {
+  if ($BackendProc.HasExited) { break }
+  try {
+    $resp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:17899/api/videolab/health" -TimeoutSec 2
+    if ($resp.StatusCode -eq 200) {
+      Write-Host "SMOKE HEALTH OK: $($resp.Content)"
+      $uiResp = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:17899/" -TimeoutSec 2
+      if ($uiResp.StatusCode -eq 200 -and $uiResp.Content.Length -gt 1000) {
+        Write-Host "SMOKE UI HTML OK ($($uiResp.Content.Length) bytes)"
+        $Healthy = $true
+        break
+      }
+    }
+  } catch {
+    Start-Sleep -Milliseconds 500
+  }
+}
+if (-not $BackendProc.HasExited) {
+  Stop-Process -Id $BackendProc.Id -Force -ErrorAction SilentlyContinue
+}
+if (-not $Healthy) {
+  Write-Host "=== SMOKE TEST FAILED! STDERR ==="
+  if (Test-Path $SmokeErr) { Get-Content $SmokeErr }
+  Write-Host "=== SMOKE TEST FAILED! STDOUT ==="
+  if (Test-Path $SmokeOut) { Get-Content $SmokeOut }
+  throw "videolab-backend.exe failed Windows live boot smoke test!"
 }
 Pop-Location
 

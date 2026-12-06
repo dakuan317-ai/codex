@@ -10,6 +10,12 @@ from pathlib import Path
 
 def _bootstrap_packaged_env() -> None:
     """Configure bundled ffmpeg, node, pre-built Remotion studio bundle, and writable userData paths when frozen."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
         # Packaged layout: <install>/resources/backend/videolab-backend.exe

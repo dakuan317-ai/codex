@@ -7,6 +7,26 @@ import * as path from "path";
 
 let backendProc: ChildProcess | null = null;
 let mainWindow: BrowserWindow | null = null;
+let backendExitCode: number | null = null;
+let backendLogTail: string[] = [];
+let backendLogPath = "";
+
+function appendBackendLog(chunk: Buffer | string): void {
+  const text = String(chunk);
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim()) {
+      backendLogTail.push(line.trim());
+      if (backendLogTail.length > 25) backendLogTail.shift();
+    }
+  }
+  if (backendLogPath) {
+    try {
+      fs.appendFileSync(backendLogPath, text, "utf-8");
+    } catch {
+      // ignore log file write failures
+    }
+  }
+}
 
 function findFreePort(preferred = 17861): Promise<number> {
   return new Promise((resolve) => {
@@ -29,7 +49,17 @@ function findFreePort(preferred = 17861): Promise<number> {
 function waitForHealth(port: number, timeoutMs = 60000): Promise<void> {
   const start = Date.now();
   return new Promise((resolve, reject) => {
+    const failWithLogs = (prefix: string) => {
+      const tail = backendLogTail.slice(-10).join("\n");
+      const detail = tail ? `\n\n后台日志：\n${tail}` : "";
+      const logHint = backendLogPath ? `\n\n完整日志：${backendLogPath}` : "";
+      reject(new Error(`${prefix}${detail}${logHint}`));
+    };
     const ping = () => {
+      if (backendExitCode !== null) {
+        failWithLogs(`VideoLab Pro 后台进程意外退出 (code=${backendExitCode})`);
+        return;
+      }
       const req = http.get(`http://127.0.0.1:${port}/api/videolab/health`, (res) => {
         if (res.statusCode === 200) {
           resolve();
@@ -44,8 +74,10 @@ function waitForHealth(port: number, timeoutMs = 60000): Promise<void> {
       });
     };
     const retry = () => {
-      if (Date.now() - start > timeoutMs) {
-        reject(new Error("VideoLab Pro 后台服务启动超时，请检查杀毒软件是否拦截 videolab-backend.exe"));
+      if (backendExitCode !== null) {
+        failWithLogs(`VideoLab Pro 后台进程意外退出 (code=${backendExitCode})`);
+      } else if (Date.now() - start > timeoutMs) {
+        failWithLogs("VideoLab Pro 后台服务启动超时，请检查杀毒软件是否拦截 videolab-backend.exe");
       } else {
         setTimeout(ping, 450);
       }
@@ -55,13 +87,23 @@ function waitForHealth(port: number, timeoutMs = 60000): Promise<void> {
 }
 
 function startBackend(port: number): void {
+  backendExitCode = null;
+  backendLogTail = [];
   const userData = app.getPath("userData");
   const workspaceDir = path.join(userData, "workspace");
   const writableBundleDir = path.join(userData, "studio-bundle");
   fs.mkdirSync(workspaceDir, { recursive: true });
+  backendLogPath = path.join(userData, "backend.log");
+  try {
+    fs.writeFileSync(backendLogPath, `=== VideoLab Pro Backend Start (${new Date().toISOString()}) ===\n`, "utf-8");
+  } catch {
+    // ignore
+  }
 
   const env: NodeJS.ProcessEnv = {
     ...process.env,
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
     VIDEOLAB_WORKSPACE: workspaceDir,
     VIDEOLAB_WRITABLE_BUNDLE_DIR: writableBundleDir,
   };
@@ -96,8 +138,22 @@ function startBackend(port: number): void {
     );
   }
 
-  backendProc.stdout?.on("data", (d) => console.log(`[videolab-backend] ${d}`));
-  backendProc.stderr?.on("data", (d) => console.error(`[videolab-backend] ${d}`));
+  backendProc.stdout?.on("data", (d) => {
+    console.log(`[videolab-backend] ${d}`);
+    appendBackendLog(d);
+  });
+  backendProc.stderr?.on("data", (d) => {
+    console.error(`[videolab-backend] ${d}`);
+    appendBackendLog(d);
+  });
+  backendProc.on("error", (err) => {
+    appendBackendLog(`spawn error: ${err.message}\n`);
+    backendExitCode = -1;
+  });
+  backendProc.on("exit", (code) => {
+    backendExitCode = code ?? 1;
+    appendBackendLog(`backend exited with code ${backendExitCode}\n`);
+  });
 }
 
 function stopBackend(): void {
