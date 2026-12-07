@@ -894,6 +894,7 @@ def test_videolab_settings() -> dict[str, Any]:
 class AutoBrollReq(BaseModel):
     planning_table: VisualPlanningTable
     auto_fetch_broll: bool = True
+    director_instruction: str = ""
 
 
 @app.post("/api/videolab/ai/auto-broll")
@@ -903,11 +904,116 @@ def ai_auto_broll_endpoint(req: AutoBrollReq) -> dict[str, Any]:
         req.planning_table,
         auto_fetch_broll=req.auto_fetch_broll,
         materialize_broll=True,
+        director_instruction=req.director_instruction,
         workspace_dir=VIDEOLAB_ROOT,
         settings=settings,
     )
     rep = preflight_planning_table(table, auto_fix=True)
     return {"planning_table": table.model_dump(), "preflight": rep.model_dump(), "trace": trace}
+
+
+class UserAssetAnalyzeReq(BaseModel):
+    file_path: str
+
+
+@app.post("/api/videolab/assets/user/analyze")
+def analyze_user_asset_endpoint(req: UserAssetAnalyzeReq) -> dict[str, Any]:
+    try:
+        from .ai_pipeline import analyze_user_media_asset
+
+        safe_p = _guard_local_path(req.file_path)
+        settings = load_settings(VIDEOLAB_ROOT)
+        return analyze_user_media_asset(safe_p, workspace_dir=VIDEOLAB_ROOT, settings=settings)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/videolab/assets/user/upload-analyze")
+async def upload_and_analyze_user_asset(file: UploadFile = File(...)) -> dict[str, Any]:
+    try:
+        from .ai_pipeline import analyze_user_media_asset
+
+        ext = Path(file.filename or "asset.mp4").suffix.lower()
+        if ext not in (".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".png", ".jpg", ".jpeg", ".webp"):
+            raise HTTPException(status_code=400, detail="仅支持上传视频(.mp4/.mov/.webm)或图片(.png/.jpg/.webp)")
+        up_dir = VIDEOLAB_ROOT / "user_assets" / "uploads"
+        up_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", Path(file.filename or "asset").stem).strip("_")[:40] or "asset"
+        dst = up_dir / f"{safe_stem}_{uuid.uuid4().hex[:6]}{ext}"
+        data = await file.read()
+        if len(data) < 32:
+            raise HTTPException(status_code=400, detail="上传文件内容为空")
+        dst.write_bytes(data)
+        settings = load_settings(VIDEOLAB_ROOT)
+        return analyze_user_media_asset(dst, workspace_dir=VIDEOLAB_ROOT, settings=settings)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class DirectorPlanReq(BaseModel):
+    planning_table: VisualPlanningTable
+    segments: list[dict[str, Any]] = Field(default_factory=list)
+    user_assets: list[dict[str, Any]] = Field(default_factory=list)
+    director_instruction: str = ""
+    revise_mode: bool = False
+    auto_fetch_broll: bool = True
+
+
+@app.post("/api/videolab/ai/director-plan")
+def ai_director_plan_endpoint(req: DirectorPlanReq) -> dict[str, Any]:
+    try:
+        from .ai_pipeline import ai_full_director_plan
+
+        settings = load_settings(VIDEOLAB_ROOT)
+        table, trace = ai_full_director_plan(
+            table=req.planning_table,
+            segments=req.segments or None,
+            user_assets=req.user_assets or req.planning_table.user_assets,
+            director_instruction=req.director_instruction,
+            revise_mode=req.revise_mode,
+            auto_fetch_broll=req.auto_fetch_broll,
+            workspace_dir=VIDEOLAB_ROOT,
+            settings=settings,
+        )
+        rep = preflight_planning_table(table, auto_fix=True)
+        return {"planning_table": table.model_dump(), "preflight": rep.model_dump(), "trace": trace}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+class PlanningToNleReq(BaseModel):
+    planning_table: VisualPlanningTable
+    speaker_src: str = ""
+    audio_src: str = ""
+    bgm_path: str = ""
+
+
+@app.post("/api/videolab/planning/to-nle")
+def planning_to_nle_endpoint(req: PlanningToNleReq) -> dict[str, Any]:
+    try:
+        from .timeline import planning_table_to_nle_project
+
+        safe_spk = _guard_local_path(req.speaker_src) if req.speaker_src else ""
+        safe_aud = _guard_local_path(req.audio_src) if req.audio_src else ""
+        safe_bgm = _guard_local_path(req.bgm_path) if req.bgm_path else ""
+        proj = planning_table_to_nle_project(
+            engine,
+            req.planning_table,
+            speaker_src=safe_spk,
+            audio_src=safe_aud,
+            bgm_path=safe_bgm,
+        )
+        rep = preflight_project(proj, auto_fix=True)
+        engine.save_project(proj)
+        return {"project": proj.model_dump(), "preflight": rep.model_dump()}
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 class PolishPackagingReq(BaseModel):

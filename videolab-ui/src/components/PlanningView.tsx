@@ -1,10 +1,12 @@
 import React, { useEffect, useState } from "react";
 import {
   CheckCircle2,
+  Clapperboard,
   Download,
   Eye,
   FileText,
   Film,
+  FolderPlus,
   Image as ImageIcon,
   KeyRound,
   Layers,
@@ -12,9 +14,11 @@ import {
   Palette,
   Pencil,
   Play,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
   Sticker,
+  Trash2,
   Upload,
   Wand2,
   X,
@@ -42,6 +46,8 @@ import type {
   StylePreset,
   StylePresetId,
   StyleRulePack,
+  TimelineProject,
+  UserMediaAsset,
   VisualPlanningTable,
   VisualQAReport,
 } from "../types";
@@ -98,6 +104,14 @@ const COMPONENT_LABELS: Record<string, string> = {
   outro_cta: "结尾关注引导",
 };
 
+const DISPLAY_STYLE_OPTIONS: Array<{ value: NonNullable<UserMediaAsset["recommended_style"]>; label: string }> = [
+  { value: "tech_window", label: "科技悬浮窗 (Tech Window)" },
+  { value: "tilt_3d", label: "3D 透视浮屏 + 扫光" },
+  { value: "spotlight_zoom", label: "聚光放大聚焦" },
+  { value: "gallery_cards", label: "撕纸杂志画廊框" },
+  { value: "fullscreen", label: "全屏高清演示" },
+];
+
 const TEXTURES: MotionTexture[] = ["2d_canvas", "spring_ui", "camera_3d", "shader_fx"];
 const SFX_LIST = [
   "none", "pop", "whoosh", "swoosh_deep", "tick", "chime", "slam", "stamp_thud",
@@ -119,6 +133,12 @@ interface Props {
   onStyleRulesChange: (r: StyleRulePack) => void;
   demoMedia: { before_video: string; after_video: string } | null;
   bridgedMedia?: BridgedMedia | null;
+  renderRequestSeq?: number;
+  onImportedToNle?: (
+    proj: TimelineProject,
+    rep: PreflightReport,
+    mediaPatch?: { speaker_src?: string; audio_src?: string; speaker_has_alpha?: boolean }
+  ) => void;
   onRenderedOutput: (url: string, path: string, qa?: VisualQAReport) => void;
   onOpenSettings?: () => void;
   onToast: (msg: string) => void;
@@ -137,6 +157,8 @@ export const PlanningView: React.FC<Props> = ({
   onStyleRulesChange,
   demoMedia,
   bridgedMedia,
+  renderRequestSeq = 0,
+  onImportedToNle,
   onRenderedOutput,
   onOpenSettings,
   onToast,
@@ -144,6 +166,12 @@ export const PlanningView: React.FC<Props> = ({
   const [scriptInput, setScriptInput] = useState(
     "以前手剪一条口播要3小时，VS现在AI只需19秒。\n第一条核心规则就是不要割韭菜，直接喂一条对标视频。\n这20种动效风格全用2D画布画出来，8G内存也不会爆。"
   );
+  const [ingestedSegments, setIngestedSegments] = useState<Array<Record<string, unknown>>>([]);
+  const [userAssets, setUserAssets] = useState<UserMediaAsset[]>(() => table.user_assets || []);
+  const [directorInstruction, setDirectorInstruction] = useState("");
+  const [previousTable, setPreviousTable] = useState<VisualPlanningTable | null>(null);
+  const [changedRowIds, setChangedRowIds] = useState<number[]>([]);
+  const [showPreflightDetail, setShowPreflightDetail] = useState(false);
   const [refVideoPath, setRefVideoPath] = useState(demoMedia?.after_video || "");
   const [aspect, setAspect] = useState<"16:9" | "9:16">(table.height > table.width ? "9:16" : "16:9");
   const [stickerPreview, setStickerPreview] = useState("");
@@ -180,6 +208,8 @@ export const PlanningView: React.FC<Props> = ({
     result: Record<string, unknown>;
   } | null>(null);
   const unmountedRef = React.useRef(false);
+  const userAssetInputRef = React.useRef<HTMLInputElement | null>(null);
+  const lastRenderSeqRef = React.useRef(renderRequestSeq);
 
   useEffect(() => {
     unmountedRef.current = false;
@@ -187,6 +217,12 @@ export const PlanningView: React.FC<Props> = ({
       unmountedRef.current = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (Array.isArray(table.user_assets) && table.user_assets.length > 0 && userAssets.length === 0) {
+      setUserAssets(table.user_assets);
+    }
+  }, [table.user_assets, userAssets.length]);
 
   const applyIngestResult = React.useCallback(
     (rawRes: Record<string, unknown>, sourceName = "") => {
@@ -196,7 +232,7 @@ export const PlanningView: React.FC<Props> = ({
         alpha_video?: string;
         clean_audio?: string;
         asr_mode?: string;
-        segments?: Array<{ text?: string }>;
+        segments?: Array<Record<string, unknown>>;
         planning_table?: VisualPlanningTable;
         preflight?: PreflightReport;
       };
@@ -210,7 +246,9 @@ export const PlanningView: React.FC<Props> = ({
       const hasAlpha = Boolean(res.alpha_video || res.planning_table.speaker_has_alpha);
       setSpeakerHasAlpha(hasAlpha);
 
-      const segTexts = (res.segments || [])
+      const rawSegs = Array.isArray(res.segments) ? res.segments : [];
+      setIngestedSegments(rawSegs);
+      const segTexts = rawSegs
         .map((s) => String(s?.text || "").trim())
         .filter(Boolean);
       if (segTexts.length > 0) {
@@ -227,6 +265,7 @@ export const PlanningView: React.FC<Props> = ({
       onTableChange({
         ...res.planning_table,
         speaker_has_alpha: hasAlpha,
+        user_assets: userAssets.length > 0 ? userAssets : res.planning_table.user_assets || [],
         subtitle_position: table.subtitle_position || "standard",
         subtitle_size: table.subtitle_size || "md",
         subtitle_style: table.subtitle_style || "stroke",
@@ -235,18 +274,19 @@ export const PlanningView: React.FC<Props> = ({
       const rowCount = res.planning_table.rows.length;
       const label = sourceName || res.planning_table.title || "已导入视频";
       setLoadedSourceLabel(`${label} · ${rowCount} 镜头`);
+      setChangedRowIds([]);
       setRecoverableIngest(null);
       setJobError("");
       setRenderProg({
         running: false,
         progress: 100,
-        step: `✅ ASR 入表完成：已载入 ${rowCount} 个镜头到下方《视觉编排表》（未调 AI）`,
+        step: `✅ ASR 入表完成：已载入 ${rowCount} 个镜头。下一步可添加专属录屏/截图并点「✨ AI 全文导演策划」`,
       });
       onToast(
-        `ASR 识别与初版入表完成 (${res.asr_mode || "faster_whisper"} · ${rowCount} 镜头)。请核对下方《视觉编排表》，再按需点「生成透明人像」「字幕精校」或「AI 导演配空镜」`
+        `ASR 入表完成 (${res.asr_mode || "faster_whisper"} · ${rowCount} 镜头)。接下来可上传录屏/截图到「专属素材池」，再点「✨ AI 全文导演策划」！`
       );
     },
-    [onPreflightChange, onTableChange, onToast, table.subtitle_position, table.subtitle_size, table.subtitle_style]
+    [onPreflightChange, onTableChange, onToast, table.subtitle_position, table.subtitle_size, table.subtitle_style, userAssets]
   );
 
   const pollBackgroundJobUntilDone = React.useCallback(
@@ -722,7 +762,15 @@ export const PlanningView: React.FC<Props> = ({
       const res = await videolabApi.preflightPlanning(table, true);
       onTableChange(res.planning_table);
       onPreflightChange(res.preflight);
-      onToast(`去坑体检完成：得分 ${res.preflight.score}/100，自动修复 ${res.preflight.fixed_count} 项`);
+      setShowPreflightDetail(true);
+      const remain = res.preflight.issues.filter((x) => !x.fixed).length;
+      if (res.preflight.fixed_count > 0) {
+        onToast(`一键去坑完成：得分 ${res.preflight.score}/100，已自动修复 ${res.preflight.fixed_count} 项（已展开修复明细）`);
+      } else if (remain === 0) {
+        onToast(`去坑体检全部通过：${res.preflight.score}/100（扫描 ${res.planning_table.rows.length} 镜头，全部正常，无需修复）`);
+      } else {
+        onToast(`去坑体检得分 ${res.preflight.score}/100，剩余 ${remain} 项需人工确认（已展开明细）`);
+      }
     } catch (e) {
       onToast(`体检失败：${String(e)}`);
     } finally {
@@ -787,6 +835,17 @@ export const PlanningView: React.FC<Props> = ({
       setBusy("");
     }
   };
+
+  // Trigger render immediately when user clicks the top-right "渲染导出" button while on PlanningView
+  useEffect(() => {
+    if (renderRequestSeq > lastRenderSeqRef.current) {
+      lastRenderSeqRef.current = renderRequestSeq;
+      if (!busy) {
+        void handleRender();
+      }
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [renderRequestSeq]);
 
   const handleRenderDual = async () => {
     setBusy("render_dual");
@@ -884,6 +943,146 @@ export const PlanningView: React.FC<Props> = ({
     }
   };
 
+  const syncUserAssets = (next: UserMediaAsset[]) => {
+    setUserAssets(next);
+    onTableChange({ ...table, user_assets: next });
+  };
+
+  const handlePickUserAsset = async () => {
+    const dApi = (
+      window as unknown as {
+        videolabDesktop?: { selectMediaFile?: () => Promise<string>; selectVideoFile?: () => Promise<string> };
+      }
+    ).videolabDesktop;
+    const fn = dApi?.selectMediaFile || dApi?.selectVideoFile;
+    if (fn) {
+      const picked = cleanFilePath((await fn()) || "");
+      if (!picked) return;
+      setBusy("user_asset");
+      try {
+        const asset = await videolabApi.analyzeUserAsset(picked);
+        const next = [...userAssets.filter((a) => a.file_path !== asset.file_path), asset];
+        syncUserAssets(next);
+        onToast(
+          `已入库专属素材「${asset.filename}」(${asset.vision_used ? "视觉AI已看懂画面" : "本地元数据识别"})：${asset.summary}`
+        );
+      } catch (e) {
+        onToast(`素材识别失败：${String(e)}`);
+      } finally {
+        setBusy("");
+      }
+      return;
+    }
+    userAssetInputRef.current?.click();
+  };
+
+  const handleUploadUserAssets = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setBusy("user_asset");
+    try {
+      let current = [...userAssets];
+      let added = 0;
+      for (const file of Array.from(files)) {
+        const asset = await videolabApi.uploadAnalyzeUserAsset(file);
+        current = [...current.filter((a) => a.file_path !== asset.file_path), asset];
+        added += 1;
+      }
+      syncUserAssets(current);
+      onToast(`已上传并识别 ${added} 个专属素材（录屏/截图），点「✨ AI 全文导演策划」即可自动安排时间节点与动效！`);
+    } catch (e) {
+      onToast(`专属素材上传识别失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const updateUserAsset = (assetId: string, patch: Partial<UserMediaAsset>) => {
+    const next = userAssets.map((a) => (a.asset_id === assetId ? { ...a, ...patch } : a));
+    syncUserAssets(next);
+  };
+
+  const removeUserAsset = (assetId: string) => {
+    const next = userAssets.filter((a) => a.asset_id !== assetId);
+    syncUserAssets(next);
+  };
+
+  const handleAiDirectorPlan = async (reviseMode = false) => {
+    if (reviseMode && !directorInstruction.trim()) {
+      onToast("请先在导演指令输入框里写明修改要求（例如：第3镜改用3D透视展示我的录屏、减少红章）");
+      return;
+    }
+    setBusy(reviseMode ? "ai_revise" : "ai_director");
+    setPreviousTable(JSON.parse(JSON.stringify(table)) as VisualPlanningTable);
+    try {
+      const res = await videolabApi.aiDirectorPlan({
+        planning_table: { ...table, user_assets: userAssets },
+        segments: ingestedSegments.length > 0 ? ingestedSegments : undefined,
+        user_assets: userAssets,
+        director_instruction: directorInstruction.trim(),
+        revise_mode: reviseMode,
+        auto_fetch_broll: true,
+      });
+      onTableChange(res.planning_table);
+      onPreflightChange(res.preflight);
+      const trace = (res.trace || {}) as Record<string, unknown>;
+      const changed = Array.isArray(trace.changed_row_ids)
+        ? (trace.changed_row_ids as number[]).map((n) => Number(n)).filter((n) => !Number.isNaN(n))
+        : [];
+      setChangedRowIds(changed);
+      const llmUsed = Boolean(trace.llm_used);
+      const provider = String(trace.provider || "rules");
+      const assetUsed = Number(trace.user_assets_placed || 0);
+      if (reviseMode) {
+        onToast(
+          `🎯 AI 局部修改完成 [${provider}]：精准调整了 ${changed.length} 个镜头（已绿色高亮），不满意可点「一键撤销」`
+        );
+      } else {
+        onToast(
+          llmUsed
+            ? `✨ AI 全文通读导演策划完成 [${provider}]：${res.planning_table.rows.length} 镜头 · ${assetUsed} 个专属素材已入镜 · 去坑 ${res.preflight.score}/100`
+            : `✨ 规则导演策划完成（未配置大模型 Key，按防幻觉炫酷规则重排）：${res.planning_table.rows.length} 镜头 · 去坑 ${res.preflight.score}/100`
+        );
+      }
+    } catch (e) {
+      onToast(`AI 导演策划失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleUndoDirectorPlan = () => {
+    if (!previousTable) return;
+    onTableChange(previousTable);
+    setPreviousTable(null);
+    setChangedRowIds([]);
+    onToast("↩️ 已撤销上一次 AI 导演修改，恢复到之前的编排表");
+  };
+
+  const handleImportToNle = async () => {
+    setBusy("to_nle");
+    try {
+      const spk = ingestedSpeaker || demoMedia?.before_video || "";
+      const res = await videolabApi.planningToNle({
+        planning_table: { ...table, user_assets: userAssets },
+        speaker_src: spk,
+        audio_src: ingestedAudio,
+        bgm_path: selectedBgmPath,
+      });
+      if (onImportedToNle) {
+        onImportedToNle(res.project, res.preflight, {
+          speaker_src: spk,
+          audio_src: ingestedAudio,
+          speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
+        });
+      }
+      onToast(`📤 已将 ${table.rows.length} 个镜头导入 7 轨多轨时间轴（V1~V4 + A1~A3），精调后可点「同步回编排表 / Remotion 终渲」`);
+    } catch (e) {
+      onToast(`导入多轨时间轴失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
   const handleAiAutoBroll = async () => {
     setBusy("ai_broll");
     try {
@@ -896,11 +1095,11 @@ export const PlanningView: React.FC<Props> = ({
       const dlCount = Number((res.trace as Record<string, unknown>)?.broll_downloaded_rows || 0);
       onToast(
         dlCount > 0
-          ? `AI 导演 + 实拍空镜完成：已下载并装填 ${dlCount} 段真实高清空镜入编排表（共 ${brollCount} 行配词）`
-          : `AI 导演 + 实拍空镜配词完成：已为 ${brollCount}/${res.planning_table.rows.length} 个镜头补齐英文检索词（配置 Pexels/Pixabay Key 后自动下载实拍视频）`
+          ? `AI 实拍空镜完成：已下载并装填 ${dlCount} 段真实高清空镜入编排表（共 ${brollCount} 行配词）`
+          : `AI 实拍空镜配词完成：已为 ${brollCount}/${res.planning_table.rows.length} 个镜头补齐英文检索词（配置 Pexels/Pixabay Key 后自动下载实拍视频）`
       );
     } catch (e) {
-      onToast(`AI 导演配镜失败：${String(e)}`);
+      onToast(`AI 实拍空镜失败：${String(e)}`);
     } finally {
       setBusy("");
     }
@@ -945,6 +1144,10 @@ export const PlanningView: React.FC<Props> = ({
   };
 
   const beatCount = table.rows.filter((r) => r.trigger_word).length;
+  const needsMattingCount = table.rows.filter(
+    (r) => r.component_type === "behind_head" || r.speaker_shape === "cutout"
+  ).length;
+  const userAssetPathSet = new Set(userAssets.map((a) => a.file_path));
 
   return (
     <div className="h-full overflow-y-auto bg-bg p-5 space-y-4">
@@ -959,8 +1162,8 @@ export const PlanningView: React.FC<Props> = ({
           </CardHeader>
           <CardContent className="px-4">
             <div className="text-2xl font-bold font-mono text-fg">
-              {preflight ? `${preflight.score}` : "100"}
-              <span className="text-sm text-fg-3 font-normal"> / 100</span>
+              {preflight ? `${preflight.score}` : "待检"}
+              {preflight && <span className="text-sm text-fg-3 font-normal"> / 100</span>}
             </div>
           </CardContent>
         </Card>
@@ -1464,6 +1667,24 @@ export const PlanningView: React.FC<Props> = ({
                 <span>-16 LUFS 降噪</span>
               </label>
             </div>
+            {/* Gate 4 Smart Matting Hint */}
+            <div className="text-[11px] flex items-center justify-between gap-2 rounded border border-border/70 bg-bg-2/50 px-2.5 py-1">
+              {needsMattingCount > 0 ? (
+                speakerHasAlpha ? (
+                  <span className="text-emerald-300">
+                    ✓ 已开启透明人像抠像，适配当前 {needsMattingCount} 个「字在人后 / 无边框抠像」镜头
+                  </span>
+                ) : (
+                  <span className="text-amber-300">
+                    💡 当前编排表含 {needsMattingCount} 个「字在人后 / 抠像浮窗」镜头，建议点击上方「生成透明人像」以消除人像黑框
+                  </span>
+                )
+              ) : (
+                <span className="text-fg-3">
+                  ✓ 当前编排表未使用「字在人后」，无需耗时抠像，可直接终渲
+                </span>
+              )}
+            </div>
             {table.face_box && (
               <div className="text-[10px] font-mono text-emerald-400">
                 ✓ 动态人脸框 ({table.face_box.engine_used})：中心 ({table.face_box.cx}, {table.face_box.cy}) · 贴纸避让锚点 {table.face_box.recommended_anchor}
@@ -1495,6 +1716,237 @@ export const PlanningView: React.FC<Props> = ({
           </CardContent>
         </Card>
       </div>
+
+      {/* Gate 2 & Gate 3: AI Full-Transcript Director + User Asset Pool (Screen Recordings / Screenshots) */}
+      <Card className="bg-bg-1 border-accent/40 py-4 gap-3">
+        <CardHeader className="px-4 pb-0 flex flex-row flex-wrap items-center justify-between gap-2">
+          <div>
+            <CardTitle className="text-sm flex items-center gap-2 text-fg flex-wrap">
+              <Sparkles className="h-4 w-4 text-accent" />
+              <span>AI 全文通读导演 & 本片专属素材池（录屏 / 截图视觉识别）</span>
+              <Badge variant="outline" className="text-[10px] border-accent/40 text-accent">
+                Step 2-3 人机审核工作流
+              </Badge>
+            </CardTitle>
+            <CardDescription className="text-xs text-fg-3">
+              先上传你的工作台录屏或截图（视觉 AI 自动看懂画面），再让 AI 通读整篇口播一次性规划节奏、章节、动效与专属素材插入点，支持自然语言局部修改与一键撤销
+            </CardDescription>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={userAssetInputRef}
+              type="file"
+              accept="video/*,image/*,.mp4,.mov,.webm,.png,.jpg,.jpeg,.webp"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                void handleUploadUserAssets(e.target.files);
+                e.currentTarget.value = "";
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 px-2.5 text-xs border-cyan-500/40 text-cyan-300 hover:bg-cyan-500/15"
+              onClick={() => void handlePickUserAsset()}
+              disabled={!!busy}
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              {busy === "user_asset" ? "视觉AI识别中..." : "添加录屏/截图"}
+            </Button>
+            {previousTable && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2.5 text-xs border-amber-500/40 text-amber-300 hover:bg-amber-500/15"
+                onClick={handleUndoDirectorPlan}
+                disabled={!!busy}
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> 一键撤销
+              </Button>
+            )}
+          </div>
+        </CardHeader>
+        <CardContent className="px-4 space-y-3">
+          {/* Gate 2: User Asset Pool Cards */}
+          {userAssets.length > 0 ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+              {userAssets.map((asset) => (
+                <div
+                  key={asset.asset_id}
+                  className="rounded-lg border border-border bg-bg-2 p-2.5 flex gap-2.5 items-start"
+                >
+                  {asset.thumbnail_url ? (
+                    <img
+                      src={asset.thumbnail_url}
+                      alt={asset.filename}
+                      className="h-16 w-24 rounded border border-border object-cover bg-black shrink-0"
+                    />
+                  ) : (
+                    <div className="h-16 w-24 rounded border border-border bg-bg-1 flex items-center justify-center text-[10px] text-fg-3 shrink-0">
+                      {asset.kind === "video" ? "录屏" : "截图"}
+                    </div>
+                  )}
+                  <div className="flex-1 min-w-0 space-y-1.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-medium text-fg truncate" title={asset.filename}>
+                        {asset.filename}
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <Badge variant="outline" className="text-[9px] px-1 py-0 font-mono">
+                          {asset.kind === "video"
+                            ? `${(asset.duration_sec || 0).toFixed(1)}s`
+                            : "图"}
+                        </Badge>
+                        <button
+                          type="button"
+                          onClick={() => removeUserAsset(asset.asset_id)}
+                          className="text-fg-3 hover:text-rose-400"
+                          title="移出本片素材池"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <Input
+                      value={asset.summary}
+                      onChange={(e) => updateUserAsset(asset.asset_id, { summary: e.target.value })}
+                      placeholder="素材内容描述（AI 依此决定插在口播哪一段）"
+                      className="h-6 bg-bg-1 border-border text-[11px] px-1.5"
+                    />
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        value={asset.recommended_style || "tech_window"}
+                        onChange={(e) =>
+                          updateUserAsset(asset.asset_id, {
+                            recommended_style: e.target.value as UserMediaAsset["recommended_style"],
+                          })
+                        }
+                        className="h-6 flex-1 rounded border border-border bg-bg-1 px-1.5 text-[10px] text-fg"
+                        title="AI 放入该素材时使用的炫酷包装样式"
+                      >
+                        {DISPLAY_STYLE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      {asset.vision_used && (
+                        <Badge variant="secondary" className="text-[9px] text-emerald-300 px-1 py-0 shrink-0">
+                          Vision
+                        </Badge>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="rounded-md border border-dashed border-border bg-bg-2/40 px-3 py-2 text-[11px] text-fg-3 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                暂无专属录屏/截图素材。若有软件演示录屏、界面截图，点击右上角「添加录屏/截图」，AI 会自动看懂内容并在最匹配的口播时间点用科技悬浮窗 / 3D 透视浮屏展示。
+              </span>
+              <span className="font-mono text-[10px] text-fg-3">支持 MP4 / MOV / WebM / PNG / JPG</span>
+            </div>
+          )}
+
+          {/* Gate 3: AI Full Director Controls & Natural-Language Revision */}
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              value={directorInstruction}
+              onChange={(e) => setDirectorInstruction(e.target.value)}
+              placeholder="可选导演指令：如「前15秒紧凑抓人」「把工作台录屏放到介绍功能时并用3D透视」「不要编造数据图」..."
+              className="h-8 flex-1 min-w-[260px] bg-bg-2 border-border text-xs"
+            />
+            <Button
+              size="sm"
+              className="h-8 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold"
+              onClick={() => void handleAiDirectorPlan(false)}
+              disabled={!!busy}
+              title="让大模型一次性通读完整带时间戳口播 + 专属素材池，生成全新商业级编排表"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {busy === "ai_director" ? "AI 导演通读策划中..." : "✨ AI 全文导演策划"}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 border-emerald-500/50 text-emerald-300 hover:bg-emerald-500/15"
+              onClick={() => void handleAiDirectorPlan(true)}
+              disabled={!!busy}
+              title="仅按上方自然语言指令精准修改对应镜头，其他满意的镜头保持原样"
+            >
+              <Wand2 className="h-3.5 w-3.5" />
+              {busy === "ai_revise" ? "精准修改中..." : "🎯 按指令局部修改"}
+            </Button>
+          </div>
+
+          {/* AI Director Plan Summary & Chapters Strip */}
+          {(table.director_plan_summary || (table.chapters && table.chapters.length > 0)) && (
+            <div className="rounded-md border border-accent/30 bg-accent/5 px-3 py-2 space-y-1.5 text-xs">
+              {table.director_plan_summary && (
+                <div className="text-fg-2 leading-relaxed">
+                  <span className="font-semibold text-accent mr-1.5">🎬 AI 导演策划思路：</span>
+                  {table.director_plan_summary}
+                </div>
+              )}
+              {table.chapters && table.chapters.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-fg-3">章节结构：</span>
+                  {table.chapters.map((ch, i) => (
+                    <Badge key={i} variant="outline" className="text-[10px] border-accent/40 text-fg">
+                      {String(i + 1).padStart(2, "0")} {ch}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Transparent Inline Preflight Fix Detail Report */}
+      {showPreflightDetail && preflight && (
+        <Card className="bg-bg-1 border-emerald-500/40 py-3 gap-2">
+          <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between gap-2">
+            <CardTitle className="text-xs flex items-center gap-2 text-emerald-300">
+              <ShieldCheck className="h-4 w-4" />
+              <span>
+                去坑体检明细：得分 {preflight.score}/100 · 自动修复 {preflight.fixed_count} 项 · 剩余提醒{" "}
+                {preflight.issues.filter((x) => !x.fixed).length} 项
+              </span>
+            </CardTitle>
+            <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => setShowPreflightDetail(false)}>
+              收起
+            </Button>
+          </CardHeader>
+          <CardContent className="px-4 text-xs">
+            {preflight.issues.length === 0 ? (
+              <div className="text-emerald-200">
+                ✓ 全部 9 条商业避坑规则（整数帧对齐、真实时长、坐标安全区、A/B交替、防静态过长、低内存2D等）均已通过，无需修改！
+              </div>
+            ) : (
+              <div className="space-y-1 max-h-40 overflow-y-auto pr-1">
+                {preflight.issues.map((iss, idx) => (
+                  <div
+                    key={`${iss.rule_id}-${iss.target_id}-${idx}`}
+                    className="flex items-start gap-2 rounded bg-bg-2 px-2.5 py-1.5 text-[11px]"
+                  >
+                    <Badge
+                      variant={iss.fixed ? "secondary" : iss.severity === "error" ? "destructive" : "outline"}
+                      className={`text-[10px] shrink-0 ${iss.fixed ? "text-emerald-300" : ""}`}
+                    >
+                      {iss.fixed ? "已自动修复" : iss.severity === "error" ? "阻断" : "提醒"}
+                    </Badge>
+                    <span className="font-mono text-fg-3 shrink-0">[{iss.rule_id} · {iss.target_id}]</span>
+                    <span className="text-fg-2 leading-snug">{iss.message}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Stage 5 Packaging Output Card: 3 Viral Cover Titles + Social Copy + Hashtags */}
       {packaging && (
@@ -1558,7 +2010,7 @@ export const PlanningView: React.FC<Props> = ({
 
       {/* Main Visual Planning Table — Authentic Shadcn Admin DataTable */}
       <Card className="bg-bg-1 border-border py-4 gap-3">
-        <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between gap-2">
+        <CardHeader className="px-4 pb-0 flex flex-row flex-wrap items-center justify-between gap-2">
           <div>
             <CardTitle className="text-sm text-fg flex items-center gap-2 flex-wrap">
               <span>《视觉编排表》Visual Planning Table ({table.rows.length} 镜头)</span>
@@ -1569,334 +2021,432 @@ export const PlanningView: React.FC<Props> = ({
               )}
             </CardTitle>
             <CardDescription className="text-xs text-fg-3">
-              每行可直接修改关键词卡点、A/B-roll、动效组件、四质感、音效与 AI 空镜词
+              每行可直接修改关键词卡点、A/B-roll、动效组件、四质感、音效与 AI 空镜词；编排满意后可一键导入 7 轨时间轴精调或直接终渲
             </CardDescription>
           </div>
-          <Badge variant="outline" className="font-mono text-xs">
-            总时长 {table.duration_sec.toFixed(2)}s · {table.fps}fps 整数帧对齐
-          </Badge>
+          <div className="flex items-center gap-2 flex-wrap">
+            {onImportedToNle && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2.5 text-xs border-sky-500/50 text-sky-300 hover:bg-sky-500/15"
+                disabled={!!busy}
+                onClick={() => void handleImportToNle()}
+                title="把当前编排表一键物化为 V1-V4 + A1-A3 7条可拖拽轨道，进多轨时间轴精调后再无损同步回编排表终渲"
+              >
+                <Clapperboard className="h-3.5 w-3.5" />
+                {busy === "to_nle" ? "导入时间轴..." : "📤 导入多轨时间轴精调"}
+              </Button>
+            )}
+            <Badge variant="outline" className="font-mono text-xs">
+              总时长 {table.duration_sec.toFixed(2)}s · {table.fps}fps 整数帧对齐
+            </Badge>
+          </div>
         </CardHeader>
         <CardContent className="px-4">
-          <Table>
-            <TableHeader>
-              <TableRow className="border-border hover:bg-transparent">
-                <TableHead className="w-12 text-fg-3">#</TableHead>
-                <TableHead className="w-32 text-fg-3">时间段 (整数帧)</TableHead>
-                <TableHead className="w-40 text-fg-3">关键词卡点 (ms)</TableHead>
-                <TableHead className="w-24 text-fg-3">A/B-roll</TableHead>
-                <TableHead className="w-40 text-fg-3">动效组件</TableHead>
-                <TableHead className="w-32 text-fg-3">四质感</TableHead>
-                <TableHead className="w-28 text-fg-3">音效 (24)</TableHead>
-                <TableHead className="w-28 text-fg-3">转场</TableHead>
-                <TableHead className="text-fg-3">画面主标题 & AI 空镜词</TableHead>
-                <TableHead className="w-28 text-right text-fg-3">预览 / 细调</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {table.rows.map((row, idx) => {
-                const rowData = (row.data || {}) as Record<string, unknown>;
-                const bq = String(rowData.broll_query || "");
-                const hasStock = Boolean(rowData.media_src);
-                const isExpanded = expandedRowId === row.row_id;
-                const isPortraitTable = table.height > table.width;
-                return (
-                  <React.Fragment key={row.row_id}>
-                    <TableRow className="border-border hover:bg-bg-2/60">
-                      <TableCell className="font-mono text-xs text-fg-3">
-                        {String(row.row_id).padStart(2, "0")}
-                      </TableCell>
-                      <TableCell className="font-mono text-xs text-fg">
-                        {row.start.toFixed(2)}s – {row.end.toFixed(2)}s
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex items-center gap-1.5">
-                          <Input
-                            value={row.trigger_word}
-                            onChange={(e) => updateRow(idx, { trigger_word: e.target.value })}
-                            className="h-7 w-16 bg-bg-2 border-border text-xs px-1.5"
-                          />
-                          <span className="font-mono text-[11px] text-amber-400">
-                            @{row.trigger_time.toFixed(2)}s
-                          </span>
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <select
-                          value={row.roll_type}
-                          onChange={(e) => {
-                            const nextRoll = e.target.value as "A-roll" | "B-roll" | "Split";
-                            if (nextRoll === "A-roll") {
-                              updateRow(idx, {
-                                roll_type: nextRoll,
-                                speaker_layout: "fullscreen",
-                                speaker_x: 50,
-                                speaker_y: 50,
-                                speaker_scale: 1.04,
-                                speaker_shape: speakerHasAlpha ? "cutout" : "full",
-                              });
-                            } else if (nextRoll === "B-roll") {
-                              updateRow(idx, {
-                                roll_type: nextRoll,
-                                speaker_layout: "custom",
-                                speaker_x: isPortraitTable ? 77 : 18,
-                                speaker_y: isPortraitTable ? 75 : 68,
-                                speaker_scale: speakerHasAlpha ? 0.72 : 0.38,
-                                speaker_shape: speakerHasAlpha ? "cutout" : "circle",
-                              });
-                            } else {
-                              updateRow(idx, {
-                                roll_type: nextRoll,
-                                speaker_layout: "custom",
-                                speaker_x: isPortraitTable ? 24 : 18,
-                                speaker_y: isPortraitTable ? 75 : 68,
-                                speaker_scale: speakerHasAlpha ? 0.75 : 0.42,
-                                speaker_shape: speakerHasAlpha ? "cutout" : "rounded",
-                              });
-                            }
-                          }}
-                          className="h-7 rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
-                        >
-                          <option value="A-roll">全屏口播</option>
-                          <option value="B-roll">动效+浮窗</option>
-                          <option value="Split">画中画/抠像</option>
-                        </select>
-                      </TableCell>
-                      <TableCell>
-                        <select
-                          value={row.component_type}
-                          onChange={(e) => updateRow(idx, { component_type: e.target.value })}
-                          className="h-7 w-full rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
-                        >
-                          {COMPONENT_TYPES.map((c) => (
-                            <option key={c} value={c}>
-                              {COMPONENT_LABELS[c] || c}
-                            </option>
-                          ))}
-                        </select>
-                      </TableCell>
-                      <TableCell>
-                        <select
-                          value={row.texture}
-                          onChange={(e) => updateRow(idx, { texture: e.target.value as MotionTexture })}
-                          className="h-7 w-full rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
-                        >
-                          {TEXTURES.map((t) => (
-                            <option key={t} value={t}>
-                              {t}
-                            </option>
-                          ))}
-                        </select>
-                      </TableCell>
-                      <TableCell>
-                        <select
-                          value={row.sfx}
-                          onChange={(e) => updateRow(idx, { sfx: e.target.value })}
-                          className="h-7 w-full rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
-                        >
-                          {SFX_LIST.map((s) => (
-                            <option key={s} value={s}>
-                              {s}
-                            </option>
-                          ))}
-                        </select>
-                      </TableCell>
-                      <TableCell>
-                        <select
-                          value={row.transition_in || "zoom_punch"}
-                          onChange={(e) => updateRow(idx, { transition_in: e.target.value })}
-                          className="h-7 w-full rounded border border-border bg-bg-2 px-1.5 text-xs text-fg"
-                        >
-                          {TRANSITIONS.map((tr) => (
-                            <option key={tr} value={tr}>
-                              {tr}
-                            </option>
-                          ))}
-                        </select>
-                      </TableCell>
-                      <TableCell>
-                        <div className="space-y-1">
-                          <Input
-                            value={row.title}
-                            onChange={(e) => updateRow(idx, { title: e.target.value })}
-                            className="h-7 bg-bg-2 border-border text-xs"
-                          />
-                          {(bq || hasStock) && (
-                            <div className="flex flex-wrap items-center gap-1">
-                              {bq && (
-                                <Badge variant="outline" className="text-[10px] font-mono text-sky-300 border-sky-400/40 px-1.5 py-0">
-                                  B-roll: {bq}
-                                </Badge>
-                              )}
-                              {hasStock && (
-                                <Badge variant="secondary" className="text-[10px] font-mono text-emerald-300 px-1.5 py-0">
-                                  ✓ 实拍已就绪
-                                </Badge>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </TableCell>
-                      <TableCell className="text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-7 px-2 text-[11px]"
-                            disabled={!!busy}
-                            onClick={() => void handlePreviewRow(row.row_id)}
-                            title="3 秒秒级渲染该镜头真实 Remotion 单帧 PNG"
+          <div className="w-full overflow-x-auto">
+            <Table className="min-w-[1060px]">
+              <TableHeader>
+                <TableRow className="border-border hover:bg-transparent">
+                  <TableHead className="w-10 text-fg-3">#</TableHead>
+                  <TableHead className="w-28 text-fg-3">时间段</TableHead>
+                  <TableHead className="w-32 text-fg-3">关键词卡点</TableHead>
+                  <TableHead className="w-24 text-fg-3">A/B-roll</TableHead>
+                  <TableHead className="w-36 text-fg-3">动效组件</TableHead>
+                  <TableHead className="w-24 text-fg-3">四质感</TableHead>
+                  <TableHead className="w-24 text-fg-3">音效</TableHead>
+                  <TableHead className="w-24 text-fg-3">转场</TableHead>
+                  <TableHead className="min-w-[190px] text-fg-3">画面主标题 / 导演说明 / 空镜</TableHead>
+                  <TableHead className="w-[108px] text-right text-fg-3 sticky right-0 bg-bg-1 shadow-[-6px_0_12px_rgba(0,0,0,0.35)]">
+                    预览 / 细调
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {table.rows.map((row, idx) => {
+                  const rowData = (row.data || {}) as Record<string, unknown>;
+                  const bq = String(rowData.broll_query || "");
+                  const mediaSrcStr = String(rowData.media_src || "");
+                  const hasStock = Boolean(mediaSrcStr);
+                  const isUserMedia = Boolean(mediaSrcStr && userAssetPathSet.has(mediaSrcStr));
+                  const isExpanded = expandedRowId === row.row_id;
+                  const isChanged = changedRowIds.includes(row.row_id);
+                  const isPortraitTable = table.height > table.width;
+                  return (
+                    <React.Fragment key={row.row_id}>
+                      <TableRow
+                        className={`border-border hover:bg-bg-2/60 ${
+                          isChanged ? "bg-emerald-500/8 border-l-2 border-l-emerald-400" : ""
+                        }`}
+                      >
+                        <TableCell className="font-mono text-xs text-fg-3">
+                          <div className="flex flex-col items-start gap-0.5">
+                            <span>{String(row.row_id).padStart(2, "0")}</span>
+                            {isChanged && (
+                              <span className="rounded bg-emerald-500/20 px-1 text-[9px] text-emerald-300">
+                                已改
+                              </span>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="font-mono text-[11px] text-fg whitespace-nowrap">
+                          {row.start.toFixed(2)}s–{row.end.toFixed(2)}s
+                        </TableCell>
+                        <TableCell>
+                          <div className="flex items-center gap-1">
+                            <Input
+                              value={row.trigger_word}
+                              onChange={(e) => updateRow(idx, { trigger_word: e.target.value })}
+                              className="h-7 w-14 bg-bg-2 border-border text-xs px-1"
+                            />
+                            <span className="font-mono text-[10px] text-amber-400 whitespace-nowrap">
+                              @{row.trigger_time.toFixed(2)}s
+                            </span>
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <select
+                            value={row.roll_type}
+                            onChange={(e) => {
+                              const nextRoll = e.target.value as "A-roll" | "B-roll" | "Split";
+                              if (nextRoll === "A-roll") {
+                                updateRow(idx, {
+                                  roll_type: nextRoll,
+                                  speaker_layout: "fullscreen",
+                                  speaker_x: 50,
+                                  speaker_y: 50,
+                                  speaker_scale: 1.04,
+                                  speaker_shape: speakerHasAlpha ? "cutout" : "full",
+                                });
+                              } else if (nextRoll === "B-roll") {
+                                updateRow(idx, {
+                                  roll_type: nextRoll,
+                                  speaker_layout: "custom",
+                                  speaker_x: isPortraitTable ? 77 : 18,
+                                  speaker_y: isPortraitTable ? 75 : 68,
+                                  speaker_scale: speakerHasAlpha ? 0.72 : 0.38,
+                                  speaker_shape: speakerHasAlpha ? "cutout" : "circle",
+                                });
+                              } else {
+                                updateRow(idx, {
+                                  roll_type: nextRoll,
+                                  speaker_layout: "custom",
+                                  speaker_x: isPortraitTable ? 24 : 18,
+                                  speaker_y: isPortraitTable ? 75 : 68,
+                                  speaker_scale: speakerHasAlpha ? 0.75 : 0.42,
+                                  speaker_shape: speakerHasAlpha ? "cutout" : "rounded",
+                                });
+                              }
+                            }}
+                            className="h-7 w-full rounded border border-border bg-bg-2 px-1 text-xs text-fg"
                           >
-                            <Eye className="h-3 w-3 text-cyan-300" />
-                            {busy === `still_${row.row_id}` ? "..." : "预览"}
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant={isExpanded ? "secondary" : "ghost"}
-                            className="h-7 px-2 text-[11px]"
-                            onClick={() => setExpandedRowId(isExpanded ? null : row.row_id)}
-                            title="展开编辑该卡片内部文案、构图与推镜开关"
+                            <option value="A-roll">全屏口播</option>
+                            <option value="B-roll">动效+浮窗</option>
+                            <option value="Split">画中画/抠像</option>
+                          </select>
+                        </TableCell>
+                        <TableCell>
+                          <select
+                            value={row.component_type}
+                            onChange={(e) => updateRow(idx, { component_type: e.target.value })}
+                            className="h-7 w-full rounded border border-border bg-bg-2 px-1 text-xs text-fg"
                           >
-                            <Pencil className="h-3 w-3 text-accent" />
-                          </Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                    {isExpanded && (
-                      <TableRow className="border-border bg-bg-2/90">
-                        <TableCell colSpan={10} className="p-3 whitespace-normal space-y-3">
-                          <SpeakerStageMini
-                            row={row}
-                            isPortrait={isPortraitTable}
-                            hasAlpha={speakerHasAlpha}
-                            onChange={(patch) => updateRow(idx, patch)}
-                          />
-                          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-                            <div className="flex flex-col gap-1 min-w-0">
-                              <span className="block text-[10px] text-fg-3">口播字幕文案</span>
-                              <Input
-                                value={row.subtitle}
-                                onChange={(e) => updateRow(idx, { subtitle: e.target.value })}
-                                className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs"
-                              />
-                            </div>
-                            <div className="flex flex-col gap-1 min-w-0">
-                              <span className="block text-[10px] text-fg-3">实拍空镜路径 (media_src)</span>
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <Input
-                                  value={String(rowData.media_src || "")}
-                                  onChange={(e) => updateRowData(idx, { media_src: cleanFilePath(e.target.value) })}
-                                  placeholder="可选 MP4 / JPG 路径"
-                                  className="h-7 flex-1 min-w-0 bg-bg-1 border-border font-mono text-[11px]"
-                                />
-                                <Button
-                                  size="sm"
-                                  variant="outline"
-                                  className="h-7 px-2 text-[11px] shrink-0"
-                                  onClick={async () => {
-                                    const dApi = (
-                                      window as unknown as {
-                                        videolabDesktop?: {
-                                          selectMediaFile?: () => Promise<string>;
-                                          selectVideoFile?: () => Promise<string>;
-                                        };
-                                      }
-                                    ).videolabDesktop;
-                                    const fn = dApi?.selectMediaFile || dApi?.selectVideoFile;
-                                    if (fn) {
-                                      const p = cleanFilePath((await fn()) || "");
-                                      if (p) updateRowData(idx, { media_src: p });
-                                    } else {
-                                      await pickVideoFile((p) => updateRowData(idx, { media_src: p }));
-                                    }
-                                  }}
-                                >
-                                  选文件
-                                </Button>
+                            {COMPONENT_TYPES.map((c) => (
+                              <option key={c} value={c}>
+                                {COMPONENT_LABELS[c] || c}
+                              </option>
+                            ))}
+                          </select>
+                        </TableCell>
+                        <TableCell>
+                          <select
+                            value={row.texture}
+                            onChange={(e) => updateRow(idx, { texture: e.target.value as MotionTexture })}
+                            className="h-7 w-full rounded border border-border bg-bg-2 px-1 text-[11px] text-fg"
+                          >
+                            {TEXTURES.map((t) => (
+                              <option key={t} value={t}>
+                                {t}
+                              </option>
+                            ))}
+                          </select>
+                        </TableCell>
+                        <TableCell>
+                          <select
+                            value={row.sfx}
+                            onChange={(e) => updateRow(idx, { sfx: e.target.value })}
+                            className="h-7 w-full rounded border border-border bg-bg-2 px-1 text-[11px] text-fg"
+                          >
+                            {SFX_LIST.map((s) => (
+                              <option key={s} value={s}>
+                                {s}
+                              </option>
+                            ))}
+                          </select>
+                        </TableCell>
+                        <TableCell>
+                          <select
+                            value={row.transition_in || "zoom_punch"}
+                            onChange={(e) => updateRow(idx, { transition_in: e.target.value })}
+                            className="h-7 w-full rounded border border-border bg-bg-2 px-1 text-[11px] text-fg"
+                          >
+                            {TRANSITIONS.map((tr) => (
+                              <option key={tr} value={tr}>
+                                {tr}
+                              </option>
+                            ))}
+                          </select>
+                        </TableCell>
+                        <TableCell>
+                          <div className="space-y-1">
+                            <Input
+                              value={row.title}
+                              onChange={(e) => updateRow(idx, { title: e.target.value })}
+                              className="h-7 bg-bg-2 border-border text-xs"
+                            />
+                            {row.director_note && (
+                              <div className="text-[10px] text-fg-3 truncate max-w-[280px]" title={row.director_note}>
+                                🎬 {row.director_note}
                               </div>
-                            </div>
-                            <div className="flex items-end pb-1 min-w-0">
-                              <label className="flex items-center gap-1.5 text-[11px] text-amber-300 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={Boolean(rowData.punch_in)}
-                                  onChange={(e) => updateRowData(idx, { punch_in: e.target.checked })}
-                                  className="accent-amber-400"
-                                />
-                                <span>重点词 110% Punch-in 推镜</span>
-                              </label>
-                            </div>
-
-                            {row.component_type === "vs_split" && (
-                              <>
-                                <div className="flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">VS 左侧痛点标题</span>
-                                  <Input value={String(rowData.left_title || "")} onChange={(e) => updateRowData(idx, { left_title: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                                <div className="flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">VS 左侧说明</span>
-                                  <Input value={String(rowData.left_desc || "")} onChange={(e) => updateRowData(idx, { left_desc: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                                <div className="flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">VS 右侧解法标题</span>
-                                  <Input value={String(rowData.right_title || "")} onChange={(e) => updateRowData(idx, { right_title: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                                <div className="flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">VS 右侧说明</span>
-                                  <Input value={String(rowData.right_desc || "")} onChange={(e) => updateRowData(idx, { right_desc: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                              </>
                             )}
-                            {row.component_type === "magazine_collage" && (
-                              <>
-                                <div className="flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">杂志大标题 (headline)</span>
-                                  <Input value={String(rowData.headline || row.title)} onChange={(e) => updateRowData(idx, { headline: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                                <div className="flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">砸屏红章字 (stamp)</span>
-                                  <Input value={String(rowData.stamp || row.trigger_word)} onChange={(e) => updateRowData(idx, { stamp: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                                <div className="md:col-span-2 flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">卡片正文 (body)</span>
-                                  <Input value={String(rowData.body || row.subtitle)} onChange={(e) => updateRowData(idx, { body: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                              </>
-                            )}
-                            {row.component_type === "outro_cta" && (
-                              <>
-                                <div className="flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">博主账号 (handle)</span>
-                                  <Input value={String(rowData.handle || "")} onChange={(e) => updateRowData(idx, { handle: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                                <div className="flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">主按钮文案 (cta_main)</span>
-                                  <Input value={String(rowData.cta_main || "")} onChange={(e) => updateRowData(idx, { cta_main: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
-                                </div>
-                                <div className="md:col-span-2 flex flex-col gap-1 min-w-0">
-                                  <span className="block text-[10px] text-fg-3">话题标签（逗号分隔）</span>
-                                  <Input
-                                    value={Array.isArray(rowData.tags) ? (rowData.tags as string[]).join(",") : ""}
-                                    onChange={(e) => updateRowData(idx, { tags: e.target.value.split(/[，,]+/).map((s) => s.trim()).filter(Boolean) })}
-                                    className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs"
-                                  />
-                                </div>
-                              </>
-                            )}
-                            {row.component_type === "behind_head" && (
-                              <div className="flex flex-col gap-1 min-w-0">
-                                <span className="block text-[10px] text-fg-3">背后超大字 (2-5字最佳)</span>
-                                <Input value={String(rowData.big_text || row.trigger_word)} onChange={(e) => updateRowData(idx, { big_text: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                            {(bq || hasStock) && (
+                              <div className="flex flex-wrap items-center gap-1">
+                                {isUserMedia && (
+                                  <Badge variant="secondary" className="text-[10px] font-mono text-amber-300 px-1.5 py-0">
+                                    ★ 专属素材 · {String(rowData.display_style || "tech_window")}
+                                  </Badge>
+                                )}
+                                {bq && !isUserMedia && (
+                                  <Badge variant="outline" className="text-[10px] font-mono text-sky-300 border-sky-400/40 px-1.5 py-0">
+                                    B-roll: {bq}
+                                  </Badge>
+                                )}
+                                {hasStock && !isUserMedia && (
+                                  <Badge variant="secondary" className="text-[10px] font-mono text-emerald-300 px-1.5 py-0">
+                                    ✓ 实拍已就绪
+                                  </Badge>
+                                )}
                               </div>
                             )}
                           </div>
                         </TableCell>
+                        <TableCell className="text-right sticky right-0 bg-bg-1 shadow-[-6px_0_12px_rgba(0,0,0,0.35)]">
+                          <div className="flex items-center justify-end gap-1">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-7 px-2 text-[11px] shrink-0"
+                              disabled={!!busy}
+                              onClick={() => void handlePreviewRow(row.row_id)}
+                              title="3 秒秒级渲染该镜头真实 Remotion 单帧 PNG"
+                            >
+                              <Eye className="h-3 w-3 text-cyan-300" />
+                              {busy === `still_${row.row_id}` ? "..." : "预览"}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant={isExpanded ? "secondary" : "outline"}
+                              className="h-7 px-2 text-[11px] shrink-0"
+                              onClick={() => setExpandedRowId(isExpanded ? null : row.row_id)}
+                              title="展开编辑该卡片内部文案、构图、展示动效与推镜开关"
+                            >
+                              <Pencil className="h-3 w-3 text-accent" />
+                            </Button>
+                          </div>
+                        </TableCell>
                       </TableRow>
-                    )}
-                  </React.Fragment>
-                );
-              })}
-            </TableBody>
-          </Table>
+                      {isExpanded && (
+                        <TableRow className="border-border bg-bg-2/90">
+                          <TableCell colSpan={10} className="p-3 whitespace-normal space-y-3">
+                            <SpeakerStageMini
+                              row={row}
+                              isPortrait={isPortraitTable}
+                              hasAlpha={speakerHasAlpha}
+                              onChange={(patch) => updateRow(idx, patch)}
+                            />
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                              <div className="flex flex-col gap-1 min-w-0">
+                                <span className="block text-[10px] text-fg-3">口播字幕文案</span>
+                                <Input
+                                  value={row.subtitle}
+                                  onChange={(e) => updateRow(idx, { subtitle: e.target.value })}
+                                  className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs"
+                                />
+                              </div>
+                              <div className="flex flex-col gap-1 min-w-0">
+                                <span className="block text-[10px] text-fg-3">实拍/录屏/截图路径 (media_src)</span>
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <Input
+                                    value={mediaSrcStr}
+                                    onChange={(e) => updateRowData(idx, { media_src: cleanFilePath(e.target.value) })}
+                                    placeholder="可选 MP4 / PNG / JPG 路径"
+                                    className="h-7 flex-1 min-w-0 bg-bg-1 border-border font-mono text-[11px]"
+                                  />
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    className="h-7 px-2 text-[11px] shrink-0"
+                                    onClick={async () => {
+                                      const dApi = (
+                                        window as unknown as {
+                                          videolabDesktop?: {
+                                            selectMediaFile?: () => Promise<string>;
+                                            selectVideoFile?: () => Promise<string>;
+                                          };
+                                        }
+                                      ).videolabDesktop;
+                                      const fn = dApi?.selectMediaFile || dApi?.selectVideoFile;
+                                      if (fn) {
+                                        const p = cleanFilePath((await fn()) || "");
+                                        if (p) updateRowData(idx, { media_src: p });
+                                      } else {
+                                        await pickVideoFile((p) => updateRowData(idx, { media_src: p }));
+                                      }
+                                    }}
+                                  >
+                                    选文件
+                                  </Button>
+                                </div>
+                              </div>
+                              <div className="flex items-end pb-1 min-w-0">
+                                <label className="flex items-center gap-1.5 text-[11px] text-amber-300 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(rowData.punch_in)}
+                                    onChange={(e) => updateRowData(idx, { punch_in: e.target.checked })}
+                                    className="accent-amber-400"
+                                  />
+                                  <span>重点词 110% Punch-in 推镜</span>
+                                </label>
+                              </div>
+
+                              {(row.component_type === "broll_stage" || hasStock) && (
+                                <>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">录屏/截图展示动效 (display_style)</span>
+                                    <select
+                                      value={String(rowData.display_style || "tech_window")}
+                                      onChange={(e) => updateRowData(idx, { display_style: e.target.value })}
+                                      className="h-7 rounded border border-border bg-bg-1 px-2 text-xs text-fg"
+                                    >
+                                      {DISPLAY_STYLE_OPTIONS.map((opt) => (
+                                        <option key={opt.value} value={opt.value}>
+                                          {opt.label}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">悬浮窗角标文案 (badge_text)</span>
+                                    <Input
+                                      value={String(rowData.badge_text || "")}
+                                      onChange={(e) => updateRowData(idx, { badge_text: e.target.value })}
+                                      placeholder="如：工作台实录 / AI 编排界面"
+                                      className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs"
+                                    />
+                                  </div>
+                                  {userAssets.length > 0 && (
+                                    <div className="flex flex-col gap-1 min-w-0">
+                                      <span className="block text-[10px] text-fg-3">快速套用专属素材池文件</span>
+                                      <select
+                                        value={userAssetPathSet.has(mediaSrcStr) ? mediaSrcStr : ""}
+                                        onChange={(e) => {
+                                          const picked = userAssets.find((a) => a.file_path === e.target.value);
+                                          if (picked) {
+                                            updateRowData(idx, {
+                                              media_src: picked.file_path,
+                                              display_style: picked.recommended_style || "tech_window",
+                                              badge_text: picked.badge_text || picked.filename.slice(0, 12),
+                                            });
+                                            updateRow(idx, { component_type: "broll_stage" });
+                                          }
+                                        }}
+                                        className="h-7 rounded border border-border bg-bg-1 px-2 text-xs text-fg"
+                                      >
+                                        <option value="">-- 选择已上传专属素材 --</option>
+                                        {userAssets.map((a) => (
+                                          <option key={a.asset_id} value={a.file_path}>
+                                            ★ {a.filename} ({a.summary.slice(0, 18)})
+                                          </option>
+                                        ))}
+                                      </select>
+                                    </div>
+                                  )}
+                                </>
+                              )}
+
+                              {row.component_type === "vs_split" && (
+                                <>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">VS 左侧痛点标题</span>
+                                    <Input value={String(rowData.left_title || "")} onChange={(e) => updateRowData(idx, { left_title: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">VS 左侧说明</span>
+                                    <Input value={String(rowData.left_desc || "")} onChange={(e) => updateRowData(idx, { left_desc: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">VS 右侧解法标题</span>
+                                    <Input value={String(rowData.right_title || "")} onChange={(e) => updateRowData(idx, { right_title: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">VS 右侧说明</span>
+                                    <Input value={String(rowData.right_desc || "")} onChange={(e) => updateRowData(idx, { right_desc: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                </>
+                              )}
+                              {row.component_type === "magazine_collage" && (
+                                <>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">杂志大标题 (headline)</span>
+                                    <Input value={String(rowData.headline || row.title)} onChange={(e) => updateRowData(idx, { headline: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">砸屏红章字 (stamp)</span>
+                                    <Input value={String(rowData.stamp || row.trigger_word)} onChange={(e) => updateRowData(idx, { stamp: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                  <div className="md:col-span-2 flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">卡片正文 (body)</span>
+                                    <Input value={String(rowData.body || row.subtitle)} onChange={(e) => updateRowData(idx, { body: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                </>
+                              )}
+                              {row.component_type === "outro_cta" && (
+                                <>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">博主账号 (handle)</span>
+                                    <Input value={String(rowData.handle || "")} onChange={(e) => updateRowData(idx, { handle: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                  <div className="flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">主按钮文案 (cta_main)</span>
+                                    <Input value={String(rowData.cta_main || "")} onChange={(e) => updateRowData(idx, { cta_main: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                  </div>
+                                  <div className="md:col-span-2 flex flex-col gap-1 min-w-0">
+                                    <span className="block text-[10px] text-fg-3">话题标签（逗号分隔）</span>
+                                    <Input
+                                      value={Array.isArray(rowData.tags) ? (rowData.tags as string[]).join(",") : ""}
+                                      onChange={(e) => updateRowData(idx, { tags: e.target.value.split(/[，,]+/).map((s) => s.trim()).filter(Boolean) })}
+                                      className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs"
+                                    />
+                                  </div>
+                                </>
+                              )}
+                              {row.component_type === "behind_head" && (
+                                <div className="flex flex-col gap-1 min-w-0">
+                                  <span className="block text-[10px] text-fg-3">背后超大字 (2-5字最佳)</span>
+                                  <Input value={String(rowData.big_text || row.trigger_word)} onChange={(e) => updateRowData(idx, { big_text: e.target.value })} className="h-7 w-full min-w-0 bg-bg-1 border-border text-xs" />
+                                </div>
+                              )}
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      )}
+                    </React.Fragment>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
         </CardContent>
       </Card>
 

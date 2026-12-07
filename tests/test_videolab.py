@@ -1989,6 +1989,250 @@ def test_permanent_regression_gates_20_components_routes_and_av_qa(tmp_path: Pat
     assert fp1 != fp2, "Bundle fingerprint must invalidate when studio/public static asset changes"
 
 
+def test_v12_ai_director_user_assets_preflight_and_bidirectional_nle(tmp_path: Path, monkeypatch):
+    from PIL import Image
+    import videolab.ai_pipeline as aip
+    import videolab.server as srv
+    from videolab.director_pro import planning_table_to_storyboard
+    from videolab.preflight import preflight_planning_table
+    from videolab.schema import PlanningRow, VisualPlanningTable
+    from videolab.timeline import MultiTrackEngine, planning_table_to_nle_project, sync_project_to_planning_table
+
+    ws = tmp_path / "v12_ws"
+    ws.mkdir()
+
+    # 1. Caption chunking must NEVER leak next-sentence words across hard Chinese/English punctuation
+    cap_tbl = VisualPlanningTable(
+        title="字幕断句测试",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=4.0,
+        rows=[
+            PlanningRow(
+                row_id=1, start=0.0, end=4.0, trigger_word="搞定", trigger_time=1.0,
+                component_type="clean_talk", title="搞定",
+                subtitle="全在一个界面里搞定。他的名字叫小白，今天给大家实测！",
+            )
+        ],
+    )
+    cap_sb = planning_table_to_storyboard(cap_tbl, workspace_dir=ws)
+    assert len(cap_sb.subtitles) >= 2
+    assert "他的" not in cap_sb.subtitles[0].zh, f"Leaked word across period: {cap_sb.subtitles}"
+
+    # 2. User Asset Pool analysis (real PNG screenshot + mocked vision JSON)
+    shot_png = tmp_path / "workbench_ui.png"
+    Image.new("RGB", (1280, 720), color=(20, 30, 55)).save(shot_png)
+    monkeypatch.setattr(
+        aip,
+        "call_vision_llm_json",
+        lambda *args, **kwargs: (
+            {
+                "summary": "VideoLab 多轨剪辑与编排表工作台界面",
+                "tags": ["工作台", "编排表", "多轨"],
+                "recommended_style": "tilt_3d",
+                "badge_text": "工作台实录",
+            },
+            {"provider": "mock_vision", "used": True},
+        ),
+    )
+    asset = aip.analyze_user_media_asset(shot_png, workspace_dir=ws)
+    assert asset["kind"] == "image"
+    assert asset["vision_used"] is True
+    assert asset["recommended_style"] == "tilt_3d"
+    assert "工作台" in asset["summary"]
+    assert asset["thumbnail_url"].startswith("/api/videolab/files/")
+
+    # 3. AI Full-Transcript Director (Mode A: full plan + anti-hallucinated chart guard + user asset placement)
+    segs = [
+        {"id": 1, "out_start": 0.0, "out_end": 2.6, "text": "很多人剪口播都要花三个小时，实在太累了。"},
+        {"id": 2, "out_start": 2.6, "out_end": 5.4, "text": "所以我直接用这个工作台界面来自动生成编排表。"},
+        {"id": 3, "out_start": 5.4, "out_end": 8.4, "text": "最后一键导出成片，全程丝滑无比。"},
+    ]
+    base_tbl = VisualPlanningTable(
+        title="工作台实测",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=8.4,
+        style_preset="magazine_collage",
+        speaker_has_alpha=True,
+        rows=[
+            PlanningRow(
+                row_id=1, start=0.0, end=2.6, trigger_word="三小时", trigger_time=1.0,
+                component_type="clean_talk", title="旧流程太慢", subtitle=segs[0]["text"],
+            ),
+            PlanningRow(
+                row_id=2, start=2.6, end=5.4, trigger_word="工作台", trigger_time=3.5,
+                component_type="typewriter_board", title="工作台自动编排", subtitle=segs[1]["text"],
+            ),
+            PlanningRow(
+                row_id=3, start=5.4, end=8.4, trigger_word="一键导出", trigger_time=6.4,
+                component_type="clean_talk", title="一键导出成片", subtitle=segs[2]["text"],
+            ),
+        ],
+    )
+
+    def _mock_director_llm(stage: str, prompt: str, *args, **kwargs):
+        if "局部精修" in stage or "局部" in stage or "revise" in prompt.lower():
+            return (
+                {
+                    "director_plan_summary": "按指令把第 1 镜改为字在人后开场冲击",
+                    "updates": [
+                        {
+                            "row_id": 1,
+                            "component_type": "behind_head",
+                            "title": "三小时剪辑痛点",
+                            "trigger_word": "太累了",
+                            "director_note": "开场用字在人后强化痛点",
+                        }
+                    ],
+                },
+                {"provider": "mock_llm", "used": True},
+            )
+        return (
+            {
+                "title": "AI 工作台实测",
+                "director_plan_summary": "先抛痛点，再3D悬浮展示真实工作台界面，最后干净收尾",
+                "chapters": ["剪辑痛点", "工作台实录", "一键成片"],
+                "scenes": [
+                    {
+                        "seg_ids": [1],
+                        "narrative_role": "黄金钩子",
+                        "component_type": "chart_reveal",  # Hallucinated chart on non-numeric speech — MUST be stripped!
+                        "speaker_preset": "cutout_right",
+                        "title": "手剪口播太耗时",
+                        "trigger_word": "太累了",
+                        "sfx": "pop",
+                        "director_note": "开场抓痛点",
+                    },
+                    {
+                        "seg_ids": [2],
+                        "narrative_role": "实录演示",
+                        "component_type": "broll_stage",
+                        "speaker_preset": "cutout_right",
+                        "title": "AI 工作台自动编排",
+                        "trigger_word": "工作台",
+                        "user_asset_id": asset["asset_id"],
+                        "display_style": "tilt_3d",
+                        "sfx": "whoosh",
+                        "director_note": "自动插入用户上传的工作台截图并用3D透视展示",
+                    },
+                    {
+                        "seg_ids": [3],
+                        "narrative_role": "收尾引导",
+                        "component_type": "clean_talk",
+                        "speaker_preset": "fullscreen_talk",
+                        "title": "一键渲染导出",
+                        "trigger_word": "一键导出",
+                        "sfx": "none",
+                        "director_note": "纯净口播收尾呼吸",
+                    },
+                ],
+            },
+            {"provider": "mock_llm", "used": True},
+        )
+
+    monkeypatch.setattr(aip, "call_text_llm_json", _mock_director_llm)
+    planned_tbl, trace = aip.ai_full_director_plan(
+        table=base_tbl,
+        segments=segs,
+        user_assets=[asset],
+        auto_fetch_broll=False,
+        workspace_dir=ws,
+    )
+    assert trace["llm_used"] is True
+    assert trace["user_assets_placed"] == 1
+    assert planned_tbl.chapters == ["剪辑痛点", "工作台实录", "一键成片"]
+    assert "工作台" in planned_tbl.director_plan_summary
+    # Hallucinated chart_reveal on non-numeric speech must be downgraded!
+    assert planned_tbl.rows[0].component_type != "chart_reveal"
+    # User asset must be materialized on beat 2 with tilt_3d display style!
+    assert planned_tbl.rows[1].component_type == "broll_stage"
+    assert planned_tbl.rows[1].data.get("media_src") == str(shot_png.resolve())
+    assert planned_tbl.rows[1].data.get("display_style") == "tilt_3d"
+    # Storyboard must honor authentic AI chapters
+    sb = planning_table_to_storyboard(planned_tbl, workspace_dir=ws)
+    assert [c.title for c in sb.chapters] == ["剪辑痛点", "工作台实录", "一键成片"]
+
+    # Mode B: Targeted Natural-Language Revise leaves untouched rows intact & returns changed_row_ids
+    revised_tbl, rev_trace = aip.ai_full_director_plan(
+        table=planned_tbl,
+        director_instruction="把第1镜改成字在人后",
+        revise_mode=True,
+        auto_fetch_broll=False,
+        workspace_dir=ws,
+    )
+    assert rev_trace["changed_row_ids"] == [1]
+    assert revised_tbl.rows[0].component_type == "behind_head"
+    assert revised_tbl.rows[1].data.get("media_src") == str(shot_png.resolve())
+
+    # 4. Preflight STATIC_DURATION (>6.5s) is now auto_fixable=True (enables punch_in) and scores 100!
+    long_tbl = VisualPlanningTable(
+        title="长镜头去坑测试",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=14.4,
+        style_preset="magazine_collage",
+        rows=[
+            PlanningRow(row_id=1, start=0.0, end=7.2, trigger_word="核心", trigger_time=2.0, roll_type="A-roll", component_type="clean_talk", title="长镜头一", subtitle="这是一个超过六点五秒的口播镜头"),
+            PlanningRow(row_id=2, start=7.2, end=14.4, trigger_word="重点", trigger_time=9.0, roll_type="B-roll", component_type="typewriter_board", title="长镜头二", subtitle="这是第二个超过六点五秒的板书镜头"),
+        ],
+    )
+    rep = preflight_planning_table(long_tbl, auto_fix=True)
+    assert rep.score == 100
+    assert rep.fixed_count >= 1
+    assert long_tbl.rows[0].data.get("punch_in") is True
+    assert all(r.component_type != "magazine_collage" for r in long_tbl.rows)
+
+    # 5. Bidirectional Planning Table <-> 7-Track NLE Bridge (lossless round-trip)
+    spk_vid = tmp_path / "spk_v12.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-t", "9.0", "-i", "color=c=0x1e293b:s=360x640:r=30",
+            "-f", "lavfi", "-t", "9.0", "-i", "sine=frequency=260:sample_rate=48000",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(spk_vid),
+        ],
+        check=True,
+    )
+    eng = MultiTrackEngine(ws / "nle_projects")
+    proj = planning_table_to_nle_project(eng, planned_tbl, speaker_src=str(spk_vid))
+    track_counts = {t.id: len(t.clips) for t in proj.tracks}
+    assert track_counts["V1"] == 1
+    assert track_counts["V2"] == 3
+    assert track_counts["V3"] == 3
+    assert track_counts["V4"] == 3
+    assert track_counts["A1"] == 1
+    assert track_counts["A2"] >= 2
+    assert track_counts["A3"] == 1
+
+    synced = sync_project_to_planning_table(proj)
+    rt_tbl = VisualPlanningTable.model_validate(synced["planning_table"])
+    assert rt_tbl.chapters == ["剪辑痛点", "工作台实录", "一键成片"]
+    assert rt_tbl.director_plan_summary == planned_tbl.director_plan_summary
+    assert len(rt_tbl.rows) == 3
+    assert rt_tbl.rows[1].data.get("media_src") == str(shot_png.resolve())
+    assert rt_tbl.rows[1].data.get("display_style") == "tilt_3d"
+    assert rt_tbl.rows[1].speaker_layout != "split"
+    assert rt_tbl.rows[1].director_note != ""
+
+    # REST endpoint smoke check for /api/videolab/planning/to-nle
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    monkeypatch.setattr(srv, "engine", eng)
+    client = TestClient(app)
+    r_nle = client.post(
+        "/api/videolab/planning/to-nle",
+        json={"planning_table": planned_tbl.model_dump(), "speaker_src": str(spk_vid)},
+    )
+    assert r_nle.status_code == 200
+    assert r_nle.json()["project"]["project_id"]
+    assert r_nle.json()["preflight"]["passed"] is True
+
+
+
 
 
 

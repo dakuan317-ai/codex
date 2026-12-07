@@ -19,6 +19,7 @@ import type {
   StylePresetId,
   StyleRulePack,
   TimelineProject,
+  UserMediaAsset,
   VendorSkillInfo,
   VideoLabSettingsInfo,
   VisualPlanningTable,
@@ -1658,6 +1659,101 @@ export const videolabApi = {
           },
         };
       }
+    ),
+
+  analyzeUserAsset: (file_path: string) =>
+    tryFetchJson<UserMediaAsset>(
+      "/api/videolab/assets/user/analyze",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ file_path }),
+      },
+      () => ({
+        asset_id: `ua_${Date.now().toString(16).slice(-6)}`,
+        file_path,
+        filename: file_path.split(/[\\/]/).pop() || "asset",
+        kind: /\.(png|jpe?g|webp)$/i.test(file_path) ? "image" : "video",
+        summary: "用户上传素材（离线预览模式）",
+        recommended_style: "tech_window",
+        badge_text: "演示画面",
+        vision_used: false,
+      })
+    ),
+
+  uploadAnalyzeUserAsset: async (file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return tryFetchJson<UserMediaAsset>(
+      "/api/videolab/assets/user/upload-analyze",
+      { method: "POST", body: fd },
+      () => ({
+        asset_id: `ua_${Date.now().toString(16).slice(-6)}`,
+        file_path: file.name,
+        filename: file.name,
+        kind: file.type.startsWith("image/") ? "image" : "video",
+        summary: `用户素材：${file.name}`,
+        recommended_style: "tech_window",
+        badge_text: "界面演示",
+        vision_used: false,
+      })
+    );
+  },
+
+  aiDirectorPlan: (body: {
+    planning_table: VisualPlanningTable;
+    segments?: Array<Record<string, unknown>>;
+    user_assets?: UserMediaAsset[];
+    director_instruction?: string;
+    revise_mode?: boolean;
+    auto_fetch_broll?: boolean;
+  }) =>
+    tryFetchJson<{
+      planning_table: VisualPlanningTable;
+      preflight: PreflightReport;
+      trace: Record<string, unknown>;
+    }>(
+      "/api/videolab/ai/director-plan",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      () => ({
+        planning_table: body.planning_table,
+        preflight: { passed: true, score: 100, fixed_count: 0, error_count: 0, warning_count: 0, issues: [] },
+        trace: { llm_used: false, changed_row_ids: [] },
+      })
+    ),
+
+  planningToNle: (body: {
+    planning_table: VisualPlanningTable;
+    speaker_src?: string;
+    audio_src?: string;
+    bgm_path?: string;
+  }) =>
+    tryFetchJson<{ project: TimelineProject; preflight: PreflightReport }>(
+      "/api/videolab/planning/to-nle",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      () => ({
+        project: mockProject || {
+          project_id: "planning_nle",
+          name: body.planning_table.title || "多轨精调",
+          workspace_dir: "preview",
+          width: body.planning_table.width,
+          height: body.planning_table.height,
+          fps: body.planning_table.fps,
+          duration_sec: body.planning_table.duration_sec,
+          style_preset: body.planning_table.style_preset,
+          low_memory_2d_mode: true,
+          tracks: [],
+        },
+        preflight: { passed: true, score: 100, fixed_count: 0, error_count: 0, warning_count: 0, issues: [] },
+      })
     ),
 };
 

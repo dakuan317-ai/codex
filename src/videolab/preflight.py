@@ -234,45 +234,74 @@ def preflight_planning_table(
                 )
             )
 
-        # 6. AB_ALTERNATION (Never >2 consecutive same roll_type)
-        if row.roll_type == streak_roll:
+        # 6. AB_ALTERNATION (Never >2 consecutive same roll_type — but NEVER clobber explicit user media / screenshots!)
+        has_user_media = bool((row.data or {}).get("media_src") or (row.data or {}).get("user_asset_id"))
+        if has_user_media:
+            streak_roll = "USER_MEDIA"
+            streak_count = 1
+        elif row.roll_type == streak_roll:
             streak_count += 1
         else:
             streak_roll = row.roll_type
             streak_count = 1
-        if streak_count > 2:
+        if streak_count > 2 and not has_user_media:
             if auto_fix:
                 row.roll_type = "A-roll" if row.roll_type != "A-roll" else "B-roll"
                 if row.roll_type == "A-roll":
                     row.speaker_layout = "fullscreen"
-                    if row.component_type != "halftone_sticker":
-                        row.component_type = "behind_head"
+                    row.speaker_shape = "full"
+                    row.speaker_x = 50.0
+                    row.speaker_y = 50.0
+                    row.speaker_scale = 1.08
+                    row.sfx = "none"
+                    row.transition_in = "cut"
+                    if row.component_type not in ("halftone_sticker", "behind_head"):
+                        row.component_type = "clean_talk"
                 else:
                     row.speaker_layout = "pip_bottom_left"
-                    row.component_type = "magazine_collage"
+                    row.speaker_shape = "cutout" if table.speaker_has_alpha else "circle"
+                    row.speaker_x = 76.0
+                    row.speaker_y = 66.0 if table.height > table.width else 72.0
+                    row.speaker_scale = 0.64 if table.speaker_has_alpha else 0.36
+                    row.component_type = "typewriter_board"
                 streak_roll = row.roll_type
                 streak_count = 1
             issues.append(
                 PreflightIssue(
                     rule_id="AB_ALTERNATION",
                     severity="warning",
-                    message=f"第 {row.row_id} 行连续超过 2 个同类镜头，已自动切换为 {row.roll_type} 保持交替节奏",
+                    message=f"第 {row.row_id} 行连续超过 2 个同类镜头，已自动切换为「{row.component_type}」保持松紧呼吸节奏",
                     target_id=rid,
                     auto_fixable=True,
                     fixed=auto_fix,
                 )
             )
 
-        # 7. STATIC_DURATION (>4.5s static scene warning)
-        if dur > 4.6:
+        # 7. STATIC_DURATION (Allow natural 3-6.5s semantic sentences; auto-enable smooth punch-in zoom on >6.5s static shots!)
+        has_dynamic_motion = bool(row.data.get("punch_in")) or row.component_type in (
+            "broll_stage",
+            "typewriter_board",
+            "kinetic_wall",
+            "torn_paper_gallery",
+            "chat_bubble_flow",
+        )
+        if dur > 6.5 and not has_dynamic_motion:
+            if auto_fix:
+                row.data["punch_in"] = True
+                if row.speaker_scale < 1.06 and row.speaker_shape == "full":
+                    row.speaker_scale = 1.10
             issues.append(
                 PreflightIssue(
                     rule_id="STATIC_DURATION",
                     severity="warning",
-                    message=f"第 {row.row_id} 行单镜头时长 {dur:.1f}s 超过 4.5s，建议拆分或增加动效推进",
+                    message=(
+                        f"第 {row.row_id} 行单镜头 {dur:.1f}s 较长，已自动开启 1.10x 推镜呼吸动效防视觉疲劳"
+                        if auto_fix
+                        else f"第 {row.row_id} 行单镜头时长 {dur:.1f}s 超过 6.5s，建议开启推镜动效或拆镜"
+                    ),
                     target_id=rid,
-                    auto_fixable=False,
-                    fixed=False,
+                    auto_fixable=True,
+                    fixed=auto_fix,
                 )
             )
 

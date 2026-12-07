@@ -221,6 +221,8 @@ class PlanningRow(BaseModel):
     sfx: SfxKind = "none"
     transition_in: TransitionKind = "cut"
     auto_snapped: bool = False
+    narrative_role: str = ""
+    director_note: str = ""
     data: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -242,6 +244,9 @@ class VisualPlanningTable(BaseModel):
     subtitle_style: Literal["stroke", "pill", "magazine"] = "stroke"
     face_box: dict[str, Any] | None = None
     style_rules: StyleRulePack | None = None
+    director_plan_summary: str = ""
+    chapters: list[str] = Field(default_factory=list)
+    user_assets: list[dict[str, Any]] = Field(default_factory=list)
     rows: list[PlanningRow] = Field(default_factory=list)
 
 

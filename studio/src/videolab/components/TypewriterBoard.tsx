@@ -117,11 +117,13 @@ export const TypewriterBoard: React.FC<{
                   <span
                     style={{
                       position: "relative",
-                      color: "#090A0D",
-                      background: `linear-gradient(90deg, ${theme.accent} ${hlSweep}%, transparent ${hlSweep}%)`,
+                      color: hlSweep > 55 ? "#090A0D" : theme.accent,
+                      background: `linear-gradient(90deg, ${theme.accent} ${hlSweep}%, ${theme.accent}24 ${hlSweep}%)`,
+                      borderBottom: `3px solid ${theme.accent}`,
                       padding: "2px 10px",
                       borderRadius: 6,
                       fontWeight: 900,
+                      textShadow: hlSweep > 55 ? "none" : `0 0 18px ${theme.accent}66`,
                     }}
                   >
                     {shown.slice(hlIdx, hlIdx + hl.length)}

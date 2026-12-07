@@ -60,9 +60,11 @@ export const SpeakerLayer: React.FC<{
     config: { damping: 18, stiffness: 150, mass: 0.85 },
   });
 
-  // Resolve target camera (backwards-compatible with legacy presets + full free-camera custom positioning)
+  // Resolve target camera: when real alpha matte exists, NEVER trap the transparent portrait inside an opaque black rounded box!
+  const promotedShape: SpeakerShape | undefined =
+    hasAlpha && speakerShape === "rounded" && layout !== "split" ? "cutout" : speakerShape;
   const resolvedShape: SpeakerShape =
-    speakerShape ||
+    promotedShape ||
     (hasAlpha && layout !== "split"
       ? "cutout"
       : layout === "fullscreen"
@@ -73,30 +75,41 @@ export const SpeakerLayer: React.FC<{
 
   const isLegacySplit = layout === "split" && resolvedShape !== "circle" && resolvedShape !== "rounded" && resolvedShape !== "cutout";
   const isFullCanvas = (layout === "fullscreen" || resolvedShape === "full") && !isLegacySplit && layout !== "custom";
+  const autoPromotedCutout = hasAlpha && speakerShape === "rounded" && resolvedShape === "cutout";
 
   const targetX =
     typeof speakerX === "number"
-      ? speakerX
+      ? autoPromotedCutout && isPortrait && speakerX < 38
+        ? 50
+        : speakerX
       : layout === "pip_bottom_left"
         ? isPortrait
-          ? 24
+          ? hasAlpha
+            ? 50
+            : 26
           : 15
         : layout === "pip_bottom_center"
           ? 50
           : 50;
   const targetY =
     typeof speakerY === "number"
-      ? speakerY
+      ? autoPromotedCutout && isPortrait
+        ? Math.max(66, speakerY)
+        : speakerY
       : layout === "pip_bottom_left" || layout === "pip_bottom_center"
         ? isPortrait
-          ? 74
+          ? hasAlpha
+            ? 68
+            : 66
           : 78
         : 50;
   const targetScale =
     typeof speakerScale === "number"
-      ? Math.max(0.28, Math.min(1.65, speakerScale))
+      ? Math.max(0.28, Math.min(1.65, autoPromotedCutout && isPortrait ? Math.max(0.68, speakerScale) : speakerScale))
       : layout === "pip_bottom_left" || layout === "pip_bottom_center"
-        ? 0.36
+        ? hasAlpha && isPortrait
+          ? 0.68
+          : 0.36
         : 1.0;
 
   // Smooth spring glide from previous shot's camera transform when both are visible

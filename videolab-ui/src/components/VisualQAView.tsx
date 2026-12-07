@@ -25,9 +25,12 @@ import { videolabApi } from "../api";
 
 interface Props {
   preflight: PreflightReport | null;
+  preflightBusy?: boolean;
+  preflightUpdatedAt?: string;
+  scannedRowCount?: number;
   qaReport: VisualQAReport | null;
   onQaReportChange: (r: VisualQAReport) => void;
-  onRunPreflight: () => void;
+  onRunPreflight: () => void | Promise<void>;
   lastRenderedPath: string;
   health: HealthInfo | null;
   onToast: (msg: string) => void;
@@ -39,14 +42,17 @@ const NINE_RULES = [
   { id: "NORM_COORDS", title: "比例坐标保护", desc: "[-0.5, 0.5] 比例坐标校验，防画面跑出屏幕变黑" },
   { id: "AUDIO_SEPARATION", title: "人声音轨抽离", desc: "多视频混排时抽离纯净人声到 A1 轨防丢块" },
   { id: "KEYWORD_BEAT_SYNC", title: "关键词毫秒卡点", desc: "卡在关键词吐字瞬间，而非系统性早一拍的句首" },
-  { id: "AB_ALTERNATION", title: "A/B-roll 交替防呆", desc: "自动打断连续超过 2 个同类型镜头" },
-  { id: "STATIC_DURATION", title: "防静态超 4.5s", desc: "单镜头过长时提醒拆分或加视觉推进" },
+  { id: "AB_ALTERNATION", title: "A/B-roll 交替防呆", desc: "自动打断连续超过 2 个同类型镜头（用口播呼吸或板书打断）" },
+  { id: "STATIC_DURATION", title: "防静态超 6.5s", desc: "单镜头超 6.5s 无动态运镜时自动补加 110% 推镜微动态" },
   { id: "SAFE_ZONE_FACE", title: "人脸安全区避让", desc: "贴纸与组件锁定胸前/角落，严禁遮挡面部" },
   { id: "LOW_MEM_2D", title: "8GB 低内存 2D 保护", desc: "限制真 WebGL 3D 画布数量，改用 2D 数学投影" },
 ];
 
 export const VisualQAView: React.FC<Props> = ({
   preflight,
+  preflightBusy = false,
+  preflightUpdatedAt = "",
+  scannedRowCount = 0,
   qaReport,
   onQaReportChange,
   onRunPreflight,
@@ -101,8 +107,8 @@ export const VisualQAView: React.FC<Props> = ({
           </CardHeader>
           <CardContent className="px-4">
             <div className="text-2xl font-bold font-mono text-fg">
-              {preflight ? preflight.score : 100}
-              <span className="text-sm text-fg-3 font-normal"> / 100</span>
+              {preflight ? preflight.score : "待检"}
+              {preflight && <span className="text-sm text-fg-3 font-normal"> / 100</span>}
             </div>
           </CardContent>
         </Card>
@@ -110,11 +116,11 @@ export const VisualQAView: React.FC<Props> = ({
         <Card className="bg-bg-1 border-border py-3.5 gap-1.5">
           <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
             <CardDescription className="text-xs text-fg-3">自动修复踩坑项</CardDescription>
-            <Badge variant="default">{preflight?.fixed_count ?? 0} 项</Badge>
+            <Badge variant={preflight ? "default" : "secondary"}>{preflight?.fixed_count ?? 0} 项</Badge>
           </CardHeader>
           <CardContent className="px-4">
             <div className="text-2xl font-bold font-mono text-fg">
-              {preflight?.error_count ?? 0}
+              {preflight ? preflight.error_count : "--"}
               <span className="text-sm text-fg-3 font-normal"> 阻断错误</span>
             </div>
           </CardContent>
@@ -218,45 +224,78 @@ export const VisualQAView: React.FC<Props> = ({
 
       {/* Preflight Audit Table */}
       <Card className="bg-bg-1 border-border py-4 gap-3">
-        <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
+        <CardHeader className="px-4 pb-0 flex flex-row flex-wrap items-center justify-between gap-2">
           <div>
-            <CardTitle className="text-sm text-fg">去坑体检与自动修复记录 (9 条核心防踩坑守卫)</CardTitle>
+            <CardTitle className="text-sm text-fg flex items-center gap-2 flex-wrap">
+              <span>去坑体检与自动修复记录 (9 条核心防踩坑守卫)</span>
+              {preflightUpdatedAt && (
+                <Badge variant="outline" className="font-mono text-[10px] text-emerald-300 border-emerald-500/40">
+                  上次体检 {preflightUpdatedAt} · 已扫描 {scannedRowCount} 镜头
+                </Badge>
+              )}
+            </CardTitle>
             <CardDescription className="text-xs text-fg-3">
-              将文章总结的所有踩坑点固化为渲染前确定性检查与一键自动纠偏
+              渲染前确定性检查与一键自动纠偏，每条规则的修复结果与具体镜头编号均在此实时可见
             </CardDescription>
           </div>
-          <Button size="sm" variant="outline" onClick={onRunPreflight}>
+          <Button size="sm" variant="outline" disabled={preflightBusy} onClick={() => void onRunPreflight()}>
             <ShieldCheck className="h-3.5 w-3.5" />
-            重新执行体检
+            {preflightBusy ? "体检修复中..." : "重新执行体检"}
           </Button>
         </CardHeader>
-        <CardContent className="px-4">
+        <CardContent className="px-4 space-y-3">
+          {preflight && (
+            <div
+              className={`rounded-md border px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                preflight.score >= 90
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-200"
+              }`}
+            >
+              <span>
+                本次体检得分 <strong>{preflight.score}/100</strong> · 自动修复 <strong>{preflight.fixed_count}</strong> 项 ·
+                未修复警告 <strong>{preflight.issues.filter((x) => !x.fixed).length}</strong> 项
+              </span>
+              {preflight.fixed_count === 0 && preflight.issues.length === 0 && (
+                <span className="text-[11px] text-emerald-300">全部 9 项指标均健康，无需改动任何镜头</span>
+              )}
+            </div>
+          )}
           <Table>
             <TableHeader>
               <TableRow className="border-border hover:bg-transparent">
                 <TableHead className="w-40 text-fg-3">规则 ID</TableHead>
                 <TableHead className="w-36 text-fg-3">去坑说明</TableHead>
                 <TableHead className="w-28 text-fg-3">状态</TableHead>
-                <TableHead className="text-fg-3">最近诊断详情</TableHead>
+                <TableHead className="text-fg-3">最近诊断与修复详情</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {NINE_RULES.map((rule) => {
                 const hits = (preflight?.issues || []).filter((x) => x.rule_id === rule.id);
                 const hasErr = hits.some((x) => x.severity === "error" && !x.fixed);
+                const hasWarn = hits.some((x) => x.severity === "warning" && !x.fixed);
                 const fixed = hits.some((x) => x.fixed);
                 return (
                   <TableRow key={rule.id} className="border-border hover:bg-bg-2/50">
                     <TableCell className="font-mono text-xs text-fg">{rule.id}</TableCell>
                     <TableCell className="text-xs font-medium text-fg-2">{rule.title}</TableCell>
                     <TableCell>
-                      {hasErr ? (
+                      {!preflight ? (
+                        <Badge variant="outline" className="text-fg-3">
+                          待体检
+                        </Badge>
+                      ) : hasErr ? (
                         <Badge variant="destructive" className="gap-1">
                           <XCircle className="h-3 w-3" /> 需处理
                         </Badge>
-                      ) : fixed ? (
+                      ) : hasWarn ? (
                         <Badge variant="secondary" className="gap-1 text-amber-300">
-                          <AlertTriangle className="h-3 w-3" /> 已自动修复
+                          <AlertTriangle className="h-3 w-3" /> 提醒
+                        </Badge>
+                      ) : fixed ? (
+                        <Badge variant="secondary" className="gap-1 text-emerald-300 border border-emerald-500/40">
+                          <CheckCircle2 className="h-3 w-3" /> 已自动修复
                         </Badge>
                       ) : (
                         <Badge variant="default" className="gap-1">
@@ -264,8 +303,8 @@ export const VisualQAView: React.FC<Props> = ({
                         </Badge>
                       )}
                     </TableCell>
-                    <TableCell className="text-xs text-fg-3">
-                      {hits.length > 0 ? hits.map((h) => h.message).join(" | ") : rule.desc}
+                    <TableCell className="text-xs text-fg-3 whitespace-normal">
+                      {hits.length > 0 ? hits.map((h) => `[${h.target_id}] ${h.message}`).join(" | ") : rule.desc}
                     </TableCell>
                   </TableRow>
                 );

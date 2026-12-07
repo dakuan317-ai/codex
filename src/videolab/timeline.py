@@ -1010,9 +1010,19 @@ def sync_project_to_planning_table(
     v3_clips = next((t.clips for t in project.tracks if t.id == "V3"), [])
     v4_clips = next((t.clips for t in project.tracks if t.id == "V4"), [])
     a1_clips = next((t.clips for t in project.tracks if t.id == "A1"), [])
+    a2_clips = next((t.clips for t in project.tracks if t.id == "A2"), [])
 
     speaker_src, audio_src, has_real_alpha, v1_restitched = _render_edited_v1_and_a1_for_remotion(project, v1_clips, a1_clips)
     total_dur = round(max(2.0, project.duration_sec), 2)
+
+    # Restore table-level metadata persisted when imported from Planning Table
+    meta_sidecar: dict[str, Any] = {}
+    meta_path = Path(project.workspace_dir) / "planning_meta.json"
+    if meta_path.exists():
+        try:
+            meta_sidecar = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta_sidecar = {}
 
     # Build synced subtitle segments directly from live V4 track
     segments: list[dict[str, Any]] = []
@@ -1031,32 +1041,80 @@ def sync_project_to_planning_table(
 
     from .director_pro import build_structured_scene_data
 
-    # Reconstruct PlanningRows from edited V2 motion clips (or fallback to V1/existing rows)
+    # Reconstruct PlanningRows from edited V2 motion clips (or fallback to existing rows)
     source_rows = sorted(v2_clips, key=lambda c: c.start_sec)
     is_portrait = project.height > project.width
+    effective_alpha = has_real_alpha or bool(
+        getattr(existing_table, "speaker_has_alpha", False) or meta_sidecar.get("speaker_has_alpha", False)
+    )
     rows: list[PlanningRow] = []
     for idx, mc in enumerate(source_rows):
         meta = mc.metadata or {}
-        comp = str(meta.get("component_type") or "magazine_collage")
+        comp = str(meta.get("component_type") or "clean_talk")
         s0 = round(mc.start_sec, 2)
         s1 = round(max(s0 + 0.4, mc.end_sec), 2)
-        # Match any overlapping V3 sticker and V4 subtitle inside [s0, s1]
-        st_match = next((s for s in v3_clips if s.start_sec >= s0 - 0.1 and s.start_sec < s1), None)
+        # Match any overlapping V3 sticker, V4 subtitle, and A2 SFX inside [s0, s1]
+        st_match = next((s for s in v3_clips if s.start_sec >= s0 - 0.12 and s.start_sec < s1), None)
+        sfx_match = next((a for a in a2_clips if a.start_sec >= s0 - 0.12 and a.start_sec < s1), None)
         sub_texts = [
             str((sub.metadata or {}).get("text") or sub.name).strip()
             for sub in v4_clips
             if ((sub.start_sec + sub.end_sec) / 2.0) >= s0 - 0.05 and ((sub.start_sec + sub.end_sec) / 2.0) <= s1 + 0.05
         ]
         subtitle = "，".join([t for t in sub_texts if t]) or str(meta.get("subtitle") or mc.name)
-        trig_word = str((st_match.metadata or {}).get("text") if st_match else "") or str(meta.get("title") or mc.name)
-        trig_time = round(st_match.start_sec if st_match else (s0 + min(0.4, (s1 - s0) * 0.25)), 2)
-        trans_kind = mc.transition_in.kind if mc.transition_in and mc.transition_in.kind != "none" else "zoom_punch"
-        row_title = str(meta.get("title") or mc.name)
-        layout = (
-            "hidden"
-            if comp == "chapter_impact"
-            else ("fullscreen" if comp == "behind_head" else ("split" if is_portrait else "pip_bottom_left"))
+        trig_word = str((st_match.metadata or {}).get("text") if st_match else "") or str(
+            meta.get("trigger_word") or meta.get("sticker_text") or meta.get("title") or mc.name
         )
+        trig_time = round(st_match.start_sec if st_match else (s0 + min(0.4, (s1 - s0) * 0.25)), 2)
+        trans_kind = (
+            mc.transition_in.kind
+            if mc.transition_in and mc.transition_in.kind not in ("", "none")
+            else str(meta.get("transition_in") or "zoom_punch")
+        )
+        row_title = str(meta.get("title") or mc.name)
+
+        saved_layout = str(meta.get("speaker_layout") or "")
+        if saved_layout in ("fullscreen", "pip_bottom_left", "pip_bottom_right", "split", "hidden", "custom"):
+            layout = saved_layout
+        elif comp == "chapter_impact":
+            layout = "hidden"
+        elif comp in ("behind_head", "clean_talk"):
+            layout = "fullscreen"
+        else:
+            layout = "custom" if is_portrait else "pip_bottom_left"
+
+        saved_shape = str(meta.get("speaker_shape") or "")
+        if saved_shape in ("full", "rounded", "circle", "cutout"):
+            spk_shape = saved_shape
+        elif layout == "fullscreen":
+            spk_shape = "cutout" if effective_alpha else "full"
+        else:
+            spk_shape = "cutout" if effective_alpha else "circle"
+
+        spk_x = float(meta["speaker_x"]) if meta.get("speaker_x") is not None else (50.0 if layout == "fullscreen" else (77.0 if is_portrait else 18.0))
+        spk_y = float(meta["speaker_y"]) if meta.get("speaker_y") is not None else (50.0 if layout == "fullscreen" else (76.0 if is_portrait else 68.0))
+        spk_scale = float(meta["speaker_scale"]) if meta.get("speaker_scale") is not None else (1.04 if layout == "fullscreen" else (0.72 if effective_alpha else 0.36))
+        spk_outline = bool(meta.get("speaker_outline", False))
+
+        raw_sfx = (
+            str((sfx_match.metadata or {}).get("sfx_id") or sfx_match.label or "").strip()
+            if sfx_match
+            else str(meta.get("sfx") or "").strip()
+        )
+        valid_sfx = {
+            "none", "pop", "whoosh", "swoosh_deep", "tick", "chime", "slam", "stamp_thud",
+            "paper_rip", "glitch", "riser", "shutter", "keyboard", "notification", "sparkle",
+            "error_buzz", "countdown_beep", "boom_sub", "laser_zap", "camera_flash",
+            "coin_ping", "scratch_dj", "heartbeat", "typing_burst", "alarm_blip",
+        }
+        if raw_sfx in valid_sfx:
+            sfx_val = raw_sfx
+        else:
+            meta_sfx = str(meta.get("sfx") or "").strip()
+            sfx_val = meta_sfx if meta_sfx in valid_sfx else ("none" if comp == "clean_talk" else "pop")
+        roll_type = str(meta.get("roll_type") or ("A-roll" if comp in ("behind_head", "clean_talk") else ("Split" if comp == "vs_split" else "B-roll")))
+        texture = str(meta.get("texture") or ("2d_canvas" if comp in ("chart_reveal", "kinetic_wall", "stat_counter") else "spring_ui"))
+
         structured = build_structured_scene_data(
             comp,  # type: ignore[arg-type]
             subtitle,
@@ -1066,7 +1124,13 @@ def sync_project_to_planning_table(
             topic_title=project.name,
             visual_cue=str(meta.get("visual_cue") or mc.name),
         )
-        structured.update({"synced_from_nle": True, "clip_id": mc.id, "punch_in": idx % 2 == 1})
+        saved_row_data = meta.get("row_data")
+        if isinstance(saved_row_data, dict):
+            structured.update(saved_row_data)
+        if mc.source_path and Path(mc.source_path).exists() and not structured.get("media_src"):
+            structured["media_src"] = mc.source_path
+        structured.update({"synced_from_nle": True, "clip_id": mc.id})
+
         rows.append(
             PlanningRow(
                 row_id=idx + 1,
@@ -1074,16 +1138,24 @@ def sync_project_to_planning_table(
                 end=s1,
                 trigger_word=trig_word[:16],
                 trigger_time=trig_time,
-                roll_type="A-roll" if comp in ("behind_head",) else ("Split" if comp == "vs_split" else "B-roll"),
+                roll_type=roll_type,  # type: ignore[arg-type]
                 component_type=comp,  # type: ignore[arg-type]
+                texture=texture,  # type: ignore[arg-type]
                 speaker_layout=layout,  # type: ignore[arg-type]
+                speaker_x=spk_x,
+                speaker_y=spk_y,
+                speaker_scale=spk_scale,
+                speaker_shape=spk_shape,  # type: ignore[arg-type]
+                speaker_outline=spk_outline,
                 title=row_title,
                 subtitle=subtitle,
                 visual_action=str(meta.get("visual_cue") or mc.name),
-                sticker_text=trig_word[:12],
-                sfx="slam" if idx % 2 == 0 else "pop",
+                sticker_text=str(meta.get("sticker_text") or trig_word[:12]),
+                sfx=sfx_val,
                 transition_in=trans_kind,
                 auto_snapped=True,
+                narrative_role=str(meta.get("narrative_role") or ""),
+                director_note=str(meta.get("director_note") or ""),
                 data=structured,
             )
         )
@@ -1098,7 +1170,7 @@ def sync_project_to_planning_table(
                 end=total_dur,
                 trigger_word=project.name[:10],
                 trigger_time=0.5,
-                component_type="magazine_collage",
+                component_type="clean_talk",
                 title=project.name,
                 subtitle=segments[0]["text"] if segments else project.name,
                 visual_action="多轨剪辑主镜头",
@@ -1112,8 +1184,20 @@ def sync_project_to_planning_table(
         height=project.height,
         duration_sec=total_dur,
         style_preset=project.style_preset,
-        speaker_has_alpha=has_real_alpha or bool(getattr(existing_table, "speaker_has_alpha", False)),
-        bgm_mood=str(getattr(existing_table, "bgm_mood", "magazine_funk") or "magazine_funk"),
+        speaker_has_alpha=effective_alpha,
+        bgm_mood=str(getattr(existing_table, "bgm_mood", "") or meta_sidecar.get("bgm_mood") or "magazine_funk"),
+        brand_author_tag=getattr(existing_table, "brand_author_tag", None) or meta_sidecar.get("brand_author_tag"),
+        brand_disclaimer=getattr(existing_table, "brand_disclaimer", None) or meta_sidecar.get("brand_disclaimer"),
+        show_hud=getattr(existing_table, "show_hud", None) if getattr(existing_table, "show_hud", None) is not None else meta_sidecar.get("show_hud"),
+        show_chapter_bar=getattr(existing_table, "show_chapter_bar", None) if getattr(existing_table, "show_chapter_bar", None) is not None else meta_sidecar.get("show_chapter_bar"),
+        subtitle_position=str(getattr(existing_table, "subtitle_position", "") or meta_sidecar.get("subtitle_position") or "standard"),  # type: ignore[arg-type]
+        subtitle_size=str(getattr(existing_table, "subtitle_size", "") or meta_sidecar.get("subtitle_size") or "md"),  # type: ignore[arg-type]
+        subtitle_style=str(getattr(existing_table, "subtitle_style", "") or meta_sidecar.get("subtitle_style") or "stroke"),  # type: ignore[arg-type]
+        face_box=getattr(existing_table, "face_box", None) or meta_sidecar.get("face_box"),
+        style_rules=getattr(existing_table, "style_rules", None) or meta_sidecar.get("style_rules"),
+        director_plan_summary=str(getattr(existing_table, "director_plan_summary", "") or meta_sidecar.get("director_plan_summary") or ""),
+        chapters=list(getattr(existing_table, "chapters", None) or meta_sidecar.get("chapters") or []),
+        user_assets=list(getattr(existing_table, "user_assets", None) or meta_sidecar.get("user_assets") or []),
         rows=rows,
     )
     return {
@@ -1128,5 +1212,217 @@ def sync_project_to_planning_table(
             "v2": len(v2_clips),
             "v3": len(v3_clips),
             "v4": len(v4_clips),
+            "a1": len(a1_clips),
+            "a2": len(a2_clips),
         },
     }
+
+
+def planning_table_to_nle_project(
+    engine: MultiTrackEngine,
+    table: VisualPlanningTable,
+    *,
+    speaker_src: str = "",
+    audio_src: str = "",
+    bgm_path: str = "",
+) -> TimelineProject:
+    """Materialize a VisualPlanningTable into a real 7-track editable NLE project (V1-V4, A1-A3).
+
+    Preserves every row's AI director metadata (camera layout, shape, user media_src,
+    display_style, SFX, chapters, director notes) so editing in the NLE timeline and
+    clicking '同步到编排表 / Remotion 终渲' round-trips losslessly.
+    """
+    proj = engine.create_project(
+        name=table.title or "编排表多轨精调工程",
+        width=int(table.width or 1080),
+        height=int(table.height or 1920),
+        fps=int(table.fps or 30),
+        style_preset=table.style_preset,
+        low_memory_2d_mode=True,
+    )
+    total_dur = max(
+        2.0,
+        float(table.duration_sec or 0.0),
+        max((float(r.end) for r in table.rows), default=0.0),
+    )
+
+    # Persist table-level metadata sidecar for lossless round-trip
+    meta_sidecar = {
+        "bgm_mood": table.bgm_mood,
+        "speaker_has_alpha": bool(table.speaker_has_alpha),
+        "brand_author_tag": table.brand_author_tag,
+        "brand_disclaimer": table.brand_disclaimer,
+        "show_hud": table.show_hud,
+        "show_chapter_bar": table.show_chapter_bar,
+        "subtitle_position": table.subtitle_position,
+        "subtitle_size": table.subtitle_size,
+        "subtitle_style": table.subtitle_style,
+        "face_box": table.face_box,
+        "style_rules": table.style_rules.model_dump() if table.style_rules else None,
+        "director_plan_summary": table.director_plan_summary,
+        "chapters": table.chapters,
+        "user_assets": table.user_assets,
+    }
+    (Path(proj.workspace_dir) / "planning_meta.json").write_text(
+        json.dumps(meta_sidecar, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    # V1: Primary speaker video (mute if separate A1 audio is supplied, else separate audio onto A1)
+    has_spk = bool(speaker_src and Path(speaker_src).exists())
+    has_aud = bool(audio_src and Path(audio_src).exists())
+    if has_spk:
+        is_alpha_container = str(speaker_src).lower().endswith((".webm", ".mov"))
+        spk_meta: dict[str, Any] = {
+            "has_real_alpha": bool(is_alpha_container and (table.speaker_has_alpha or str(speaker_src).lower().endswith(".webm"))),
+            "from_planning": True,
+        }
+        engine.add_clip(
+            proj,
+            track_id="V1",
+            name=Path(speaker_src).name,
+            source_path=speaker_src,
+            start_sec=0.0,
+            duration_sec=total_dur,
+            media_type="video",
+            muted=has_aud,
+            separate_audio=(not has_aud),
+            label="主口播人像",
+            metadata=spk_meta,
+        )
+
+    # A1: Clean broadcast vocal track
+    if has_aud:
+        engine.add_clip(
+            proj,
+            track_id="A1",
+            name=Path(audio_src).name,
+            source_path=audio_src,
+            start_sec=0.0,
+            duration_sec=total_dur,
+            media_type="audio",
+            volume=1.0,
+            label="母带人声",
+            metadata={"from_planning": True},
+        )
+
+    # V2 (Motion/B-roll/User Assets), V3 (Keyword markers), V4 (Subtitles), A2 (SFX)
+    for idx, row in enumerate(sorted(table.rows, key=lambda r: (r.start, r.row_id))):
+        s0 = max(0.0, float(row.start))
+        dur = max(0.35, float(row.end) - s0)
+        row_data = dict(row.data or {})
+        media_src = str(row_data.get("media_src") or "")
+        is_media = bool(media_src and Path(media_src).exists())
+        is_img = is_media and Path(media_src).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+
+        v2_clip = engine.add_clip(
+            proj,
+            track_id="V2",
+            name=row.title or f"镜头 #{idx + 1}",
+            source_path=media_src if is_media else "",
+            start_sec=s0,
+            duration_sec=dur,
+            media_type=("image" if is_img else ("video" if is_media else "motion")),
+            label=f"{row.component_type}",
+            metadata={
+                "component_type": row.component_type,
+                "texture": row.texture,
+                "roll_type": row.roll_type,
+                "speaker_layout": row.speaker_layout,
+                "speaker_x": row.speaker_x,
+                "speaker_y": row.speaker_y,
+                "speaker_scale": row.speaker_scale,
+                "speaker_shape": row.speaker_shape,
+                "speaker_outline": row.speaker_outline,
+                "title": row.title,
+                "subtitle": row.subtitle,
+                "visual_cue": row.visual_action,
+                "trigger_word": row.trigger_word,
+                "sticker_text": row.sticker_text,
+                "sfx": row.sfx,
+                "transition_in": row.transition_in,
+                "narrative_role": row.narrative_role,
+                "director_note": row.director_note,
+                "row_data": row_data,
+            },
+        )
+        if row.transition_in and row.transition_in not in ("none", "cut"):
+            v2_clip.transition_in = TransitionSpec(kind=row.transition_in, duration_frames=6)
+
+        # V3: Keyword beat sticker marker
+        kw = (row.trigger_word or row.sticker_text or "").strip()
+        if kw:
+            t_kw = max(s0, min(s0 + max(0.1, dur - 0.3), float(row.trigger_time or s0)))
+            kw_dur = min(0.85, max(0.3, s0 + dur - t_kw))
+            engine.add_clip(
+                proj,
+                track_id="V3",
+                name=kw[:12],
+                start_sec=t_kw,
+                duration_sec=kw_dur,
+                media_type="sticker",
+                label=kw[:12],
+                metadata={"text": kw, "row_id": row.row_id},
+            )
+
+        # V4: Subtitle track
+        sub_txt = (row.subtitle or "").strip()
+        if sub_txt:
+            engine.add_clip(
+                proj,
+                track_id="V4",
+                name=sub_txt[:22],
+                start_sec=s0,
+                duration_sec=dur,
+                media_type="title",
+                label=sub_txt[:18],
+                metadata={"text": sub_txt, "row_id": row.row_id},
+            )
+
+        # A2: Millisecond SFX beat
+        sfx_id = (row.sfx or "").strip()
+        if sfx_id and sfx_id.lower() != "none":
+            t_sfx = max(s0, min(s0 + max(0.05, dur - 0.25), float(row.trigger_time or s0)))
+            engine.add_clip(
+                proj,
+                track_id="A2",
+                name=f"SFX: {sfx_id}",
+                start_sec=t_sfx,
+                duration_sec=min(0.45, max(0.2, s0 + dur - t_sfx)),
+                media_type="audio",
+                volume=0.8,
+                label=sfx_id,
+                metadata={"sfx_id": sfx_id, "row_id": row.row_id},
+            )
+
+    # A3: BGM track
+    if bgm_path and Path(bgm_path).exists():
+        engine.add_clip(
+            proj,
+            track_id="A3",
+            name=Path(bgm_path).name,
+            source_path=bgm_path,
+            start_sec=0.0,
+            duration_sec=total_dur,
+            media_type="audio",
+            volume=0.18,
+            label="商用 BGM",
+            metadata={"bgm_mood": table.bgm_mood, "from_planning": True},
+        )
+    elif table.bgm_mood:
+        engine.add_clip(
+            proj,
+            track_id="A3",
+            name=f"内置 BGM ({table.bgm_mood})",
+            source_path="",
+            start_sec=0.0,
+            duration_sec=total_dur,
+            media_type="audio",
+            volume=0.16,
+            label=table.bgm_mood,
+            metadata={"bgm_mood": table.bgm_mood, "procedural": True},
+        )
+
+    engine.save_project(proj)
+    return proj
+

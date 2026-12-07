@@ -292,7 +292,11 @@ const VideoLabStage: React.FC<{
           mediaSrc={d.media_src}
           mediaDurationSec={typeof d.media_duration_sec === "number" ? d.media_duration_sec : undefined}
           caption={d.caption || scene.title}
-          query={d.query}
+          query={d.query || d.broll_query || scene.title}
+          displayStyle={d.display_style || "tech_window"}
+          badgeText={d.badge_text}
+          focusX={typeof d.focus_x === "number" ? d.focus_x : 50}
+          focusY={typeof d.focus_y === "number" ? d.focus_y : 45}
           theme={props.theme}
           startFrame={startFrame}
         />

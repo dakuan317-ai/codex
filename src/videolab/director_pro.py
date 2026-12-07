@@ -272,12 +272,10 @@ def generate_planning_table(
         "typewriter_board",
         "diagram_flow",
         "torn_paper_gallery",
-        "chart_reveal",
         "checklist",
         "chat_bubble_flow",
         "spotlight_focus",
         "broll_stage",
-        "stat_counter",
         "code_diff_terminal",
     ]
     pool_cursor = 0
@@ -428,7 +426,7 @@ def generate_planning_table(
                 speaker_shape=spk_shape,  # type: ignore[arg-type]
                 speaker_outline=spk_outline,
                 title=headline,
-                subtitle=txt[:42],
+                subtitle=txt[:120],
                 visual_action=f"在 {trig_time:.2f}s 关键词「{trig_word}」处触发 {comp}",
                 sticker_text=trig_word[:6] if comp in ("magazine_collage", "halftone_sticker") else "",
                 sfx=sfx,  # type: ignore[arg-type]
@@ -491,7 +489,8 @@ def build_structured_scene_data(
         }
 
     if comp == "typewriter_board":
-        lines = [c[:18] for c in clauses[:3]] or [headline[:18]]
+        clean_clauses = [c[:18] for c in clauses if len(c.strip()) >= 3][:3]
+        lines = clean_clauses or [headline[:18]]
         return {
             **base,
             "header": f"NOTE // {clean_topic[:14]}",
@@ -879,7 +878,21 @@ def planning_table_to_storyboard(
         )
 
     total = snap_time_to_frame(max(table.duration_sec, scenes[-1].end if scenes else 3.0), table.fps)
-    chapters = _derive_dynamic_chapters(scenes, total, table.fps)
+    if table.chapters and len(table.chapters) >= 2:
+        # Use authentic AI-authored chapter structure instead of heuristic guesses!
+        n_ch = min(6, len(table.chapters))
+        ch_dur = max(0.5, total / n_ch)
+        chapters = [
+            VideoLabChapter(
+                id=f"{ci + 1:02d}",
+                title=str(ch_lbl).strip()[:10] or f"第{ci + 1}节",
+                start=snap_time_to_frame(ci * ch_dur, table.fps),
+                end=total if ci == n_ch - 1 else snap_time_to_frame((ci + 1) * ch_dur, table.fps),
+            )
+            for ci, ch_lbl in enumerate(table.chapters[:n_ch])
+        ]
+    else:
+        chapters = _derive_dynamic_chapters(scenes, total, table.fps)
 
     def _chunk_short_caption(
         text: str,
@@ -891,23 +904,35 @@ def planning_table_to_storyboard(
         clean = text.strip()
         if not clean:
             return []
-        if len(clean) <= max_chars + 2:
+        # Strictly split by hard sentence terminators FIRST so next-sentence words NEVER leak onto previous sentence!
+        sentences = [s.strip() for s in re.split(r"[。！？!?]+", clean) if s.strip()]
+        if not sentences:
             return [(s_t, max(s_t + 0.25, e_t), clean, words)]
-        # Split by Chinese/English punctuation first, then balance into 7-12 char single-line chunks
-        raw_parts = [p.strip() for p in re.split(r"[，。！？；、,.!?;]+", clean) if p.strip()]
         chunks: list[str] = []
-        for part in raw_parts:
-            if len(part) <= max_chars + 2:
-                if chunks and len(chunks[-1]) + len(part) <= max_chars:
-                    chunks[-1] = f"{chunks[-1]} {part}"
+        for sent in sentences:
+            if len(sent) <= max_chars + 2:
+                chunks.append(sent)
+                continue
+            raw_parts = [p.strip() for p in re.split(r"[，；、,;]+", sent) if p.strip()]
+            sent_chunks: list[str] = []
+            for part in raw_parts:
+                if len(part) <= max_chars + 2:
+                    if sent_chunks and len(sent_chunks[-1]) + len(part) <= max_chars:
+                        sent_chunks[-1] = f"{sent_chunks[-1]} {part}"
+                    else:
+                        sent_chunks.append(part)
                 else:
-                    chunks.append(part)
-            else:
-                step = max(6, min(max_chars, (len(part) + 1) // 2))
-                for k in range(0, len(part), step):
-                    seg_p = part[k : k + step].strip()
-                    if seg_p:
-                        chunks.append(seg_p)
+                    step = max(6, min(max_chars, (len(part) + 1) // 2))
+                    for k in range(0, len(part), step):
+                        seg_p = part[k : k + step].strip()
+                        if seg_p:
+                            sent_chunks.append(seg_p)
+            chunks.extend(sent_chunks)
+        # Drop isolated 1-2 char dangling orphan fragments at the tail when multi-chunk
+        while len(chunks) > 1 and len(chunks[-1]) <= 2:
+            tail = chunks.pop()
+            if len(chunks[-1]) + len(tail) <= max_chars + 3 and "。" not in clean:
+                chunks[-1] = f"{chunks[-1]}{tail}"
         if not chunks:
             return [(s_t, max(s_t + 0.25, e_t), clean, words)]
 

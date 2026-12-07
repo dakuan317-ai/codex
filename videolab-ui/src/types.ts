@@ -105,6 +105,23 @@ export interface TimelineProject {
   tracks: Track[];
 }
 
+export interface UserMediaAsset {
+  asset_id: string;
+  file_path: string;
+  filename: string;
+  kind: "video" | "image";
+  width?: number;
+  height?: number;
+  duration_sec?: number;
+  thumbnail_url?: string;
+  summary: string;
+  tags?: string[];
+  recommended_style?: "tech_window" | "tilt_3d" | "spotlight_zoom" | "gallery_cards" | "fullscreen";
+  badge_text?: string;
+  vision_used?: boolean;
+  provider?: string;
+}
+
 export interface PlanningRow {
   row_id: number;
   start: number;
@@ -127,6 +144,8 @@ export interface PlanningRow {
   sfx: string;
   transition_in?: string;
   auto_snapped: boolean;
+  narrative_role?: string;
+  director_note?: string;
   data: Record<string, unknown>;
 }
 
@@ -148,6 +167,9 @@ export interface VisualPlanningTable {
   subtitle_style?: "stroke" | "pill" | "magazine";
   face_box?: FaceSafeZone | null;
   style_rules?: StyleRulePack | null;
+  director_plan_summary?: string;
+  chapters?: string[];
+  user_assets?: UserMediaAsset[];
   rows: PlanningRow[];
 }
 
