@@ -20,21 +20,31 @@ from .schema import ModelCallTrace
 
 def find_antigravity_cli() -> str | None:
     """Locate Google Antigravity CLI (`agy`) on PATH or standard install dirs."""
+    env_agy = os.getenv("AGY_PATH", "").strip().strip('"')
+    if env_agy and Path(env_agy).exists():
+        return str(Path(env_agy))
     found = shutil.which("agy.exe") or shutil.which("agy.cmd") or shutil.which("agy")
     if found:
         return found
     if sys.platform == "win32":
         local_app = Path(os.getenv("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        roaming_app = Path(os.getenv("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        prog_files = Path(os.getenv("ProgramFiles") or "C:/Program Files")
         for cand in (
             local_app / "agy" / "bin" / "agy.exe",
             local_app / "agy" / "agy.exe",
             Path.home() / ".local" / "bin" / "agy.exe",
             Path.home() / ".antigravity" / "bin" / "agy.exe",
+            Path.home() / ".agy" / "bin" / "agy.exe",
             local_app / "Programs" / "Antigravity" / "bin" / "agy.exe",
             local_app / "Programs" / "Antigravity" / "bin" / "agy.cmd",
             local_app / "Programs" / "Antigravity" / "agy.exe",
             local_app / "Antigravity" / "bin" / "agy.exe",
             local_app / "Antigravity" / "agy.exe",
+            prog_files / "Antigravity" / "bin" / "agy.exe",
+            prog_files / "Antigravity" / "agy.exe",
+            roaming_app / "npm" / "agy.cmd",
+            roaming_app / "npm" / "agy.exe",
         ):
             if cand.exists():
                 return str(cand)

@@ -388,12 +388,52 @@ export const NleWorkspaceView: React.FC<Props> = ({
     onToast(`已将叠加层自动避让至人脸安全区外 (${safeX.toFixed(2)}, ${safeY.toFixed(2)})`);
   };
 
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const rulerLaneRef = useRef<HTMLDivElement | null>(null);
+
+  const computeSecFromClientX = (clientX: number, el?: HTMLElement | null): number => {
+    const lane = el || rulerLaneRef.current;
+    if (!lane) return playheadSec;
+    const rect = lane.getBoundingClientRect();
+    if (rect.width <= 1) return playheadSec;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    return Number((ratio * totalSec).toFixed(2));
+  };
+
+  const startPlayheadScrub = (e: React.PointerEvent, laneOverride?: HTMLElement | null) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    const lane = laneOverride || rulerLaneRef.current;
+    if (!lane) return;
+    setIsPlaying(false);
+    setIsScrubbing(true);
+    setPlayheadSec(computeSecFromClientX(e.clientX, lane));
+
+    const onMove = (mv: PointerEvent) => {
+      setPlayheadSec(computeSecFromClientX(mv.clientX, lane));
+    };
+
+    const onEnd = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      window.removeEventListener("blur", onEnd);
+      setIsScrubbing(false);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onEnd);
+  };
+
   const startClipDrag = (
     e: React.PointerEvent,
     cl: TimelineClip,
     mode: "move" | "resize-l" | "resize-r"
   ) => {
-    if (!project) return;
+    if (!project || e.button !== 0) return;
     e.stopPropagation();
     e.preventDefault();
     setSelectedClipId(cl.id);
@@ -402,9 +442,10 @@ export const NleWorkspaceView: React.FC<Props> = ({
     setCoordW(cl.rect.width);
     setCoordH(cl.rect.height);
 
-    const laneEl = (e.currentTarget.closest("[data-track-lane]") as HTMLElement | null);
+    const laneEl = (e.currentTarget.closest("[data-track-lane]") as HTMLElement | null) || rulerLaneRef.current;
     const laneWidth = laneEl?.getBoundingClientRect().width || 600;
     const startClientX = e.clientX;
+    const startClientY = e.clientY;
     const origStart = cl.start_sec;
     const origEnd = cl.end_sec;
     const origDur = Math.max(0.2, origEnd - origStart);
@@ -416,10 +457,15 @@ export const NleWorkspaceView: React.FC<Props> = ({
     const beatMarkers = table.rows.map((r) => r.trigger_time);
     let latest = { clipId: cl.id, trackId: cl.track_id, startSec: origStart, endSec: origEnd };
     let lastSnapReason = "";
+    let didMove = false;
     setDragPreview(latest);
     setSnapGuide(null);
 
     const onMove = (mv: PointerEvent) => {
+      if (!didMove && Math.hypot(mv.clientX - startClientX, mv.clientY - startClientY) < 3) {
+        return;
+      }
+      didMove = true;
       const dxSec = ((mv.clientX - startClientX) / Math.max(100, laneWidth)) * totalSec;
       let targetTrackId = cl.track_id;
 
@@ -432,8 +478,18 @@ export const NleWorkspaceView: React.FC<Props> = ({
         }
       }
 
-      const rawStart = mode === "resize-r" ? origStart : Math.max(0, origStart + dxSec);
-      const rawEnd = mode === "move" ? rawStart + origDur : mode === "resize-l" ? origEnd : Math.max(origStart + 0.2, origEnd + dxSec);
+      const rawStart =
+        mode === "resize-r"
+          ? origStart
+          : mode === "resize-l"
+            ? Math.max(0, Math.min(origEnd - 0.2, origStart + dxSec))
+            : Math.max(0, origStart + dxSec);
+      const rawEnd =
+        mode === "move"
+          ? rawStart + origDur
+          : mode === "resize-l"
+            ? origEnd
+            : Math.max(origStart + 0.2, origEnd + dxSec);
 
       const snapped = computeMagneticSnap({
         mode,
@@ -461,11 +517,22 @@ export const NleWorkspaceView: React.FC<Props> = ({
       );
     };
 
-    const onUp = async () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
       setDragPreview(null);
       setSnapGuide(null);
+    };
+
+    const onCancel = () => {
+      cleanup();
+    };
+
+    const onUp = async () => {
+      cleanup();
+      if (!didMove) return;
       const dur = Math.max(0.2, Number((latest.endSec - latest.startSec).toFixed(2)));
       try {
         const res = await videolabApi.updateClip(project.project_id, cl.id, {
@@ -484,6 +551,8 @@ export const NleWorkspaceView: React.FC<Props> = ({
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
   };
 
   const startMonitorOverlayDrag = (e: React.PointerEvent, mode: "move" | "resize") => {
@@ -1628,7 +1697,13 @@ export const NleWorkspaceView: React.FC<Props> = ({
         }}
       >
         <div ref={timelineTracksRef} className="flex-1 overflow-auto relative">
-          <div style={{ minWidth: `calc(172px + ${Math.round(timelineZoom * 100)}%)` }} className="relative flex flex-col">
+          <div
+            style={{
+              width: timelineZoom <= 1 ? "100%" : `calc(172px + (100% - 172px) * ${timelineZoom})`,
+              minWidth: "100%",
+            }}
+            className="relative flex flex-col"
+          >
             {/* Sticky Ruler Row */}
             <div className="h-8 border-b border-border bg-bg-1 flex items-center sticky top-0 z-30">
               <div className="w-[172px] shrink-0 h-full px-3 border-r border-border bg-bg-1 sticky left-0 z-40 flex items-center justify-between text-[11px] font-mono text-fg-3">
@@ -1636,17 +1711,15 @@ export const NleWorkspaceView: React.FC<Props> = ({
                 <span className="text-cyan-300">{Math.round(timelineZoom * 100)}%</span>
               </div>
               <div
-                className="relative flex-1 h-full cursor-pointer overflow-hidden"
-                onClick={(e) => {
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                  setPlayheadSec(Number((ratio * totalSec).toFixed(2)));
-                }}
+                ref={rulerLaneRef}
+                className="relative flex-1 h-full cursor-ew-resize select-none"
+                title="按住左右拖动时间线指针（支持任意轨道空白处拖拉）"
+                onPointerDown={(e) => startPlayheadScrub(e, e.currentTarget)}
               >
                 {Array.from({ length: Math.max(7, Math.ceil(totalSec * timelineZoom)) }).map((_, i, arr) => (
                   <div
                     key={i}
-                    className="absolute top-0 bottom-0 border-l border-border/70 pl-1 pt-1 font-mono text-[10px] text-fg-muted"
+                    className="pointer-events-none absolute top-0 bottom-0 border-l border-border/70 pl-1 pt-1 font-mono text-[10px] text-fg-muted"
                     style={{ left: `${(i / Math.max(1, arr.length - 1)) * 100}%` }}
                   >
                     {((i / Math.max(1, arr.length - 1)) * totalSec).toFixed(1)}s
@@ -1656,14 +1729,34 @@ export const NleWorkspaceView: React.FC<Props> = ({
                   <div
                     key={r.row_id}
                     title={`关键词卡点「${r.trigger_word}」@${r.trigger_time.toFixed(2)}s`}
-                    className="absolute bottom-1 w-2.5 h-2.5 bg-amber-400 rotate-45 -translate-x-1/2 shadow"
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setIsPlaying(false);
+                      setPlayheadSec(Number(Math.max(0, Math.min(totalSec, r.trigger_time)).toFixed(2)));
+                    }}
+                    className="absolute bottom-1 w-2.5 h-2.5 bg-amber-400 rotate-45 -translate-x-1/2 shadow cursor-pointer hover:scale-125 transition-transform"
                     style={{ left: `${Math.min(98, (r.trigger_time / Math.max(0.5, totalSec)) * 100)}%` }}
                   />
                 ))}
+                {/* Draggable Playhead Cap Handle on Ruler */}
                 <div
-                  className="absolute top-0 bottom-0 w-0.5 bg-rose-500 z-10"
-                  style={{ left: `${Math.min(99.5, (playheadSec / totalSec) * 100)}%` }}
-                />
+                  onPointerDown={(e) => startPlayheadScrub(e, rulerLaneRef.current)}
+                  className="absolute top-0 bottom-0 -translate-x-1/2 w-5 flex flex-col items-center cursor-ew-resize z-30 group"
+                  style={{ left: `${Math.max(0, Math.min(100, (playheadSec / totalSec) * 100))}%` }}
+                  title={`当前时间线 ${playheadSec.toFixed(2)}s（按住左右拖动）`}
+                >
+                  <div
+                    className={`w-3.5 h-3.5 rounded-b-md bg-rose-500 border border-white/80 shadow transition-transform ${
+                      isScrubbing ? "scale-125 bg-rose-400" : "group-hover:scale-110"
+                    }`}
+                  />
+                  <div className="w-0.5 flex-1 bg-rose-500" />
+                  {isScrubbing && (
+                    <span className="pointer-events-none absolute -top-0.5 left-4 whitespace-nowrap rounded bg-rose-500 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shadow">
+                      {playheadSec.toFixed(2)}s
+                    </span>
+                  )}
+                </div>
                 {snapGuide && (
                   <div
                     className="pointer-events-none absolute top-0 bottom-0 z-20"
@@ -1684,119 +1777,160 @@ export const NleWorkspaceView: React.FC<Props> = ({
 
             {/* 7 Track Rows */}
             <div className="relative">
-              {(project?.tracks || [
-                { id: "V1", kind: "video", role: "主口播", clips: [] },
-                { id: "V2", kind: "video", role: "B-roll/动效", clips: [] },
-                { id: "V3", kind: "video", role: "贴纸/红章", clips: [] },
-                { id: "V4", kind: "video", role: "双语字幕", clips: [] },
-                { id: "A1", kind: "audio", role: "纯净分离人声", clips: [] },
-                { id: "A2", kind: "audio", role: "卡点音效", clips: [] },
-                { id: "A3", kind: "audio", role: "BGM 自动避让", clips: [] },
-              ]).map((tr) => {
-                const isDropHighlight = dragPreview && dragPreview.trackId === tr.id;
-                const isAudioWaveTrack = tr.id === "A1" || tr.id === "A3";
-                const isFilmstripTrack = tr.id === "V1";
-                return (
-                  <div
-                    key={tr.id}
-                    data-track-id={tr.id}
-                    className={`h-9 border-b border-border/60 flex items-center ${
-                      isDropHighlight ? "bg-emerald-500/10" : "bg-track-bg"
-                    }`}
-                  >
-                    <div className="w-[172px] shrink-0 h-full px-2.5 border-r border-border bg-bg-1 sticky left-0 z-20 flex items-center justify-between text-[11px]">
-                      <span className="font-mono font-bold text-fg-2">{tr.id}</span>
-                      <span className="text-fg-3 truncate ml-2">{tr.role}</span>
-                    </div>
-                    <div data-track-lane className="relative flex-1 h-full">
-                      {tr.clips.map((cl) => {
-                        const live = dragPreview && dragPreview.clipId === cl.id ? dragPreview : null;
-                        const sSec = live ? live.startSec : cl.start_sec;
-                        const eSec = live ? live.endSec : cl.end_sec;
-                        const leftPct = (sSec / totalSec) * 100;
-                        const widthPct = Math.max(3, ((eSec - sSec) / totalSec) * 100);
-                        const isSel = selectedClip?.id === cl.id;
-                        const isSnappedLive = Boolean(live && snapGuide);
-                        const barCount = Math.min(48, Math.max(12, Math.round(widthPct * 0.7)));
-                        return (
-                          <div
-                            key={cl.id}
-                            onPointerDown={(e) => startClipDrag(e, cl, "move")}
-                            style={{ left: `${leftPct}%`, width: `${Math.min(100 - leftPct, widthPct)}%` }}
-                            className={`group absolute top-1 bottom-1 rounded border overflow-hidden px-2 text-left text-[11px] font-medium text-white truncate flex items-center cursor-grab active:cursor-grabbing select-none ${
-                              TRACK_COLORS[tr.id] || "bg-sky-500/80 border-sky-300"
-                            } ${isSnappedLive ? "ring-2 ring-amber-300 z-20" : isSel ? "ring-2 ring-white z-10" : ""}`}
-                            title="拖动对齐(自动磁吸，Alt微调) · B切分 · Del删除 · Shift+Del波纹删"
-                          >
-                            {/* V1 Filmstrip Thumbnails */}
-                            {isFilmstripTrack && filmstripFrames.length > 0 && (
-                              <div className="pointer-events-none absolute inset-0 flex opacity-45">
-                                {filmstripFrames.map((src, idx) => (
-                                  <img key={idx} src={src} alt="" className="h-full flex-1 object-cover border-r border-black/30" />
-                                ))}
-                              </div>
-                            )}
-                            {/* A1/A3 Audio Waveform Bars */}
-                            {isAudioWaveTrack && (
-                              <div className="pointer-events-none absolute inset-x-1 inset-y-0.5 flex items-center gap-[1px] opacity-45">
-                                {Array.from({ length: barCount }).map((_, idx) => {
-                                  const p = waveformPeaks[Math.floor((idx / barCount) * waveformPeaks.length)] || 0.35;
-                                  return (
-                                    <span
-                                      key={idx}
-                                      className="flex-1 rounded-sm bg-white/85"
-                                      style={{ height: `${Math.max(16, Math.round(p * 95))}%` }}
-                                    />
-                                  );
-                                })}
-                              </div>
-                            )}
-                            <div
-                              onPointerDown={(e) => startClipDrag(e, cl, "resize-l")}
-                              className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize bg-white/0 group-hover:bg-white/60 rounded-l z-10"
-                            />
-                            <span className="relative z-10 truncate pointer-events-none drop-shadow">{cl.name}</span>
-                            <div
-                              onPointerDown={(e) => startClipDrag(e, cl, "resize-r")}
-                              className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize bg-white/0 group-hover:bg-white/60 rounded-r z-10"
-                            />
-                          </div>
-                        );
-                      })}
-                      {tr.clips.length === 0 && tr.id === "V2" &&
-                        table.rows.map((r) => {
-                          const leftPct = (r.start / totalSec) * 100;
-                          const widthPct = Math.max(4, ((r.end - r.start) / totalSec) * 100);
+              {(() => {
+                const tracks = project?.tracks || [
+                  { id: "V1", kind: "video", role: "主口播", clips: [] },
+                  { id: "V2", kind: "video", role: "B-roll/动效", clips: [] },
+                  { id: "V3", kind: "video", role: "贴纸/红章", clips: [] },
+                  { id: "V4", kind: "video", role: "双语字幕", clips: [] },
+                  { id: "A1", kind: "audio", role: "纯净分离人声", clips: [] },
+                  { id: "A2", kind: "audio", role: "卡点音效", clips: [] },
+                  { id: "A3", kind: "audio", role: "BGM 自动避让", clips: [] },
+                ];
+                const draggedOrigClip = dragPreview
+                  ? allClips.find((c) => c.id === dragPreview.clipId) || null
+                  : null;
+                return tracks.map((tr) => {
+                  const isDropHighlight = dragPreview && dragPreview.trackId === tr.id;
+                  const isAudioWaveTrack = tr.id === "A1" || tr.id === "A3";
+                  const isFilmstripTrack = tr.id === "V1";
+                  // Render dragged clip live inside its target track row while dragging across tracks
+                  const visibleClips = tr.clips.filter(
+                    (cl) => !(dragPreview && dragPreview.clipId === cl.id && dragPreview.trackId !== tr.id)
+                  );
+                  if (
+                    dragPreview &&
+                    draggedOrigClip &&
+                    dragPreview.trackId === tr.id &&
+                    draggedOrigClip.track_id !== tr.id
+                  ) {
+                    visibleClips.push(draggedOrigClip);
+                  }
+                  return (
+                    <div
+                      key={tr.id}
+                      data-track-id={tr.id}
+                      className={`h-9 border-b border-border/60 flex items-center ${
+                        isDropHighlight ? "bg-emerald-500/10" : "bg-track-bg"
+                      }`}
+                    >
+                      <div className="w-[172px] shrink-0 h-full px-2.5 border-r border-border bg-bg-1 sticky left-0 z-20 flex items-center justify-between text-[11px]">
+                        <span className="font-mono font-bold text-fg-2">{tr.id}</span>
+                        <span className="text-fg-3 truncate ml-2">{tr.role}</span>
+                      </div>
+                      <div
+                        data-track-lane
+                        className="relative flex-1 h-full cursor-crosshair"
+                        onPointerDown={(e) => startPlayheadScrub(e, e.currentTarget)}
+                      >
+                        {visibleClips.map((cl) => {
+                          const live = dragPreview && dragPreview.clipId === cl.id ? dragPreview : null;
+                          const sSec = live ? live.startSec : cl.start_sec;
+                          const eSec = live ? live.endSec : cl.end_sec;
+                          const leftPct = Math.max(0, Math.min(99, (sSec / totalSec) * 100));
+                          const widthPct = Math.max(2.5, ((eSec - sSec) / totalSec) * 100);
+                          const isSel = selectedClip?.id === cl.id;
+                          const isSnappedLive = Boolean(live && snapGuide);
+                          const barCount = Math.min(48, Math.max(12, Math.round(widthPct * 0.7)));
                           return (
                             <div
-                              key={r.row_id}
+                              key={cl.id}
+                              onPointerDown={(e) => startClipDrag(e, cl, "move")}
                               style={{ left: `${leftPct}%`, width: `${Math.min(100 - leftPct, widthPct)}%` }}
-                              className="absolute top-1 bottom-1 rounded border border-amber-400/50 bg-amber-500/35 px-1.5 text-[10px] text-amber-100 truncate flex items-center"
+                              className={`group absolute top-1 bottom-1 rounded border overflow-hidden px-2 text-left text-[11px] font-medium text-white truncate flex items-center cursor-grab active:cursor-grabbing select-none ${
+                                TRACK_COLORS[tr.id] || "bg-sky-500/80 border-sky-300"
+                              } ${isSnappedLive ? "ring-2 ring-amber-300 z-20" : isSel ? "ring-2 ring-white z-10" : ""}`}
+                              title="拖动对齐(自动磁吸，Alt微调) · B切分 · Del删除 · Shift+Del波纹删"
                             >
-                              {r.component_type}
+                              {/* V1 Filmstrip Thumbnails */}
+                              {isFilmstripTrack && filmstripFrames.length > 0 && (
+                                <div className="pointer-events-none absolute inset-0 flex opacity-45">
+                                  {filmstripFrames.map((src, idx) => (
+                                    <img key={idx} src={src} alt="" className="h-full flex-1 object-cover border-r border-black/30" />
+                                  ))}
+                                </div>
+                              )}
+                              {/* A1/A3 Audio Waveform Bars */}
+                              {isAudioWaveTrack && (
+                                <div className="pointer-events-none absolute inset-x-1 inset-y-0.5 flex items-center gap-[1px] opacity-45">
+                                  {Array.from({ length: barCount }).map((_, idx) => {
+                                    const p = waveformPeaks[Math.floor((idx / barCount) * waveformPeaks.length)] || 0.35;
+                                    return (
+                                      <span
+                                        key={idx}
+                                        className="flex-1 rounded-sm bg-white/85"
+                                        style={{ height: `${Math.max(16, Math.round(p * 95))}%` }}
+                                      />
+                                    );
+                                  })}
+                                </div>
+                              )}
+                              <div
+                                onPointerDown={(e) => startClipDrag(e, cl, "resize-l")}
+                                className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 group-hover:bg-white/60 rounded-l z-10"
+                              />
+                              <span className="relative z-10 truncate pointer-events-none drop-shadow">{cl.name}</span>
+                              <div
+                                onPointerDown={(e) => startClipDrag(e, cl, "resize-r")}
+                                className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 group-hover:bg-white/60 rounded-r z-10"
+                              />
                             </div>
                           );
                         })}
-                      {tr.clips.length === 0 && tr.id === "A2" &&
-                        table.rows.map((r) => (
-                          <div
-                            key={r.row_id}
-                            title={`${r.sfx} @${r.trigger_time}s`}
-                            style={{ left: `${Math.min(97, (r.trigger_time / totalSec) * 100)}%` }}
-                            className="absolute top-1.5 bottom-1.5 w-2 rounded-sm bg-cyan-400"
-                          />
-                        ))}
+                        {visibleClips.length === 0 && tr.id === "V2" &&
+                          table.rows.map((r) => {
+                            const leftPct = (r.start / totalSec) * 100;
+                            const widthPct = Math.max(4, ((r.end - r.start) / totalSec) * 100);
+                            return (
+                              <div
+                                key={r.row_id}
+                                title={`编排表预览：${r.title} (${r.start.toFixed(1)}s–${r.end.toFixed(1)}s)，点击定位时间线`}
+                                onPointerDown={(e) => {
+                                  e.stopPropagation();
+                                  setIsPlaying(false);
+                                  setPlayheadSec(Number(r.start.toFixed(2)));
+                                }}
+                                style={{ left: `${leftPct}%`, width: `${Math.min(100 - leftPct, widthPct)}%` }}
+                                className="absolute top-1 bottom-1 rounded border border-amber-400/50 bg-amber-500/35 px-1.5 text-[10px] text-amber-100 truncate flex items-center cursor-pointer hover:bg-amber-500/50"
+                              >
+                                {r.component_type}
+                              </div>
+                            );
+                          })}
+                        {visibleClips.length === 0 && tr.id === "A2" &&
+                          table.rows.map((r) => (
+                            <div
+                              key={r.row_id}
+                              title={`${r.sfx} @${r.trigger_time}s`}
+                              onPointerDown={(e) => {
+                                e.stopPropagation();
+                                setIsPlaying(false);
+                                setPlayheadSec(Number(r.trigger_time.toFixed(2)));
+                              }}
+                              style={{ left: `${Math.min(97, (r.trigger_time / totalSec) * 100)}%` }}
+                              className="absolute top-1.5 bottom-1.5 w-2 rounded-sm bg-cyan-400 cursor-pointer"
+                            />
+                          ))}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                });
+              })()}
 
-              {/* Full-Height Playhead & Magnetic Snap Guide Line */}
+              {/* Full-Height Interactive Playhead Line & Magnetic Snap Guide */}
               <div className="pointer-events-none absolute top-0 bottom-0 left-[172px] right-0 z-20">
                 <div
-                  className="absolute top-0 bottom-0 w-0.5 bg-rose-500/80"
-                  style={{ left: `${Math.max(0, Math.min(99.5, (playheadSec / totalSec) * 100))}%` }}
-                />
+                  onPointerDown={(e) => startPlayheadScrub(e, rulerLaneRef.current)}
+                  className="pointer-events-auto absolute top-0 bottom-0 -translate-x-1/2 w-3.5 flex justify-center cursor-ew-resize group"
+                  style={{ left: `${Math.max(0, Math.min(100, (playheadSec / totalSec) * 100))}%` }}
+                  title={`按住左右拖动时间线 (${playheadSec.toFixed(2)}s)`}
+                >
+                  <div
+                    className={`w-0.5 h-full transition-colors ${
+                      isScrubbing ? "bg-rose-400 shadow-[0_0_8px_rgba(251,113,133,0.95)]" : "bg-rose-500/85 group-hover:bg-rose-400"
+                    }`}
+                  />
+                </div>
                 {snapGuide && (
                   <div
                     className={`absolute top-0 bottom-0 w-0.5 ${

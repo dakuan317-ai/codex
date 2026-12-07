@@ -68,7 +68,37 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
     if (!open) return;
     void (async () => {
       try {
-        const s = await videolabApi.getSettings();
+        let s = await videolabApi.getSettings();
+        // Auto-migrate any API keys stranded in browser localStorage from older v1.1.0/v1.1.1 offline fallback
+        try {
+          const rawCached = window.localStorage.getItem("videolab_settings_v1");
+          if (rawCached && window.location.protocol !== "file:") {
+            const cached = JSON.parse(rawCached) as Record<string, unknown>;
+            const migratePatch: Record<string, unknown> = {};
+            const keyMap: Array<[string, boolean]> = [
+              ["pexels_api_key", Boolean(s.pexels_configured)],
+              ["pixabay_api_key", Boolean(s.pixabay_configured)],
+              ["openai_api_key", Boolean(s.openai_configured)],
+              ["fal_api_key", Boolean(s.fal_configured)],
+              ["replicate_api_token", Boolean(s.replicate_configured)],
+              ["minimax_api_key", Boolean(s.minimax_configured)],
+              ["heygen_api_key", Boolean(s.heygen_configured)],
+            ];
+            for (const [k, alreadySet] of keyMap) {
+              const v = String(cached[k] || "").trim();
+              if (!alreadySet && v && !v.includes("****") && !v.includes("••••")) {
+                migratePatch[k] = v;
+              }
+            }
+            if (Object.keys(migratePatch).length > 0) {
+              s = await videolabApi.saveSettings(migratePatch);
+              onToast(`已将此前暂存的 ${Object.keys(migratePatch).length} 项 API Key 自动同步写入本地后端`);
+            }
+            window.localStorage.removeItem("videolab_settings_v1");
+          }
+        } catch {
+          // ignore localStorage migration errors
+        }
         setInfo(s);
         setPexelsKey("");
         setPixabayKey("");

@@ -25,7 +25,14 @@ import type {
   VisualQAReport,
 } from "./types";
 
-let standaloneMode = typeof window !== "undefined" && window.location.protocol === "file:";
+const isFilePreview = typeof window !== "undefined" && window.location.protocol === "file:";
+const isLocalHttpBackend =
+  typeof window !== "undefined" &&
+  (window.location.protocol === "http:" || window.location.protocol === "https:") &&
+  (window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost" ||
+    Boolean((window as unknown as { videolabDesktop?: unknown }).videolabDesktop));
+let standaloneMode = isFilePreview;
 
 const FALLBACK_PRESETS: StylePreset[] = [
   {
@@ -291,15 +298,36 @@ window.__VIDEOLAB_SEEK__(Math.min(45,${total}-1),${fps},${total});
 let mockProject: TimelineProject | null = null;
 
 async function tryFetchJson<T>(url: string, init: RequestInit | undefined, fallback: () => T): Promise<T> {
-  if (standaloneMode) return fallback();
+  if (isFilePreview || standaloneMode) return fallback();
+  let res: Response;
   try {
-    const res = await fetch(url, init);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    return (await res.json()) as T;
-  } catch {
-    standaloneMode = true;
-    return fallback();
+    res = await fetch(url, init);
+  } catch (netErr) {
+    if (!isLocalHttpBackend) {
+      standaloneMode = true;
+      return fallback();
+    }
+    throw new Error(`本地后端连接失败（请确认 VideoLab 后台服务运行中）：${String(netErr)}`);
   }
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { detail?: unknown; error?: unknown; message?: unknown };
+          const d = parsed.detail ?? parsed.error ?? parsed.message;
+          detail = typeof d === "string" ? d : JSON.stringify(d || text);
+        } catch {
+          detail = text.slice(0, 240);
+        }
+      }
+    } catch {
+      // ignore body read error
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as T;
 }
 
 export const videolabApi = {
@@ -459,7 +487,7 @@ export const videolabApi = {
     ),
 
   previewMotionHtml: async (body: Record<string, unknown>): Promise<string> => {
-    if (standaloneMode) return buildStandaloneMotionHtml(body);
+    if (isFilePreview || standaloneMode) return buildStandaloneMotionHtml(body);
     try {
       const res = await fetch("/api/videolab/motion/preview", {
         method: "POST",
@@ -469,7 +497,9 @@ export const videolabApi = {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
     } catch {
-      standaloneMode = true;
+      if (!isLocalHttpBackend) {
+        standaloneMode = true;
+      }
       return buildStandaloneMotionHtml(body);
     }
   },
