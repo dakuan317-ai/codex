@@ -1679,7 +1679,7 @@ def matte_portrait_async(req: PortraitMattingReq) -> dict[str, Any]:
     def _task(on_prog: Any) -> dict[str, Any]:
         run_id = uuid.uuid4().hex[:8]
         out_webm = VIDEOLAB_ROOT / "matting" / f"portrait_{run_id}.webm"
-        on_prog(15, f"正在调用 {req.provider} 人像透明抠像...")
+        on_prog(10, f"正在启动人像透明抠像 ({req.provider})...")
         res = matte_portrait_video(
             safe_vpath,
             out_webm,
@@ -1691,6 +1691,7 @@ def matte_portrait_async(req: PortraitMattingReq) -> dict[str, Any]:
             workspace_dir=VIDEOLAB_ROOT,
             bg_color_hex=req.bg_color_hex,
             max_duration_sec=req.max_duration_sec,
+            on_progress=on_prog,
         )
         rel = out_webm.relative_to(VIDEOLAB_ROOT).as_posix()
         res["download_url"] = f"/api/videolab/files/{rel}"

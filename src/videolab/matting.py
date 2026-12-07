@@ -511,8 +511,10 @@ def _segment_frame_with_engine(
             h, w, _ = rgb.shape
             if state.get("is_rvm"):
                 # Recurrent Robust Video Matting (hair-level, temporal zero-flicker!)
+                # Official RVM recommendation: keep backbone side ~320-480px for crisp hair + 2.5x faster CPU speed
                 src = (rgb.astype(np.float32) / 255.0).transpose(2, 0, 1)[None, ...]
-                ds_ratio = np.array([min(1.0, 512.0 / max(h, w))], dtype=np.float32)
+                target_backbone = 480.0 if max(h, w) >= 900 else 320.0
+                ds_ratio = np.array([min(0.6, max(0.25, target_backbone / max(h, w)))], dtype=np.float32)
                 r1, r2, r3, r4 = state["rvm_rec"]
                 _, pha, r1o, r2o, r3o, r4o = sess.run(
                     None,
@@ -559,12 +561,20 @@ def matte_portrait_video(
     similarity: float = 0.25,
     blend: float = 0.08,
     max_duration_sec: float = 0.0,
+    on_progress: Any | None = None,
 ) -> dict[str, Any]:
     """Generate a transparent-background WebM (VP9 + yuva420p) portrait video for '字在人后' compositing.
 
     Supports cloud GPU matting (`fal_bria`, `replicate_rvm`, `custom_http`) with automatic local fallback,
     plus segment-only slicing (`start_sec`..`end_sec`) to save 75%+ API cost & time.
     """
+    def _prog(pct: int, step: str) -> None:
+        if on_progress is not None:
+            try:
+                on_progress(pct, step)
+            except Exception:
+                pass
+
     src = Path(video_path).resolve()
     if not src.exists():
         raise FileNotFoundError(f"抠像输入视频不存在: {video_path}")
@@ -592,6 +602,7 @@ def matte_portrait_video(
         resolved_provider, creds = _resolve_cloud_provider(provider, workspace_dir=workspace_dir)
         fallback_reason = creds.get("reason", "")
         if resolved_provider != "local":
+            _prog(20, f"正在调用云端抠像 ({resolved_provider})...")
             try:
                 if resolved_provider == "fal_bria":
                     cloud_meta = _matte_via_fal_bria(work_src, out_path, creds["fal_key"])
@@ -600,6 +611,7 @@ def matte_portrait_video(
                 else:
                     cloud_meta = _matte_via_custom_http(work_src, out_path, creds["url"], creds.get("key", ""))
                 out_info = probe_media_real_duration(out_path)
+                _prog(100, "云端透明人像抠像完成")
                 return {
                     "alpha_video": str(out_path),
                     "engine_used": resolved_provider,
@@ -639,6 +651,9 @@ def matte_portrait_video(
             out_w, out_h = out_h, out_w
 
         dur_args = ["-t", f"{max_duration_sec:.2f}"] if max_duration_sec > 0 else []
+        est_dur = min(info.duration, max_duration_sec) if max_duration_sec > 0 else info.duration
+        est_frames = max(1, int(round(max(0.2, est_dur) * target_fps)))
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
         if chosen_engine == "chromakey":
             color = bg_color_hex.replace("#", "0x")
@@ -666,7 +681,8 @@ def matte_portrait_video(
                 "0",
                 str(out_path),
             ]
-            subprocess.run(cmd, check=True)
+            subprocess.run(cmd, check=True, stdin=subprocess.DEVNULL, creationflags=cf)
+            _prog(100, "绿幕色键透明人像完成")
             return {
                 "alpha_video": str(out_path),
                 "engine_used": "chromakey",
@@ -677,7 +693,7 @@ def matte_portrait_video(
                 "height": out_h,
                 "fps": target_fps,
                 "has_alpha": True,
-                "frame_count": int(round(min(info.duration, max_duration_sec or info.duration) * target_fps)),
+                "frame_count": est_frames,
                 "sliced_segment": sliced_segment,
                 "billed_duration_sec": billed_dur,
                 "cost_saved_pct": cost_saved_pct,
@@ -729,12 +745,14 @@ def matte_portrait_video(
             str(out_path),
         ]
 
-        dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE)
-        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE)
+        dec = subprocess.Popen(dec_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, creationflags=cf)
+        enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, creationflags=cf)
         frame_bytes = out_w * out_h * 3
         frame_count = 0
         prev_alpha: np.ndarray | None = None
         state: dict[str, Any] = {}
+        engine_label = "本地 RVM 发丝抠像" if chosen_engine == "onnx" else f"本地抠像 ({chosen_engine})"
+        _prog(12, f"{engine_label}准备中 ({out_w}×{out_h} · 约 {est_frames} 帧)...")
 
         try:
             assert dec.stdout is not None and enc.stdin is not None
@@ -750,6 +768,9 @@ def matte_portrait_video(
                 rgba = np.dstack([rgb, alpha])
                 enc.stdin.write(rgba.tobytes())
                 frame_count += 1
+                if frame_count == 1 or frame_count % 15 == 0:
+                    pct = 12 + int(round(min(1.0, frame_count / max(1, est_frames)) * 84))
+                    _prog(min(96, pct), f"{engine_label} ({frame_count}/{est_frames} 帧)...")
         finally:
             if dec.stdout:
                 dec.stdout.close()
@@ -764,6 +785,7 @@ def matte_portrait_video(
                     pass
             if enc_rc != 0:
                 raise RuntimeError(f"VP9-Alpha 抠像视频编码失败 (exit={enc_rc})")
+        _prog(100, f"{engine_label}完成 ({frame_count} 帧)")
 
         return {
             "alpha_video": str(out_path),

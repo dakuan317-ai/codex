@@ -109,8 +109,16 @@ def ingest_video_to_planning_table(
         from autocut.transcribe import transcribe_media
 
         cfg = load_config()
-        cfg = {**cfg, "rough_cut": {**cfg.get("rough_cut", {}), "enabled": rough_cut}}
-        _prog(12, "1/5 正在标准化音视频并提取 16kHz 语音轨...")
+        cfg = {
+            **cfg,
+            "rough_cut": {**cfg.get("rough_cut", {}), "enabled": rough_cut},
+            **(
+                {"director": {**cfg.get("director", {}), "provider": "rules"}}
+                if not use_llm
+                else {}
+            ),
+        }
+        _prog(12, "1/5 正在标准化音视频并提取 16kHz 语音轨（4K 自动优化至 1080p）...")
         prep = preprocess_media(vid, wdir / "prep", cfg)
         _prog(28, "2/5 正在执行 faster-whisper 词级语音识别...")
         transcript = transcribe_media(prep["audio_16k"], cfg)
@@ -127,7 +135,12 @@ def ingest_video_to_planning_table(
                 has_alpha=prep["has_alpha"],
                 alpha_video=prep["alpha_video"],
             )
-            edl = apply_edl_cut(edl, wdir / "cuts", cfg)
+
+            def _cut_prog(done: int, total: int) -> None:
+                pct = 56 + int(round((done / max(1, total)) * 15))
+                _prog(min(71, pct), f"3/5 正在切气口并合并粗剪 ({done}/{total} 段)...")
+
+            edl = apply_edl_cut(edl, wdir / "cuts", cfg, on_progress=_cut_prog)
             clean_video = edl.clean_video or prep["video"]
             clean_audio = edl.clean_audio or prep["audio_16k"]
             duration_out = max(1.0, edl.duration_out)
@@ -151,7 +164,7 @@ def ingest_video_to_planning_table(
     # Broadcast vocal preprocessing chain (highpass + FFT denoise + compressor + -16 LUFS)
     voice_enhanced = False
     if enhance_voice and info.has_audio:
-        _prog(72, "4/5 正在执行广播级 -16 LUFS 人声调音...")
+        _prog(73, "4/5 正在执行广播级 -16 LUFS 人声调音...")
         try:
             from .audio_fx import enhance_voice_broadcast
 
@@ -164,7 +177,7 @@ def ingest_video_to_planning_table(
     # Dynamic speaker face safe-zone detection
     face_box: dict[str, Any] | None = None
     if detect_face:
-        _prog(80, "4/5 正在探测人物脸部安全区...")
+        _prog(81, "4/5 正在探测人物脸部安全区...")
         try:
             from .matting import detect_speaker_face_box
 
@@ -181,10 +194,15 @@ def ingest_video_to_planning_table(
         try:
             from .matting import matte_portrait_video
 
+            def _mat_prog(pct: int, step: str) -> None:
+                mapped = 84 + int(round((pct / 100.0) * 5))
+                _prog(min(89, mapped), step)
+
             mres = matte_portrait_video(
                 clean_video,
                 wdir / "speaker_alpha.webm",
                 quality="high" if matting_quality == "high" else "fast",
+                on_progress=_mat_prog,
             )
             alpha_video = mres["alpha_video"]
             speaker_has_alpha = True

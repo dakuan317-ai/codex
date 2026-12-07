@@ -151,13 +151,14 @@ export const PlanningView: React.FC<Props> = ({
   const [ingestedSpeaker, setIngestedSpeaker] = useState(
     bridgedMedia?.alpha_video_path || bridgedMedia?.avatar_video_path || ""
   );
+  const [rawCleanSpeaker, setRawCleanSpeaker] = useState(bridgedMedia?.avatar_video_path || "");
   const [ingestedAudio, setIngestedAudio] = useState(bridgedMedia?.audio_path || "");
   const [speakerHasAlpha, setSpeakerHasAlpha] = useState(
     Boolean(bridgedMedia?.has_real_alpha ?? table.speaker_has_alpha)
   );
   const [mattingQuality, setMattingQuality] = useState<"fast" | "high">("fast");
   const [mattingProvider, setMattingProvider] = useState<"auto" | "fal_bria" | "replicate_rvm" | "custom_http" | "local">("auto");
-  const [mattingSegmentsOnly, setMattingSegmentsOnly] = useState(true);
+  const [mattingSegmentsOnly, setMattingSegmentsOnly] = useState(false);
   const [enhanceVoiceOn, setEnhanceVoiceOn] = useState(true);
   const [qualityPreset, setQualityPreset] = useState<"commercial" | "preview">("commercial");
   const [customBgmList, setCustomBgmList] = useState<Array<{ id: string; name: string; path: string; url: string; size_kb: number }>>([]);
@@ -169,6 +170,145 @@ export const PlanningView: React.FC<Props> = ({
   const [coverResult, setCoverResult] = useState<{ preview_url: string; download_url: string; aspect: string; width: number; height: number } | null>(null);
   const [packaging, setPackaging] = useState<PackagingResult | null>(null);
   const [busy, setBusy] = useState<string>("");
+  const [activeJobId, setActiveJobId] = useState<string>("");
+  const [jobError, setJobError] = useState<string>("");
+  const [loadedSourceLabel, setLoadedSourceLabel] = useState<string>("");
+  const [recoverableIngest, setRecoverableIngest] = useState<{
+    jobId: string;
+    targetName: string;
+    rowCount: number;
+    result: Record<string, unknown>;
+  } | null>(null);
+  const unmountedRef = React.useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
+
+  const applyIngestResult = React.useCallback(
+    (rawRes: Record<string, unknown>, sourceName = "") => {
+      const res = rawRes as {
+        clean_video?: string;
+        raw_clean_video?: string;
+        alpha_video?: string;
+        clean_audio?: string;
+        asr_mode?: string;
+        segments?: Array<{ text?: string }>;
+        planning_table?: VisualPlanningTable;
+        preflight?: PreflightReport;
+      };
+      if (!res?.planning_table || !Array.isArray(res.planning_table.rows)) {
+        throw new Error("后台返回的结果中缺少有效的《视觉编排表》数据");
+      }
+      if (res.raw_clean_video) setRawCleanSpeaker(res.raw_clean_video);
+      else if (res.clean_video && !res.alpha_video) setRawCleanSpeaker(res.clean_video);
+      if (res.clean_video) setIngestedSpeaker(res.clean_video);
+      if (res.clean_audio) setIngestedAudio(res.clean_audio);
+      const hasAlpha = Boolean(res.alpha_video || res.planning_table.speaker_has_alpha);
+      setSpeakerHasAlpha(hasAlpha);
+
+      const segTexts = (res.segments || [])
+        .map((s) => String(s?.text || "").trim())
+        .filter(Boolean);
+      if (segTexts.length > 0) {
+        setScriptInput(segTexts.join("\n"));
+      } else {
+        const rowSubs = res.planning_table.rows.map((r) => r.subtitle).filter(Boolean);
+        if (rowSubs.length > 0) setScriptInput(rowSubs.join("\n"));
+      }
+
+      const nextAspect: "16:9" | "9:16" =
+        res.planning_table.height > res.planning_table.width ? "9:16" : "16:9";
+      setAspect(nextAspect);
+
+      onTableChange({
+        ...res.planning_table,
+        speaker_has_alpha: hasAlpha,
+        subtitle_position: table.subtitle_position || "standard",
+        subtitle_size: table.subtitle_size || "md",
+        subtitle_style: table.subtitle_style || "stroke",
+      });
+      if (res.preflight) onPreflightChange(res.preflight);
+      const rowCount = res.planning_table.rows.length;
+      const label = sourceName || res.planning_table.title || "已导入视频";
+      setLoadedSourceLabel(`${label} · ${rowCount} 镜头`);
+      setRecoverableIngest(null);
+      setJobError("");
+      setRenderProg({
+        running: false,
+        progress: 100,
+        step: `✅ ASR 入表完成：已载入 ${rowCount} 个镜头到下方《视觉编排表》（未调 AI）`,
+      });
+      onToast(
+        `ASR 识别与初版入表完成 (${res.asr_mode || "faster_whisper"} · ${rowCount} 镜头)。请核对下方《视觉编排表》，再按需点「生成透明人像」「字幕精校」或「AI 导演配空镜」`
+      );
+    },
+    [onPreflightChange, onTableChange, onToast, table.subtitle_position, table.subtitle_size, table.subtitle_style]
+  );
+
+  const pollBackgroundJobUntilDone = React.useCallback(
+    async (
+      jobId: string,
+      opts: {
+        kind: "ingest" | "matting";
+        targetName?: string;
+        fallbackStep: string;
+        onCompleted: (result: Record<string, unknown>) => void;
+      }
+    ) => {
+      setActiveJobId(jobId);
+      try {
+        window.sessionStorage.setItem("videolab_active_planning_job_v1", JSON.stringify({ jobId, kind: opts.kind, targetName: opts.targetName || "" }));
+      } catch {
+        // ignore storage failures
+      }
+      let netErrs = 0;
+      while (!unmountedRef.current) {
+        await new Promise((r) => window.setTimeout(r, 1200));
+        if (unmountedRef.current) return;
+        let st;
+        try {
+          st = await videolabApi.getBackgroundJob(jobId);
+          netErrs = 0;
+        } catch (err) {
+          netErrs += 1;
+          if (netErrs >= 10) {
+            throw new Error(`无法连接本地后端获取任务进度：${String(err)}`);
+          }
+          continue;
+        }
+        if (unmountedRef.current) return;
+        setRenderProg({
+          running: st.status === "running" || st.status === "queued",
+          progress: st.progress || 10,
+          step: st.step || opts.fallbackStep,
+        });
+        if (st.status === "completed" && st.result) {
+          setActiveJobId("");
+          try {
+            window.sessionStorage.removeItem("videolab_active_planning_job_v1");
+          } catch {
+            // ignore
+          }
+          opts.onCompleted(st.result as Record<string, unknown>);
+          return;
+        }
+        if (st.status === "failed" || st.status === "interrupted" || st.status === "canceled") {
+          setActiveJobId("");
+          try {
+            window.sessionStorage.removeItem("videolab_active_planning_job_v1");
+          } catch {
+            // ignore
+          }
+          throw new Error(st.error || st.step || "后台任务已中断");
+        }
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     void videolabApi.listBgmLibrary().then((res) => {
@@ -179,11 +319,66 @@ export const PlanningView: React.FC<Props> = ({
         setQualityPreset(cfg.render_quality_preset);
       }
     }).catch(() => {});
+
+    // Auto-recover running or recently completed ASR ingest jobs so switching tabs or timeouts never lose results
+    void videolabApi
+      .listBackgroundJobs(12)
+      .then((res) => {
+        if (unmountedRef.current) return;
+        const jobs = res.jobs || [];
+        const runningAsr = jobs.find(
+          (j) => j.kind === "video_asr_ingest" && (j.status === "running" || j.status === "queued")
+        );
+        if (runningAsr) {
+          setBusy("ingest");
+          setRenderProg({
+            running: true,
+            progress: runningAsr.progress || 10,
+            step: runningAsr.step || "正在恢复后台 ASR 识别进度...",
+          });
+          void pollBackgroundJobUntilDone(runningAsr.job_id, {
+            kind: "ingest",
+            targetName: runningAsr.target_id,
+            fallbackStep: "ASR 识别处理中...",
+            onCompleted: (result) => applyIngestResult(result, runningAsr.target_id),
+          })
+            .catch((e) => {
+              if (!unmountedRef.current) {
+                setJobError(String(e));
+                setRenderProg({ running: false, progress: 0, step: "" });
+                onToast(`视频解析失败：${String(e)}`);
+              }
+            })
+            .finally(() => {
+              if (!unmountedRef.current) setBusy("");
+            });
+          return;
+        }
+        const latestCompletedAsr = jobs.find(
+          (j) =>
+            j.kind === "video_asr_ingest" &&
+            j.status === "completed" &&
+            j.result &&
+            Array.isArray((j.result as { planning_table?: { rows?: unknown[] } }).planning_table?.rows)
+        );
+        if (latestCompletedAsr && latestCompletedAsr.result) {
+          const pt = (latestCompletedAsr.result as { planning_table: VisualPlanningTable }).planning_table;
+          setRecoverableIngest({
+            jobId: latestCompletedAsr.job_id,
+            targetName: latestCompletedAsr.target_id || pt.title || "最近识别视频",
+            rowCount: pt.rows.length,
+            result: latestCompletedAsr.result as Record<string, unknown>,
+          });
+        }
+      })
+      .catch(() => {});
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     if (!bridgedMedia) return;
     const spk = bridgedMedia.alpha_video_path || bridgedMedia.avatar_video_path;
+    if (bridgedMedia.avatar_video_path) setRawCleanSpeaker(bridgedMedia.avatar_video_path);
     if (spk) setIngestedSpeaker(spk);
     if (bridgedMedia.audio_path) setIngestedAudio(bridgedMedia.audio_path);
     setSpeakerHasAlpha(Boolean(bridgedMedia.has_real_alpha));
@@ -257,11 +452,23 @@ export const PlanningView: React.FC<Props> = ({
     }
   };
 
+  const handleCancelActiveJob = async () => {
+    if (!activeJobId) return;
+    try {
+      await videolabApi.cancelBackgroundJob(activeJobId);
+      onToast("已发送取消指令，正在安全停止当前后台任务...");
+    } catch (e) {
+      onToast(`取消失败：${String(e)}`);
+    }
+  };
+
   const runVideoIngestWithPath = async (rawTarget: string) => {
     const target = cleanFilePath(rawTarget);
     if (!target) return;
+    const baseName = target.split(/[\\/]/).pop() || target;
     setBusy("ingest");
-    setRenderProg({ running: true, progress: 5, step: "1/5 正在提交本地视频 ASR 识别任务..." });
+    setJobError("");
+    setRenderProg({ running: true, progress: 5, step: "1/5 正在提交本地视频 ASR 识别任务（不调 AI / 不跑抠像）..." });
     try {
       const job = await videolabApi.videoToPlanningAsync({
         video_path: target,
@@ -273,49 +480,23 @@ export const PlanningView: React.FC<Props> = ({
         use_llm: false,
         enhance_voice: enhanceVoiceOn,
         detect_face: true,
-        matte_portrait: speakerHasAlpha,
+        // Never hijack ASR ingest with a slow full-video matting pass; users trigger matting explicitly via「生成透明人像」
+        matte_portrait: false,
         matting_quality: mattingQuality,
         fallback_script: scriptInput,
       });
 
-      for (let i = 0; i < 600; i++) {
-        await new Promise((r) => setTimeout(r, 1200));
-        const st = await videolabApi.getBackgroundJob(job.job_id);
-        setRenderProg({
-          running: st.status === "running",
-          progress: st.progress || 10,
-          step: st.step || "ASR 识别处理中...",
-        });
-        if (st.status === "completed" && st.result) {
-          const res = st.result as {
-            clean_video: string;
-            clean_audio: string;
-            asr_mode: string;
-            planning_table: VisualPlanningTable;
-            preflight: PreflightReport;
-          };
-          setIngestedSpeaker(res.clean_video);
-          setIngestedAudio(res.clean_audio);
-          if (res.planning_table.speaker_has_alpha) setSpeakerHasAlpha(true);
-          onTableChange({
-            ...res.planning_table,
-            subtitle_position: table.subtitle_position || "standard",
-            subtitle_size: table.subtitle_size || "md",
-            subtitle_style: table.subtitle_style || "stroke",
-          });
-          onPreflightChange(res.preflight);
-          setRenderProg({ running: false, progress: 100, step: `ASR 入表完成（${res.planning_table.rows.length} 镜头，未调 AI）` });
-          onToast(`ASR 识别与初版入表完成 (${res.asr_mode} · ${res.planning_table.rows.length} 行)。请先核对字幕，再按需点「字幕精校」或「AI 导演配空镜」`);
-          return;
-        }
-        if (st.status === "failed" || st.status === "interrupted") {
-          throw new Error(st.error || st.step || "ASR 识别中断");
-        }
-      }
-      throw new Error("ASR 识别轮询超时");
+      await pollBackgroundJobUntilDone(job.job_id, {
+        kind: "ingest",
+        targetName: baseName,
+        fallbackStep: "ASR 识别处理中...",
+        onCompleted: (result) => applyIngestResult(result, baseName),
+      });
     } catch (e) {
+      const msg = String(e);
+      setJobError(`视频 ASR 入表失败：${msg}`);
       setRenderProg({ running: false, progress: 0, step: "" });
-      onToast(`视频解析失败：${String(e)}`);
+      onToast(`视频解析失败：${msg}`);
     } finally {
       setBusy("");
     }
@@ -337,36 +518,73 @@ export const PlanningView: React.FC<Props> = ({
   };
 
   const handleMattePortrait = async () => {
-    let target = cleanFilePath(refVideoPath) || ingestedSpeaker || demoMedia?.before_video || "";
+    // Prefer the already rough-cut 1080p lip-synced speaker video over raw 4K source!
+    let target =
+      cleanFilePath(rawCleanSpeaker) ||
+      (!speakerHasAlpha ? cleanFilePath(ingestedSpeaker) : "") ||
+      cleanFilePath(refVideoPath) ||
+      demoMedia?.before_video ||
+      "";
     if (!target) {
       target = await pickVideoFile();
     }
     if (!target) {
-      onToast("请先选择口播视频文件");
+      onToast("请先导入并完成「视频 ASR 入表」或选择口播视频文件");
       return;
     }
     setBusy("matting");
+    setJobError("");
+    setRenderProg({ running: true, progress: 8, step: "正在启动本地 RVM / 云端发丝级人像抠像任务..." });
     try {
-      const bhRow = table.rows.find((r) => r.component_type === "chapter_impact" || r.component_type === "magazine_collage") || table.rows[0];
+      const isPaidCloud = mattingProvider === "fal_bria" || mattingProvider === "replicate_rvm";
+      const bhRow =
+        table.rows.find((r) => r.component_type === "behind_head" || r.component_type === "chapter_impact") ||
+        table.rows[0];
+      // Only slice a short clip when user explicitly selected a paid cloud provider + checked cost saver
       const sliceArgs =
-        mattingSegmentsOnly && bhRow
+        isPaidCloud && mattingSegmentsOnly && bhRow
           ? { start_sec: bhRow.start, end_sec: Math.max(bhRow.start + 1.0, bhRow.end) }
           : {};
-      const res = await videolabApi.mattePortrait({
+      const job = await videolabApi.mattePortraitAsync({
         video_path: target,
         quality: mattingQuality,
         engine: "auto",
         provider: mattingProvider,
         ...sliceArgs,
       });
-      setIngestedSpeaker(res.alpha_video);
-      setSpeakerHasAlpha(true);
-      onTableChange({ ...table, speaker_has_alpha: true });
-      const saveTip = res.cost_saved_pct ? ` · 仅抠目标片段省费 ${res.cost_saved_pct}%` : "";
-      const fbTip = res.fallback_reason ? ` (${res.fallback_reason})` : "";
-      onToast(`人像透明抠像完成 [${res.engine_used} · ${res.frame_count}帧${saveTip}]${fbTip}，已开启「字在人后」三层合成！`);
+
+      await pollBackgroundJobUntilDone(job.job_id, {
+        kind: "matting",
+        targetName: target.split(/[\\/]/).pop() || "portrait",
+        fallbackStep: "正在逐帧生成透明人像（RVM 发丝抠像）...",
+        onCompleted: (rawRes) => {
+          const res = rawRes as {
+            alpha_video: string;
+            engine_used?: string;
+            frame_count?: number;
+            cost_saved_pct?: number;
+            fallback_reason?: string;
+          };
+          setIngestedSpeaker(res.alpha_video);
+          setSpeakerHasAlpha(true);
+          onTableChange({ ...table, speaker_has_alpha: true });
+          const saveTip = res.cost_saved_pct ? ` · 仅抠目标片段省费 ${res.cost_saved_pct}%` : "";
+          const fbTip = res.fallback_reason ? ` (${res.fallback_reason})` : "";
+          setRenderProg({
+            running: false,
+            progress: 100,
+            step: `✅ 透明人像抠像完成 [${res.engine_used || "onnx"} · ${res.frame_count || 0}帧]，已自动开启「字在人后 / 抠像浮窗」`,
+          });
+          onToast(
+            `人像透明抠像完成 [${res.engine_used || "onnx"} · ${res.frame_count || 0}帧${saveTip}]${fbTip}，已开启透明人像合成！`
+          );
+        },
+      });
     } catch (e) {
-      onToast(`人像抠像失败：${String(e)}`);
+      const msg = String(e);
+      setJobError(`人像抠像失败：${msg}`);
+      setRenderProg({ running: false, progress: 0, step: "" });
+      onToast(`人像抠像失败：${msg}`);
     } finally {
       setBusy("");
     }
@@ -1064,16 +1282,70 @@ export const PlanningView: React.FC<Props> = ({
               </div>
             )}
             {(renderProg.running || renderProg.progress > 0) && (
-              <div className="rounded-md border border-border bg-bg-2 px-3 py-2 space-y-1">
-                <div className="flex items-center justify-between text-[11px] font-mono">
+              <div className="rounded-md border border-border bg-bg-2 px-3 py-2 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
                   <span className="text-cyan-300 truncate">{renderProg.step || "就绪"}</span>
-                  <span className="text-emerald-300">{renderProg.progress}%</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-emerald-300">{renderProg.progress}%</span>
+                    {renderProg.running && activeJobId && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCancelActiveJob()}
+                        className="rounded border border-rose-500/50 bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-500/25"
+                      >
+                        取消任务
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="h-1.5 w-full rounded-full bg-bg-1 overflow-hidden">
                   <div
                     className="h-full bg-emerald-400 transition-all duration-300"
                     style={{ width: `${Math.min(100, Math.max(4, renderProg.progress))}%` }}
                   />
+                </div>
+              </div>
+            )}
+            {jobError && (
+              <div className="flex items-start justify-between gap-2 rounded-md border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                <span className="break-all leading-relaxed">{jobError}</span>
+                <button
+                  type="button"
+                  onClick={() => setJobError("")}
+                  className="shrink-0 text-rose-300 hover:text-white"
+                  title="关闭错误提示"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+            {recoverableIngest && !busy && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">
+                <span className="text-emerald-200">
+                  检测到后台已完成的 ASR 识别结果：<strong>{recoverableIngest.targetName}</strong>（{recoverableIngest.rowCount} 镜头）
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    className="h-6 px-2.5 text-[11px] bg-emerald-600 hover:bg-emerald-500 text-white"
+                    onClick={() => {
+                      try {
+                        applyIngestResult(recoverableIngest.result, recoverableIngest.targetName);
+                      } catch (e) {
+                        setJobError(String(e));
+                      }
+                    }}
+                  >
+                    一键载入编排表
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-1.5 text-[11px] text-fg-3"
+                    onClick={() => setRecoverableIngest(null)}
+                  >
+                    忽略
+                  </Button>
                 </div>
               </div>
             )}
@@ -1129,7 +1401,10 @@ export const PlanningView: React.FC<Props> = ({
               </Button>
             </div>
             <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-bg-2/70 p-2 text-[11px]">
-              <label className="flex items-center gap-1.5 text-fg-2 cursor-pointer">
+              <label
+                className="flex items-center gap-1.5 text-fg-2 cursor-pointer"
+                title="开启后将使用透明人像叠加（请先完成 ASR 入表后再点「生成透明人像」；勾选此项不会拖慢 ASR 入表）"
+              >
                 <input
                   type="checkbox"
                   checked={speakerHasAlpha}
@@ -1145,13 +1420,13 @@ export const PlanningView: React.FC<Props> = ({
                 value={mattingProvider}
                 onChange={(e) => setMattingProvider(e.target.value as typeof mattingProvider)}
                 className="h-6 rounded border border-border bg-bg-1 px-1.5 text-[11px] text-fg"
-                title="选择云端 GPU 抠像 API 或本地 CPU 引擎（在右上角 ⚙ Key/模型 中填 Key）"
+                title="选择云端 GPU 抠像 API 或本地 RVM 发丝级引擎（免费零 Key）"
               >
-                <option value="auto">抠像: 自动(云端优先)</option>
+                <option value="auto">抠像: 自动(本地RVM/云端)</option>
+                <option value="local">纯本地 RVM 免费抠像</option>
                 <option value="fal_bria">云端 fal.ai Bria 3.0</option>
                 <option value="replicate_rvm">云端 Replicate RVM</option>
                 <option value="custom_http">自定义 HTTP API</option>
-                <option value="local">纯本地 CPU</option>
               </select>
               <select
                 value={mattingQuality}
@@ -1161,17 +1436,20 @@ export const PlanningView: React.FC<Props> = ({
                 <option value="fast">快速预览档</option>
                 <option value="high">成片精细档</option>
               </select>
-              <label className="flex items-center gap-1 text-emerald-300 cursor-pointer" title="仅切片上传「字在人后」所在片段，省 75%+ 云端费用">
+              <label
+                className="flex items-center gap-1 text-emerald-300 cursor-pointer"
+                title="仅在选择付费云端抠像 API 时生效：只切片上传单个片段省费；本地 RVM 免费自动抠全片保口型同步"
+              >
                 <input
                   type="checkbox"
                   checked={mattingSegmentsOnly}
                   onChange={(e) => setMattingSegmentsOnly(e.target.checked)}
                   className="accent-emerald-400"
                 />
-                <span>仅抠目标段(省费)</span>
+                <span>云端仅抠单段</span>
               </label>
               <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={handleMattePortrait} disabled={!!busy}>
-                {busy === "matting" ? "抠像中..." : "生成透明人像"}
+                {busy === "matting" ? `抠像 ${renderProg.progress}%` : "生成透明人像"}
               </Button>
               <Button size="sm" variant="outline" className="h-6 px-2 text-[11px]" onClick={handleDetectFace} disabled={!!busy}>
                 {busy === "face" ? "探测中..." : "动态人脸探测"}
@@ -1280,10 +1558,15 @@ export const PlanningView: React.FC<Props> = ({
 
       {/* Main Visual Planning Table — Authentic Shadcn Admin DataTable */}
       <Card className="bg-bg-1 border-border py-4 gap-3">
-        <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
+        <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between gap-2">
           <div>
-            <CardTitle className="text-sm text-fg">
-              《视觉编排表》Visual Planning Table ({table.rows.length} 镜头)
+            <CardTitle className="text-sm text-fg flex items-center gap-2 flex-wrap">
+              <span>《视觉编排表》Visual Planning Table ({table.rows.length} 镜头)</span>
+              {loadedSourceLabel && (
+                <Badge variant="outline" className="text-[10px] border-emerald-500/40 bg-emerald-500/10 text-emerald-300">
+                  ✓ 已载入：{loadedSourceLabel}
+                </Badge>
+              )}
             </CardTitle>
             <CardDescription className="text-xs text-fg-3">
               每行可直接修改关键词卡点、A/B-roll、动效组件、四质感、音效与 AI 空镜词

@@ -957,6 +957,23 @@ export const videolabApi = {
       })
     ),
 
+  mattePortraitAsync: (body: {
+    video_path: string;
+    quality?: "fast" | "high";
+    engine?: string;
+    provider?: "auto" | "fal_bria" | "replicate_rvm" | "custom_http" | "local";
+    start_sec?: number;
+    end_sec?: number;
+    bg_color_hex?: string;
+  }) =>
+    tryFetchJson<BackgroundJobInfo>(
+      "/api/videolab/matting/portrait-async",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+      () => {
+        throw new Error("当前为离线预览模式，透明人像抠像需连接本地后端运行");
+      }
+    ),
+
   mediaWaveform: (media_path: string, bars = 120) =>
     tryFetchJson<{ peaks: number[]; bars: number }>(
       "/api/videolab/media/waveform",
@@ -1499,6 +1516,21 @@ export const videolabApi = {
       status: "completed",
       progress: 100,
       step: "离线完成",
+    })),
+
+  listBackgroundJobs: (limit = 20) =>
+    tryFetchJson<{ jobs: BackgroundJobInfo[] }>(`/api/videolab/jobs?limit=${limit}`, undefined, () => ({
+      jobs: [],
+    })),
+
+  cancelBackgroundJob: (jobId: string) =>
+    tryFetchJson<BackgroundJobInfo>(`/api/videolab/jobs/${jobId}/cancel`, { method: "POST" }, () => ({
+      job_id: jobId,
+      kind: "offline",
+      target_id: "",
+      status: "canceled",
+      progress: 0,
+      step: "已取消",
     })),
 
   getOpsLedger: () =>

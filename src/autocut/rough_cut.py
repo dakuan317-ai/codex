@@ -182,7 +182,19 @@ def build_edl(
     )
 
 
-def apply_edl_cut(edl: EDL, work_dir: str | Path, cfg: dict[str, Any]) -> EDL:
+def _subproc_kwargs() -> dict[str, Any]:
+    kw: dict[str, Any] = {"stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return kw
+
+
+def apply_edl_cut(
+    edl: EDL,
+    work_dir: str | Path,
+    cfg: dict[str, Any],
+    on_progress: Any | None = None,
+) -> EDL:
     """Render rough-cut clean video (and optional alpha video) from EDL via ffmpeg."""
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -193,26 +205,29 @@ def apply_edl_cut(edl: EDL, work_dir: str | Path, cfg: dict[str, Any]) -> EDL:
     # Build contiguous clips preserving short pauses computed in out_start/out_end
     clip_paths: list[Path] = []
     alpha_clip_paths: list[Path] = []
-    keep_pause = float(cfg.get("rough_cut", {}).get("keep_pause_sec", 0.12))
     fade_sec = float(cfg.get("rough_cut", {}).get("audio_crossfade_ms", 15)) / 1000.0
+    fps_val = str(max(15, int(round(edl.fps or 30))))
+    sp_kw = _subproc_kwargs()
+    total_kept = len(kept)
 
     for idx, seg in enumerate(kept):
         clip = work_dir / f"cut_{idx:04d}.mp4"
         dur = max(0.05, seg.src_end - seg.src_start)
         # Add subtle audio fade-in/out at cut boundaries to prevent clicks
         af = f"afade=t=in:st=0:d={fade_sec:.3f},afade=t=out:st={max(0.0, dur - fade_sec):.3f}:d={fade_sec:.3f}"
-        # If there is a gap before this segment in out_timeline, pad end of previous or start of this
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
                 "-ss", f"{seg.src_start:.3f}", "-t", f"{dur:.3f}",
                 "-i", edl.source_video,
                 "-af", af,
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-r", fps_val, "-video_track_timescale", "90000",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "19", "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 str(clip),
             ],
             check=True,
+            **sp_kw,
         )
         clip_paths.append(clip)
 
@@ -227,11 +242,12 @@ def apply_edl_cut(edl: EDL, work_dir: str | Path, cfg: dict[str, Any]) -> EDL:
                     "-an", str(aclip),
                 ],
                 check=True,
+                **sp_kw,
             )
             alpha_clip_paths.append(aclip)
 
         # Insert brief natural pause if out_timeline has gap to next segment
-        if idx + 1 < len(kept):
+        if idx + 1 < total_kept:
             pause = kept[idx + 1].out_start - seg.out_end
             if pause > 0.03:
                 pclip = work_dir / f"pause_{idx:04d}.mp4"
@@ -245,11 +261,13 @@ def apply_edl_cut(edl: EDL, work_dir: str | Path, cfg: dict[str, Any]) -> EDL:
                         "-t", f"{pause:.3f}",
                         "-vf", f"tpad=stop_mode=clone:stop_duration={pause:.3f}",
                         "-map", "0:v:0", "-map", "1:a:0",
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac", "-b:a", "192k",
+                        "-r", fps_val, "-video_track_timescale", "90000",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "19", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                         str(pclip),
                     ],
                     check=True,
+                    **sp_kw,
                 )
                 clip_paths.append(pclip)
                 if edl.has_alpha and edl.alpha_video:
@@ -264,34 +282,61 @@ def apply_edl_cut(edl: EDL, work_dir: str | Path, cfg: dict[str, Any]) -> EDL:
                             "-an", str(apclip),
                         ],
                         check=True,
+                        **sp_kw,
                     )
                     alpha_clip_paths.append(apclip)
 
+        if on_progress is not None:
+            try:
+                on_progress(idx + 1, total_kept)
+            except Exception:
+                pass
+
+    def _quote_concat_path(p: Path) -> str:
+        s = p.resolve().as_posix().replace("'", "'\\''")
+        return f"file '{s}'"
+
     concat_list = work_dir / "concat.txt"
-    concat_list.write_text("\n".join(f"file '{p.resolve()}'" for p in clip_paths), encoding="utf-8")
+    concat_list.write_text("\n".join(_quote_concat_path(p) for p in clip_paths), encoding="utf-8")
     clean_video = work_dir / "clean_speaker.mp4"
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-v", "error",
-            "-f", "concat", "-safe", "0", "-i", str(concat_list),
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-            str(clean_video),
-        ],
-        check=True,
-    )
+    try:
+        # All clips share identical codec/fps/timescale/audio -> near-instant lossless stream-copy merge
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                "-c", "copy", "-movflags", "+faststart",
+                str(clean_video),
+            ],
+            check=True,
+            **sp_kw,
+        )
+    except Exception:
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                str(clean_video),
+            ],
+            check=True,
+            **sp_kw,
+        )
     edl.clean_video = str(clean_video)
 
     clean_audio = work_dir / "clean_audio.wav"
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-i", str(clean_video), "-vn", "-ar", "48000", "-ac", "2", str(clean_audio)],
         check=True,
+        **sp_kw,
     )
     edl.clean_audio = str(clean_audio)
 
     if alpha_clip_paths:
         aconcat = work_dir / "aconcat.txt"
-        aconcat.write_text("\n".join(f"file '{p.resolve()}'" for p in alpha_clip_paths), encoding="utf-8")
+        aconcat.write_text("\n".join(_quote_concat_path(p) for p in alpha_clip_paths), encoding="utf-8")
         clean_alpha = work_dir / "clean_speaker_alpha.webm"
         subprocess.run(
             [
@@ -301,6 +346,7 @@ def apply_edl_cut(edl: EDL, work_dir: str | Path, cfg: dict[str, Any]) -> EDL:
                 str(clean_alpha),
             ],
             check=True,
+            **sp_kw,
         )
         edl.alpha_video = str(clean_alpha)
 
