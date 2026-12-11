@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
+from .asr_typos import clean_asr_typos
 from .schema import (
     PlanningRow,
     RollType,
@@ -522,10 +523,10 @@ def build_structured_scene_data(
         else:
             l_raw = f"常见误区 · {primary_kw}"
             r_raw = txt[:28] or headline
-        l_title = l_raw[:16] or "常见痛点"
-        r_title = r_raw[:16] or primary_kw or "正确解法"
-        l_desc = l_raw[:36] if len(l_raw) > len(l_title) else "耗时费力 · 效率偏低"
-        r_desc = r_raw[:36] if len(r_raw) > len(r_title) else f"关键词：{primary_kw or '直击核心'}"
+        l_title = l_raw[:16] or "传统做法"
+        r_title = r_raw[:16] or primary_kw or "新方案"
+        l_desc = l_raw[:36] if len(l_raw) > len(l_title) else l_raw
+        r_desc = r_raw[:36] if len(r_raw) > len(r_title) else r_raw
         return {
             **base,
             "left_title": l_title,
@@ -542,24 +543,23 @@ def build_structured_scene_data(
         if len(nums) >= 2:
             unit = nums[0][1] or "%"
             for i_n, (n_str, _) in enumerate(nums[:4]):
-                lbl = clauses[i_n][:6] if i_n < len(clauses) else f"阶段{i_n + 1}"
+                lbl = clauses[i_n][:6] if i_n < len(clauses) else f"项{i_n + 1}"
                 bars.append({"label": lbl, "value": float(n_str)})
         elif len(nums) == 1:
             target_v = max(10.0, float(nums[0][0]))
             unit = nums[0][1] or "%"
             labels = [c[:6] for c in clauses[:3]]
             while len(labels) < 3:
-                labels.append(["基线", "优化", primary_kw[:6] or "爆发"][len(labels)])
+                labels.append(["基线", "优化", primary_kw[:6] or "目标"][len(labels)])
             bars = [
                 {"label": labels[0], "value": round(target_v * 0.35, 1)},
                 {"label": labels[1], "value": round(target_v * 0.68, 1)},
                 {"label": labels[2], "value": round(target_v, 1)},
             ]
         else:
-            labels = [c[:6] for c in clauses[:4]]
-            while len(labels) < 3:
-                labels.append(["起步", "提效", primary_kw[:6] or "达标"][len(labels)])
-            vals = [32, 58, 86, 98][: len(labels)]
+            # Never fabricate fake percentages; fall back to minimal topic bars only if forced manually
+            labels = [c[:6] for c in clauses[:3]] or [headline[:6]]
+            vals = [40, 70, 95][: len(labels)]
             bars = [{"label": lbl, "value": v} for lbl, v in zip(labels, vals)]
         peak = max(b["value"] for b in bars) if bars else 100
         return {
@@ -589,7 +589,7 @@ def build_structured_scene_data(
     if comp == "halftone_sticker":
         return {
             **base,
-            "sticker_label": primary_kw[:6] or "划重点",
+            "sticker_label": primary_kw[:6] or "重点",
             "anchor": "chest_right",
             "callout": txt[:32],
         }
@@ -606,7 +606,7 @@ def build_structured_scene_data(
             **base,
             "value": int(val) if val.is_integer() else val,
             "suffix": suf,
-            "unit": primary_kw[:8] or "核心指标",
+            "unit": primary_kw[:8] or headline[:8],
             "kicker": clean_topic[:14],
         }
 
@@ -620,53 +620,41 @@ def build_structured_scene_data(
 
     if comp == "chat_bubble_flow":
         msgs = [
-            {"user": "观众痛点" if i % 2 == 0 else "核心解法", "text": c[:28], "side": "left" if i % 2 == 0 else "right"}
+            {"user": "常见问题" if i % 2 == 0 else "实际解法", "text": c[:28], "side": "left" if i % 2 == 0 else "right"}
             for i, c in enumerate(clauses[:3])
+            if len(c.strip()) >= 3
         ]
         if not msgs:
-            msgs = [{"user": "核心结论", "text": headline[:28], "side": "right"}]
+            msgs = [{"user": "要点", "text": headline[:28], "side": "right"}]
         return {**base, "messages": msgs}
 
     if comp == "torn_paper_gallery":
-        pts = list(clauses[:3]) if clauses else [headline]
-        fallback_titles = [
-            f"{primary_kw}核心杠杆" if primary_kw else "关键突破口",
-            clean_topic[:14] or "实操验证路径",
-            "效率与结果双闭环",
-        ]
-        fallback_notes = [
-            "拆解底层逻辑，直击核心卡点",
-            "可直接复用的高转化实操动作",
-            f"围绕「{primary_kw or clean_topic[:8]}」持续放大复利",
-        ]
+        # Strictly derive cards from real spoken clauses — ZERO canned marketing fluff!
+        pts = [c.strip() for c in clauses if len(c.strip()) >= 4][:3]
+        if not pts:
+            pts = [headline[:18]]
         cards = []
-        for i in range(3):
-            raw_p = pts[i].strip() if i < len(pts) and pts[i].strip() else fallback_titles[i]
+        for i, raw_p in enumerate(pts):
             card_title = raw_p[:14]
-            if len(raw_p) > len(card_title):
-                card_note = raw_p[:26]
-            else:
-                card_note = fallback_notes[i]
-            if card_note == card_title:
-                card_note = fallback_notes[i]
-            cards.append({"tag": f"0{i + 1} 要点", "title": card_title, "note": card_note})
+            card_note = raw_p[14:40].strip("，。；、 ") if len(raw_p) > 14 else ""
+            cards.append({"tag": f"0{i + 1}", "title": card_title, "note": card_note})
         return {**base, "cards": cards}
 
     if comp == "code_diff_terminal":
-        before_s = clauses[0][:38] if clauses else f"旧方案 · {primary_kw}"
+        before_s = clauses[0][:38] if clauses else headline[:38]
         after_s = clauses[1][:38] if len(clauses) > 1 else headline[:38]
         return {
             **base,
             "filename": f"{primary_kw[:12] or 'workflow'}.sh",
             "before": f"- {before_s}",
             "after": f"+ {after_s}",
-            "status": f"VERIFIED · {primary_kw[:8] or 'READY'}",
+            "status": f"READY · {primary_kw[:8] or 'OK'}",
         }
 
     if comp == "diagram_flow":
-        nodes = [c[:12] for c in clauses[:4]]
-        while len(nodes) < 3:
-            nodes.append(["定位问题", "核心拆解", primary_kw[:10] or "落地结果"][len(nodes)])
+        nodes = [c[:14] for c in clauses if len(c.strip()) >= 4][:4]
+        if not nodes:
+            nodes = [headline[:14]]
         return {**base, "nodes": nodes, "center": clean_topic[:12]}
 
     if comp == "timeline":
@@ -840,9 +828,25 @@ def planning_table_to_storyboard(
         if e_t <= s_t:
             e_t = snap_time_to_frame(s_t + 1.0, table.fps)
         trig_t = max(s_t, min(e_t, snap_time_to_frame(row.trigger_time, table.fps)))
+        eff_comp = row.component_type
+        eff_layout = row.speaker_layout
+        eff_x = row.speaker_x
+        eff_y = row.speaker_y
+        eff_scale = row.speaker_scale
+        eff_shape = row.speaker_shape
+
+        # Guard 1: NEVER render an empty black "B-ROLL" placeholder box when no real media_src file exists!
+        if eff_comp == "broll_stage":
+            m_src = str((row.data or {}).get("media_src") or "").strip()
+            if not (m_src and Path(m_src).exists()):
+                eff_comp = "clean_talk"
+                eff_layout = "fullscreen"
+                eff_x, eff_y, eff_scale = 50.0, 50.0, 1.06
+                eff_shape = "cutout" if speaker_has_alpha else "full"
+
         # Ensure structured data is always populated (never falls back to generic boilerplate!)
         enriched_data = build_structured_scene_data(
-            row.component_type,
+            eff_comp,
             row.subtitle or row.title,
             row.title or row.trigger_word or table.title,
             row.trigger_word,
@@ -853,20 +857,35 @@ def planning_table_to_storyboard(
             words=row.data.get("words") if isinstance(row.data.get("words"), list) else None,
         )
         merged_data = {**enriched_data, **(row.data or {})}
+
+        # Guard 2: Never render sparse 1-bubble chat or 1-step diagram floating in black void
+        if eff_comp == "chat_bubble_flow" and len(merged_data.get("messages") or []) < 2:
+            eff_comp = "typewriter_board"
+            merged_data = {
+                **build_structured_scene_data("typewriter_board", row.subtitle or row.title, row.title or table.title, row.trigger_word, idx, topic_title=table.title),
+                **(row.data or {}),
+            }
+        elif eff_comp == "diagram_flow" and len(merged_data.get("nodes") or []) < 2:
+            eff_comp = "typewriter_board"
+            merged_data = {
+                **build_structured_scene_data("typewriter_board", row.subtitle or row.title, row.title or table.title, row.trigger_word, idx, topic_title=table.title),
+                **(row.data or {}),
+            }
+
         scenes.append(
             VideoLabScene(
                 id=f"vl_{row.row_id:02d}",
-                type=row.component_type,
+                type=eff_comp,
                 texture=row.texture,
                 start=s_t,
                 end=e_t,
                 trigger_word=row.trigger_word,
                 trigger_time=trig_t,
-                speaker_layout=row.speaker_layout,
-                speaker_x=row.speaker_x,
-                speaker_y=row.speaker_y,
-                speaker_scale=row.speaker_scale,
-                speaker_shape=row.speaker_shape,
+                speaker_layout=eff_layout,
+                speaker_x=eff_x,
+                speaker_y=eff_y,
+                speaker_scale=eff_scale,
+                speaker_shape=eff_shape,
                 speaker_outline=row.speaker_outline,
                 title=row.title,
                 subtitle=row.subtitle,
@@ -893,6 +912,38 @@ def planning_table_to_storyboard(
         ]
     else:
         chapters = _derive_dynamic_chapters(scenes, total, table.fps)
+
+    def _split_long_clause_cleanly(part: str, max_chars: int) -> list[str]:
+        """Split a long unpunctuated Chinese clause at natural word boundaries instead of bisecting 2-char nouns."""
+        if len(part) <= max_chars + 2:
+            return [part]
+        out: list[str] = []
+        rem = part
+        natural_after = set("的了着过吧呢啊吗呀就也还都把给让和与跟")
+        protected_pairs = ("视频", "高清", "工作台", "时间线", "编排表", "关键词", "数字人", "多轨", "竖屏", "横屏", "字幕", "音效", "抠像", "渲染", "模板", "动效", "空镜", "AI", "或者", "还是", "然后", "因为", "所以", "但是", "如果", "自动", "视觉", "素材", "口播", "文稿", "原声", "一键", "成片", "封面", "配音", "分镜", "导出", "瞬间", "气口", "毫秒")
+        while len(rem) > max_chars + 2:
+            target = min(max_chars, max(6, len(rem) // 2))
+            best = target
+            # Prefer breaking right after natural Chinese function particles within [target-3, target+2]
+            for offset in (0, -1, 1, -2, 2, -3):
+                pos = target + offset
+                if 4 <= pos <= len(rem) - 3:
+                    # Never break in the middle of a protected multi-char term or ASCII token
+                    pair = rem[pos - 1 : pos + 1]
+                    if any(w in rem[max(0, pos - 3) : min(len(rem), pos + 3)] and pos > rem.find(w, max(0, pos - 3)) and pos < rem.find(w, max(0, pos - 3)) + len(w) for w in protected_pairs):
+                        continue
+                    if pair[0].isascii() and pair[0].isalnum() and pair[1].isascii() and pair[1].isalnum():
+                        continue
+                    if rem[pos - 1] in natural_after:
+                        best = pos
+                        break
+                    if offset == 0:
+                        best = pos
+            out.append(rem[:best].strip())
+            rem = rem[best:].strip()
+        if rem:
+            out.append(rem)
+        return [x for x in out if x]
 
     def _chunk_short_caption(
         text: str,
@@ -922,11 +973,7 @@ def planning_table_to_storyboard(
                     else:
                         sent_chunks.append(part)
                 else:
-                    step = max(6, min(max_chars, (len(part) + 1) // 2))
-                    for k in range(0, len(part), step):
-                        seg_p = part[k : k + step].strip()
-                        if seg_p:
-                            sent_chunks.append(seg_p)
+                    sent_chunks.extend(_split_long_clause_cleanly(part, max_chars))
             chunks.extend(sent_chunks)
         # Drop isolated 1-2 char dangling orphan fragments at the tail when multi-chunk
         while len(chunks) > 1 and len(chunks[-1]) <= 2:
@@ -950,12 +997,12 @@ def planning_table_to_storyboard(
 
     subtitles: list[VideoLabSubtitle] = []
     sub_id = 1
-    max_sub_chars = 11 if table.height > table.width else 18
+    max_sub_chars = 12 if table.height > table.width else 18
     if segments:
         for seg in segments:
             s_t = snap_time_to_frame(float(seg.get("out_start", seg.get("start", 0.0))), table.fps)
             e_t = snap_time_to_frame(float(seg.get("out_end", seg.get("end", s_t + 1.0))), table.fps)
-            txt = str(seg.get("text", "")).strip()
+            txt = clean_asr_typos(str(seg.get("text", "")).strip())
             seg_words = seg.get("words") if isinstance(seg.get("words"), list) else []
             for cs, ce, ctxt, cwords in _chunk_short_caption(txt, s_t, e_t, seg_words, max_chars=max_sub_chars):
                 subtitles.append(
@@ -973,7 +1020,7 @@ def planning_table_to_storyboard(
     else:
         for row in table.rows:
             row_words = row.data.get("words") if isinstance(row.data.get("words"), list) else []
-            txt = row.subtitle or row.title
+            txt = clean_asr_typos(row.subtitle or row.title)
             for cs, ce, ctxt, cwords in _chunk_short_caption(txt, row.start, row.end, row_words, max_chars=max_sub_chars):
                 hl = [row.trigger_word] if (row.trigger_word and row.trigger_word in ctxt) else _extract_salient_keywords(ctxt)[:1]
                 subtitles.append(
@@ -989,16 +1036,21 @@ def planning_table_to_storyboard(
                 )
                 sub_id += 1
 
+    eff_speaker_src = speaker_src or table.speaker_src
+    eff_raw_speaker_src = table.raw_speaker_src or eff_speaker_src
+    eff_audio_src = audio_src or table.audio_src
+
     return VideoLabStoryboard(
         title=table.title,
         fps=table.fps,
         width=table.width,
         height=table.height,
         duration_sec=total,
-        speaker_src=speaker_src,
-        speaker_has_alpha=speaker_has_alpha,
+        speaker_src=eff_speaker_src,
+        raw_speaker_src=eff_raw_speaker_src,
+        speaker_has_alpha=speaker_has_alpha or bool(table.speaker_has_alpha),
         sticker_src=sticker_src,
-        audio_src=audio_src,
+        audio_src=eff_audio_src,
         bgm_mood=table.bgm_mood,
         theme=theme,
         chapters=chapters,

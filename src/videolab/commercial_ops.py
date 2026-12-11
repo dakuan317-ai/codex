@@ -485,7 +485,9 @@ def inspect_workspace_storage(workspace_dir: str | Path) -> dict[str, Any]:
     breakdown: dict[str, dict[str, Any]] = {}
     total_bytes = 0
     total_files = 0
-    for name in (*_CLEANABLE_SUBDIRS, "projects", "script_drafts", "voice_outputs", "avatar_outputs"):
+    # bgm_library / user_assets are read-only here: they are the user's permanently accumulated
+    # libraries and are intentionally NEVER part of _CLEANABLE_SUBDIRS.
+    for name in (*_CLEANABLE_SUBDIRS, "projects", "script_drafts", "voice_outputs", "avatar_outputs", "bgm_library", "user_assets"):
         sub = ws / name
         b = 0
         cnt = 0

@@ -170,6 +170,13 @@ export interface VisualPlanningTable {
   director_plan_summary?: string;
   chapters?: string[];
   user_assets?: UserMediaAsset[];
+  /** v1.2.1: media + mix persisted on the table so tab switches never lose voice/speaker */
+  speaker_src?: string;
+  raw_speaker_src?: string;
+  audio_src?: string;
+  bgm_path?: string;
+  bgm_volume?: number;
+  sfx_volume?: number;
   rows: PlanningRow[];
 }
 

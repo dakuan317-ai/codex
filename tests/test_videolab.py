@@ -1757,7 +1757,8 @@ def test_permanent_regression_gates_20_components_routes_and_av_qa(tmp_path: Pat
             assert all("user" in m and "text" in m and "side" in m for m in msgs)
         elif comp == "torn_paper_gallery":
             cards = data.get("cards") or []
-            assert len(cards) == 3
+            # v1.2.1: cards come ONLY from real spoken clauses (no canned filler) -> 2 clauses = 2 cards
+            assert 2 <= len(cards) <= 3
             assert all({"tag", "title", "note"} <= set(c.keys()) for c in cards)
             assert all(c["title"] != c["note"] for c in cards), f"Duplicate card copy: {cards}"
         elif comp == "timeline":
@@ -1771,7 +1772,7 @@ def test_permanent_regression_gates_20_components_routes_and_av_qa(tmp_path: Pat
         elif comp == "code_diff_terminal":
             assert {"filename", "before", "after", "status"} <= set(data.keys())
         elif comp == "diagram_flow":
-            assert len(data.get("nodes") or []) >= 3 and data.get("center")
+            assert len(data.get("nodes") or []) >= 2 and data.get("center")  # real clauses only, no filler
         elif comp == "checklist":
             assert len(data.get("items") or []) >= 2
         elif comp == "broll_stage":
@@ -2232,12 +2233,142 @@ def test_v12_ai_director_user_assets_preflight_and_bidirectional_nle(tmp_path: P
     assert r_nle.json()["preflight"]["passed"] is True
 
 
+def test_v121_audio_mix_bgm_library_typos_and_no_empty_broll(tmp_path: Path, monkeypatch):
+    import wave
 
+    import numpy as np
 
+    import videolab.ai_pipeline as aip
 
+    class sf:  # minimal stdlib WAV helper (no soundfile dependency)
+        @staticmethod
+        def write(path, data, rate):
+            pcm = (np.clip(np.asarray(data, dtype="float64"), -1, 1) * 32767).astype("<i2")
+            with wave.open(str(path), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(pcm.tobytes())
 
+        @staticmethod
+        def read(path):
+            tmp = Path(str(path) + ".s16.wav")
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(path), "-c:a", "pcm_s16le", str(tmp)], check=True)
+            with wave.open(str(tmp), "rb") as w:
+                ch = w.getnchannels()
+                rate = w.getframerate()
+                raw = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").astype("float64") / 32767.0
+            tmp.unlink(missing_ok=True)
+            return (raw.reshape(-1, ch) if ch > 1 else raw), rate
 
+    import videolab.server as srv
+    from videolab.commercial_ops import _CLEANABLE_SUBDIRS, inspect_workspace_storage
+    from videolab.director_pro import planning_table_to_storyboard
 
+    ws = tmp_path / "v121_ws"
+    ws.mkdir()
 
+    # 1. SFX bank is peak-normalized (crisp, audible), BGM can be fully switched off
+    voice = tmp_path / "voice.wav"
+    sr = 48000
+    t = np.arange(int(sr * 4.0)) / sr
+    sf.write(voice, (0.3 * np.sin(2 * np.pi * 220 * t) * (1 + 0.5 * np.sin(2 * np.pi * 3 * t))).astype("float32"), sr)
+    bgm = tmp_path / "bgm.wav"
+    sf.write(bgm, (0.5 * np.sin(2 * np.pi * 1000 * t)).astype("float32"), sr)
 
+    bank = generate_pro_sfx_bank(tmp_path / "bank")
+    for k, path in list(bank.items())[:6]:
+        data, _ = sf.read(path)
+        assert np.max(np.abs(data)) > 0.5, f"SFX {k} too quiet"
 
+    def _band_energy(wav: Path, lo: float, hi: float) -> float:
+        d, r = sf.read(wav)
+        if d.ndim > 1:
+            d = d.mean(axis=1)
+        spec = np.abs(np.fft.rfft(d)) ** 2
+        freqs = np.fft.rfftfreq(len(d), 1.0 / r)
+        return float(spec[(freqs >= lo) & (freqs < hi)].sum())
+
+    out_off = mix_events_audio(4.0, tmp_path / "mix_off.wav", tmp_path / "w_off", [], voice_path=voice, bgm_path=bgm, bgm_volume=0.0)
+    out_on = mix_events_audio(4.0, tmp_path / "mix_on.wav", tmp_path / "w_on", [], voice_path=voice, bgm_path=bgm, bgm_volume=0.2)
+    e_off = _band_energy(out_off, 990, 1010)
+    e_on = _band_energy(out_on, 990, 1010)
+    assert e_on > e_off * 5, "BGM toggle had no effect"
+    assert _band_energy(out_off, 200, 240) > e_off * 10, "voice must dominate when BGM is off"
+
+    # 2. Empty broll_stage (no media on disk) downgrades to clean_talk; no boilerplate; no 2-char word split
+    tbl = VisualPlanningTable(
+        title="v121",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=6.0,
+        speaker_src="/tmp/does_not_matter.mp4",
+        audio_src="/tmp/voice_does_not_matter.wav",
+        rows=[
+            PlanningRow(
+                row_id=1, start=0.0, end=3.0, trigger_word="时间线", trigger_time=1.0,
+                component_type="broll_stage", title="时间线", subtitle="看完这条视频自动剪辑的工作台到底有多强",
+                data={"media_src": str(tmp_path / "missing.png")},
+            ),
+            PlanningRow(
+                row_id=2, start=3.0, end=6.0, trigger_word="编排表", trigger_time=4.0,
+                component_type="clean_talk", title="编排表", subtitle="一键生成高清编排表",
+            ),
+        ],
+    )
+    sb = planning_table_to_storyboard(tbl, workspace_dir=ws)
+    assert sb.scenes[0].type != "broll_stage"
+    assert sb.audio_src == "/tmp/voice_does_not_matter.wav"
+    dumped = json.dumps(sb.model_dump(), ensure_ascii=False)
+    for fluff in ("拆解底层逻辑", "可直接复用的高转化实操动作", "效率与结果双闭环"):
+        assert fluff not in dumped
+    for sub in sb.subtitles:
+        assert not sub.zh.endswith("视") and not sub.zh.startswith("频"), sub.zh
+
+    # 2b. Captions compiled from RAW ASR segments are typo-cleaned and never split 或者 / 2-char terms
+    seg_sb = planning_table_to_storyboard(
+        tbl,
+        segments=[{"id": 1, "out_start": 0.0, "out_end": 6.0, "text": "你只要丢一段文稿或者原声口播进去，它先自动切掉废话漆口，在按你吐字的好秒瞬间排好表"}],
+        workspace_dir=ws,
+    )
+    caps = [x.zh for x in seg_sb.subtitles]
+    joined_caps = "".join(caps)
+    assert "漆口" not in joined_caps and "好秒" not in joined_caps and "毫秒" in joined_caps, caps
+    assert not any(c.endswith("或") for c in caps) and not any(c.startswith("者") for c in caps), caps
+
+    # 3. AI 全文导演策划 offline path auto-fixes ASR homophone typos
+    monkeypatch.setattr(aip, "call_text_llm_json", lambda *a, **k: (None, {"provider": "none", "used": False}))
+    typo_tbl = VisualPlanningTable(
+        title="错别字",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=3.0,
+        rows=[
+            PlanningRow(
+                row_id=1, start=0.0, end=3.0, trigger_word="多鬼", trigger_time=1.0,
+                component_type="clean_talk", title="多鬼时间线",
+                subtitle="去掉废话漆口，好秒级卡点，导入多鬼时间线，导出9比16输品",
+            )
+        ],
+    )
+    fixed_tbl, _ = aip.ai_full_director_plan(table=typo_tbl, segments=None, auto_fetch_broll=False, workspace_dir=ws)
+    sub = fixed_tbl.rows[0].subtitle
+    for bad in ("漆口", "好秒", "多鬼", "输品"):
+        assert bad not in sub, sub
+    assert "气口" in sub and "毫秒" in sub and "多轨" in sub
+
+    # 4. Persistent BGM library: upload -> list -> delete; never part of cleanable dirs
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    client = TestClient(app)
+    r_up = client.post("/api/videolab/bgm/upload", files={"file": ("my_song.wav", bgm.read_bytes(), "audio/wav")})
+    assert r_up.status_code == 200
+    bgm_id = r_up.json()["id"]
+    lst = client.get("/api/videolab/bgm/list").json()["custom_bgm"]
+    assert any(b["id"] == bgm_id for b in lst)
+    assert "bgm_library" not in _CLEANABLE_SUBDIRS and "user_assets" not in _CLEANABLE_SUBDIRS
+    assert inspect_workspace_storage(ws)["breakdown"]["bgm_library"]["files"] == 1
+    assert client.delete("/api/videolab/bgm/..%2Fsecret").status_code in (400, 404)
+    assert client.delete(f"/api/videolab/bgm/{bgm_id}").status_code == 200
+    assert client.get("/api/videolab/bgm/list").json()["custom_bgm"] == []

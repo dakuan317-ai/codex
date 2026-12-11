@@ -260,6 +260,9 @@ def ingest_video_to_planning_table(
     table.bgm_mood = bgm_mood
     table.face_box = face_box
     table.speaker_has_alpha = speaker_has_alpha
+    table.speaker_src = alpha_video or clean_video
+    table.raw_speaker_src = clean_video
+    table.audio_src = clean_audio
 
     if use_llm:
         from .ai_pipeline import ai_director_and_auto_broll

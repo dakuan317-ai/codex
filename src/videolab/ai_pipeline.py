@@ -454,7 +454,8 @@ def _apply_viral_cinematography_pass(
                 r.sfx = "keyboard"
         elif comp == "broll_stage":
             if chosen_cam not in ("circle_br", "cutout_corner", "hidden"):
-                chosen_cam = "cutout_corner" if has_alpha else ("circle_br" if idx % 2 == 0 else "hidden")
+                # Keep the speaker on screen (lip-sync + no dead empty half) unless the AI explicitly chose hidden
+                chosen_cam = "cutout_corner" if has_alpha else "circle_br"
             if r.row_id not in llm_sfx:
                 r.sfx = "whoosh"
         elif comp in ("vs_split", "chart_reveal", "stat_counter", "diagram_flow", "checklist", "code_diff_terminal"):
@@ -570,7 +571,9 @@ def analyze_user_media_asset(
 
     default_style = "tilt_3d" if is_image else "tech_window"
     stem_clean = re.sub(r"[_\-]+", " ", src.stem).strip()[:24] or "专属实拍素材"
-    label = stem_clean[:12]
+    # Without vision, never burn raw camera/screenshot filenames (e.g. "IMG 2034", "ui 01 planni") into the badge
+    has_cjk_name = bool(re.search(r"[\u4e00-\u9fff]", stem_clean))
+    label = stem_clean[:12] if has_cjk_name else ("界面实录" if is_image else "实操录屏")
     summary = f"{'界面截图' if is_image else f'屏幕录制/实拍视频({duration_sec:.1f}s)'}：{stem_clean}"
     suggested_style = default_style
     keywords: list[str] = [stem_clean]
@@ -592,8 +595,8 @@ def analyze_user_media_asset(
         vision_trace = vtrace
         if parsed:
             vision_used = True
-            if parsed.get("label"):
-                label = str(parsed["label"]).strip()[:14]
+            if parsed.get("label") or parsed.get("badge_text"):
+                label = str(parsed.get("label") or parsed.get("badge_text")).strip()[:14]
             if parsed.get("summary"):
                 summary = str(parsed["summary"]).strip()[:90]
             st = str(parsed.get("suggested_style") or "").strip()
@@ -835,11 +838,12 @@ def ai_full_director_plan(
             "5. 专属素材自动落位 + 炫酷包装：用户上传的录屏/截图必须精准放到讲到该功能的镜头，设 component_type='broll_stage'、填入对应 user_asset_id，并根据画面特点选最炫酷的 display_style（tech_window 科技窗推镜 / tilt_3d 3D斜角悬浮扫光 / spotlight_zoom 局部聚光灯放大 / gallery_cards 杂志拼贴 / fullscreen）！\n"
             "6. 人物机位：有抠像时优先用 cutout_hero / cutout_corner（无黑框融入画面）；放录屏/卡片时用 cutout_corner / circle_br / hidden；绝不用 50/50 死分屏！\n"
             "7. 真实章节：输出 3–5 个贴合本片真实结构的中文短章节名（每名 2–5 字）。\n"
+            "8. 顺手精校 ASR 错别字：口播稿可能含同音错别字（如 漆口→气口、好秒→毫秒、多鬼→多轨、输品/横品→竖屏/横屏、单粘成→单帧成片、啥等→傻等、脚板→脚本、字坐在人后面→字放在人后面）。请为每个镜头输出 corrected_subtitle（仅修正错别字与标点，绝不删改原意或增减话术，保证与原口型和时间戳严格同步）！\n"
             f"{asset_block}{instr_block}\n\n"
             "完整口播逐句稿：\n" + seg_text_block + "\n\n"
             "严格返回 JSON：\n"
             '{"title": "全片主标题(8-14字)", "director_plan_summary": "60-120字全片导演策划摘要（说明叙事结构、呼吸感比例、用户素材落位安排）", "chapters": ["痛点钩子", "核心方案", "实拍演示", "总结关注"], '
-            '"scenes": [{"seg_ids": [1], "narrative_role": "黄金钩子", "director_note": "15-30字导演意图说明", "title": "完整网感标题", "trigger_word": "2-4字重音词", "component_type": "behind_head", "speaker_preset": "cutout_hero", "sfx": "whoosh", "transition_in": "zoom_punch", "backdrop_word": "AI有多牛", "user_asset_id": "", "display_style": "tech_window", "broll_query": "2-4 english words"}]}'
+            '"scenes": [{"seg_ids": [1], "narrative_role": "黄金钩子", "director_note": "15-30字导演意图说明", "title": "完整网感标题", "corrected_subtitle": "纠偏错别字后的完整口播字幕", "trigger_word": "2-4字重音词", "component_type": "behind_head", "speaker_preset": "cutout_hero", "sfx": "whoosh", "transition_in": "zoom_punch", "backdrop_word": "AI有多牛", "user_asset_id": "", "display_style": "tech_window", "broll_query": "2-4 english words"}]}'
         )
         parsed, llm_trace = call_text_llm_json("Stage 2 AI全文通读导演策划", prompt, cfg)
         trace.update(llm_trace)
@@ -851,6 +855,11 @@ def ai_full_director_plan(
             if isinstance(parsed.get("chapters"), list) and len(parsed["chapters"]) >= 2:
                 table.chapters = [str(c).strip()[:10] for c in parsed["chapters"] if str(c).strip()][:5]
             llm_scenes = parsed["scenes"]
+
+    def _clean_asr_typos(raw_s: str) -> str:
+        from .asr_typos import clean_asr_typos
+
+        return clean_asr_typos(raw_s)
 
     llm_presets: dict[int, str] = {}
     llm_sfx: dict[int, str] = {}
@@ -882,12 +891,18 @@ def ai_full_director_plan(
             row_idx += 1
             s_t = picked[0]["start"] if not new_rows else new_rows[-1].end
             e_t = max(s_t + 0.5, picked[-1]["end"])
-            full_txt = "。".join(p["text"].rstrip("。！？!? ") for p in picked) + "。"
+            raw_joined = "。".join(p["text"].rstrip("。！？!? ") for p in picked) + "。"
+            ai_sub = str(sc.get("corrected_subtitle") or sc.get("subtitle") or "").strip()
+            # Accept AI's corrected_subtitle if length stays close to spoken transcript (prevents hallucinated rewrites)
+            if ai_sub and (0.65 * len(raw_joined) <= len(ai_sub) <= 1.35 * len(raw_joined)):
+                full_txt = _clean_asr_typos(ai_sub)
+            else:
+                full_txt = _clean_asr_typos(raw_joined)
             win_words: list[dict[str, Any]] = []
             for p in picked:
                 win_words.extend(p.get("words") or [])
 
-            ai_tw = str(sc.get("trigger_word") or "").strip()
+            ai_tw = _clean_asr_typos(str(sc.get("trigger_word") or "").strip())
             fallback_tw, trig_time, snapped = find_keyword_beat(full_txt, s_t, e_t, win_words, fps=fps)
             trig_word = ai_tw if (2 <= len(ai_tw) <= 8 and ai_tw in full_txt) else (ai_tw if 2 <= len(ai_tw) <= 6 else fallback_tw)
             if trig_word != fallback_tw and win_words:
@@ -897,7 +912,7 @@ def ai_full_director_plan(
             if comp not in _VALID_AI_COMPONENTS:
                 comp = "clean_talk"
 
-            title = str(sc.get("title") or full_txt[:12]).strip()[:20]
+            title = _clean_asr_typos(str(sc.get("title") or full_txt[:12]).strip())[:20]
             role = str(sc.get("narrative_role") or "").strip()[:14]
             note = str(sc.get("director_note") or "").strip()[:70]
             trans = str(sc.get("transition_in") or "cut").strip()
@@ -999,6 +1014,11 @@ def ai_full_director_plan(
         if new_rows:
             table.rows = new_rows
             table.duration_sec = max(table.duration_sec, new_rows[-1].end)
+    else:
+        for r in table.rows:
+            r.subtitle = _clean_asr_typos(r.subtitle)
+            r.title = _clean_asr_typos(r.title)
+            r.trigger_word = _clean_asr_typos(r.trigger_word)
 
     # Heuristic placement for any uploaded user assets not yet placed (so even offline/fallback places them!)
     if assets_list:
@@ -1020,6 +1040,34 @@ def ai_full_director_plan(
                 r.data["caption"] = r.title
                 if not r.director_note:
                     r.director_note = f"自动匹配你的专属素材「{matched_ua.get('label') or matched_ua.get('filename')}」并以 {r.data['display_style']} 动效呈现"
+
+        # Uploaded assets the heuristic could not match (e.g. no vision key + generic filename) are still
+        # placed: spread them evenly over middle beats so the user's recordings/screenshots are never dropped.
+        leftover = [ua for ua in assets_list if str(ua.get("asset_id")) not in used_asset_ids]
+        free_rows = [
+            r for i, r in enumerate(table.rows)
+            if 0 < i < len(table.rows) - 1 and not r.data.get("user_asset_id") and r.component_type not in ("behind_head", "outro_cta")
+        ]
+        if leftover and not free_rows:
+            free_rows = [r for r in table.rows[1:] if not r.data.get("user_asset_id") and r.component_type != "outro_cta"]
+        if leftover and free_rows:
+            step = max(1, len(free_rows) // len(leftover))
+            for k, ua in enumerate(leftover):
+                pos = min(len(free_rows) - 1, k * step + step // 2)
+                r = free_rows[pos]
+                if r.data.get("user_asset_id"):
+                    continue
+                aid = str(ua["asset_id"])
+                used_asset_ids.add(aid)
+                r.component_type = "broll_stage"
+                r.data["user_asset_id"] = aid
+                r.data["media_src"] = str(ua.get("path") or ua.get("file_path") or "")
+                r.data["media_duration_sec"] = float(ua.get("duration_sec") or 4.0)
+                r.data["badge_text"] = str(ua.get("badge_text") or ua.get("label") or "LIVE DEMO")[:16]
+                r.data["display_style"] = str(ua.get("recommended_style") or ua.get("suggested_style") or "tech_window")
+                r.data["caption"] = r.title
+                if not r.director_note:
+                    r.director_note = f"按顺序落位你的专属素材「{ua.get('label') or ua.get('filename')}」并以 {r.data['display_style']} 动效呈现"
 
     # Apply deterministic viral cinematography guardrails (kills 50/50 split, enforces breathing rhythm & frameless alpha!)
     cam_stats = _apply_viral_cinematography_pass(table, llm_presets=llm_presets, llm_sfx=llm_sfx)

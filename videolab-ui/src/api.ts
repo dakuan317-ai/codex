@@ -1448,6 +1448,8 @@ export const videolabApi = {
     sticker_src?: string;
     audio_src?: string;
     bgm_path?: string;
+    bgm_volume?: number;
+    sfx_volume?: number;
     auto_enhance_voice?: boolean;
     quality_preset?: "preview" | "commercial";
     run_visual_qa?: boolean;
@@ -1467,6 +1469,8 @@ export const videolabApi = {
     sticker_src?: string;
     audio_src?: string;
     bgm_path?: string;
+    bgm_volume?: number;
+    sfx_volume?: number;
     auto_enhance_voice?: boolean;
     quality_preset?: "preview" | "commercial";
     run_visual_qa?: boolean;
@@ -1519,6 +1523,15 @@ export const videolabApi = {
       custom_bgm: [],
       procedural_bgm: [],
     })),
+
+  deleteBgmTrack: async (bgmId: string) => {
+    const res = await fetch(`/api/videolab/bgm/${encodeURIComponent(bgmId)}`, { method: "DELETE" });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => res.statusText);
+      throw new Error(txt || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as { deleted: boolean; id: string; name: string };
+  },
 
   uploadBgmTrack: async (file: File) => {
     const fd = new FormData();

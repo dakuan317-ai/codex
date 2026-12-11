@@ -75,7 +75,11 @@ def generate_pro_sfx_bank(sfx_dir: str | Path) -> dict[str, Path]:
 
     def save(name: str, sig: np.ndarray, sig_r: np.ndarray | None = None) -> None:
         p = sfx_dir / f"{name}.wav"
-        _write_wav_stereo(p, sig, sig_r, sr)
+        l_arr = np.asarray(sig, dtype=np.float32)
+        r_arr = l_arr if sig_r is None else np.asarray(sig_r, dtype=np.float32)
+        peak = max(float(np.max(np.abs(l_arr))), float(np.max(np.abs(r_arr))), 1e-4)
+        gain = 0.85 / peak
+        _write_wav_stereo(p, l_arr * gain, r_arr * gain, sr)
         out[name] = p
 
     # 1. pop
@@ -335,8 +339,8 @@ def mix_events_audio(
     voice_path: str | Path | None = None,
     bgm_path: str | Path | None = None,
     bgm_mood: str = "",
-    bgm_volume: float = 0.16,
-    sfx_volume: float = 0.65,
+    bgm_volume: float = 0.06,
+    sfx_volume: float = 0.90,
 ) -> Path:
     """Mix optional voice + keyword-millisecond SFX events + optional sidechain-ducked BGM (file or procedural mood)."""
     out_wav = Path(out_wav).resolve()
@@ -347,14 +351,16 @@ def mix_events_audio(
     sfx_bank = generate_pro_sfx_bank(work_dir / "sfx_bank")
     valid_events = [(max(0.0, float(t)), k) for t, k in sfx_events if k in sfx_bank and 0.0 <= t <= duration_sec][:40]
 
+    bgm_vol = max(0.0, min(0.35, float(bgm_volume)))
     resolved_bgm: Path | None = None
-    if bgm_path and Path(bgm_path).exists():
-        resolved_bgm = Path(bgm_path)
-    elif bgm_mood and any(b["id"] == bgm_mood for b in BGM_CATALOG):
-        resolved_bgm = generate_procedural_bgm(bgm_mood, work_dir / f"bgm_{bgm_mood}.wav", duration_sec=max(8.0, duration_sec + 1.0))
+    if bgm_vol > 0.001:
+        if bgm_path and Path(bgm_path).exists():
+            resolved_bgm = Path(bgm_path)
+        elif bgm_mood and any(b["id"] == bgm_mood for b in BGM_CATALOG):
+            resolved_bgm = generate_procedural_bgm(bgm_mood, work_dir / f"bgm_{bgm_mood}.wav", duration_sec=max(8.0, duration_sec + 1.0))
 
     has_voice = bool(voice_path and Path(voice_path).exists())
-    has_bgm = resolved_bgm is not None
+    has_bgm = resolved_bgm is not None and bgm_vol > 0.001
 
     inputs: list[str] = []
     filter_parts: list[str] = []
@@ -383,15 +389,20 @@ def mix_events_audio(
             f"afade=t=out:st={fade_out_st:.2f}:d={fade_out_d:.2f}"
         )
         if has_voice:
+            # Broadcast vocal pocket: cut muddy sub-120Hz rumble & carve gentle 1.8kHz vocal space + tight sidechain ducking
             filter_parts.append(
-                f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,{bgm_fade},volume={bgm_volume:.3f}[bgm_raw];"
+                f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,{bgm_fade},"
+                f"highpass=f=120,equalizer=f=1800:t=q:w=1.2:g=-4,volume={bgm_vol:.3f}[bgm_raw];"
                 f"[voice]asplit=2[v_main][v_sc];"
-                f"[bgm_raw][v_sc]sidechaincompress=threshold=0.02:ratio=6:attack=25:release=320[bgm_ducked]"
+                f"[bgm_raw][v_sc]sidechaincompress=threshold=0.015:ratio=8:attack=15:release=260[bgm_ducked]"
             )
             mix_labels.extend(["[v_main]", "[bgm_ducked]"])
         else:
+            # Never blast BGM at 0.35 when voice is absent — stay gentle and tasteful
+            solo_vol = min(0.16, max(bgm_vol, 0.08))
             filter_parts.append(
-                f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,{bgm_fade},volume={max(bgm_volume, 0.35):.3f}[bgm_only]"
+                f"[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,{bgm_fade},"
+                f"highpass=f=90,volume={solo_vol:.3f}[bgm_only]"
             )
             mix_labels.extend(["[voice]", "[bgm_only]"])
     else:
@@ -411,16 +422,17 @@ def mix_events_audio(
                 for fp in cdir.glob(f"*{ext}"):
                     sfx_bank[fp.stem.lower()] = fp
 
-    sfx_gain = max(0.05, min(1.2, float(sfx_volume) * 0.62))
-    for i, (t_sec, kind) in enumerate(valid_events):
-        inputs.extend(["-i", str(sfx_bank[kind])])
-        delay_ms = max(0, int(round(t_sec * 1000)))
-        lbl = f"[sx{i}]"
-        filter_parts.append(
-            f"[{idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=45,lowpass=f=6800,volume={sfx_gain:.3f},adelay={delay_ms}|{delay_ms}{lbl}"
-        )
-        mix_labels.append(lbl)
-        idx += 1
+    sfx_gain = max(0.0, min(1.5, float(sfx_volume)))
+    if sfx_gain > 0.001:
+        for i, (t_sec, kind) in enumerate(valid_events):
+            inputs.extend(["-i", str(sfx_bank[kind])])
+            delay_ms = max(0, int(round(t_sec * 1000)))
+            lbl = f"[sx{i}]"
+            filter_parts.append(
+                f"[{idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=45,lowpass=f=14500,volume={sfx_gain:.3f},adelay={delay_ms}|{delay_ms}{lbl}"
+            )
+            mix_labels.append(lbl)
+            idx += 1
 
     amix_in = "".join(mix_labels)
     filter_parts.append(

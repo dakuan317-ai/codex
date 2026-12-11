@@ -1198,6 +1198,12 @@ def sync_project_to_planning_table(
         director_plan_summary=str(getattr(existing_table, "director_plan_summary", "") or meta_sidecar.get("director_plan_summary") or ""),
         chapters=list(getattr(existing_table, "chapters", None) or meta_sidecar.get("chapters") or []),
         user_assets=list(getattr(existing_table, "user_assets", None) or meta_sidecar.get("user_assets") or []),
+        speaker_src=speaker_src or str(getattr(existing_table, "speaker_src", "") or meta_sidecar.get("speaker_src") or ""),
+        raw_speaker_src=str(getattr(existing_table, "raw_speaker_src", "") or meta_sidecar.get("raw_speaker_src") or speaker_src or ""),
+        audio_src=audio_src or str(getattr(existing_table, "audio_src", "") or meta_sidecar.get("audio_src") or ""),
+        bgm_path=str(getattr(existing_table, "bgm_path", "") or meta_sidecar.get("bgm_path") or ""),
+        bgm_volume=float(getattr(existing_table, "bgm_volume", meta_sidecar.get("bgm_volume", 0.06))),
+        sfx_volume=float(getattr(existing_table, "sfx_volume", meta_sidecar.get("sfx_volume", 0.90))),
         rows=rows,
     )
     return {
@@ -1246,9 +1252,19 @@ def planning_table_to_nle_project(
         max((float(r.end) for r in table.rows), default=0.0),
     )
 
+    eff_speaker = speaker_src or table.speaker_src
+    eff_audio = audio_src or table.audio_src
+    eff_bgm = bgm_path or table.bgm_path
+
     # Persist table-level metadata sidecar for lossless round-trip
     meta_sidecar = {
         "bgm_mood": table.bgm_mood,
+        "bgm_path": eff_bgm,
+        "bgm_volume": float(table.bgm_volume),
+        "sfx_volume": float(table.sfx_volume),
+        "speaker_src": eff_speaker,
+        "raw_speaker_src": table.raw_speaker_src or eff_speaker,
+        "audio_src": eff_audio,
         "speaker_has_alpha": bool(table.speaker_has_alpha),
         "brand_author_tag": table.brand_author_tag,
         "brand_disclaimer": table.brand_disclaimer,
@@ -1269,8 +1285,11 @@ def planning_table_to_nle_project(
     )
 
     # V1: Primary speaker video (mute if separate A1 audio is supplied, else separate audio onto A1)
-    has_spk = bool(speaker_src and Path(speaker_src).exists())
-    has_aud = bool(audio_src and Path(audio_src).exists())
+    has_spk = bool(eff_speaker and Path(eff_speaker).exists())
+    has_aud = bool(eff_audio and Path(eff_audio).exists())
+    speaker_src = eff_speaker
+    audio_src = eff_audio
+    bgm_path = eff_bgm
     if has_spk:
         is_alpha_container = str(speaker_src).lower().endswith((".webm", ".mov"))
         spk_meta: dict[str, Any] = {

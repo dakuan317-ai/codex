@@ -183,6 +183,23 @@ class PlanningRenderReq(BaseModel):
     auto_enhance_voice: bool = True
     quality_preset: str = "commercial"  # commercial (CRF 17/192k) | preview (CRF 24/128k)
     run_visual_qa: bool = True
+    bgm_volume: float | None = None  # None -> use table.bgm_volume; <=0.001 -> BGM off
+    sfx_volume: float | None = None
+
+
+def _resolve_render_media(req: "PlanningRenderReq") -> tuple[str, str, str, str, float, float]:
+    """Resolve speaker/sticker/audio/BGM with fallback to media persisted on the planning table,
+    so a tab switch in the UI never silently renders a voiceless black-placeholder video."""
+    tbl = req.table
+    speaker_src = _guard_local_path(req.speaker_src or getattr(tbl, "speaker_src", "") or "")
+    sticker_src = _guard_local_path(req.sticker_src)
+    audio_src = _guard_local_path(req.audio_src or getattr(tbl, "audio_src", "") or "")
+    bgm_path = _guard_local_path(req.bgm_path or getattr(tbl, "bgm_path", "") or "")
+    bgm_volume = float(req.bgm_volume if req.bgm_volume is not None else getattr(tbl, "bgm_volume", 0.06))
+    sfx_volume = float(req.sfx_volume if req.sfx_volume is not None else getattr(tbl, "sfx_volume", 0.90))
+    bgm_volume = max(0.0, min(0.5, bgm_volume))
+    sfx_volume = max(0.0, min(2.0, sfx_volume))
+    return speaker_src, sticker_src, audio_src, bgm_path, bgm_volume, sfx_volume
 
 
 class StickerReq(BaseModel):
@@ -578,10 +595,7 @@ def generate_sticker_endpoint(req: StickerReq) -> dict[str, Any]:
 @app.post("/api/videolab/planning/render")
 def render_from_planning(req: PlanningRenderReq) -> dict[str, Any]:
     try:
-        speaker_src = _guard_local_path(req.speaker_src)
-        sticker_src = _guard_local_path(req.sticker_src)
-        audio_src = _guard_local_path(req.audio_src)
-        bgm_path = _guard_local_path(req.bgm_path)
+        speaker_src, sticker_src, audio_src, bgm_path, bgm_volume, sfx_volume = _resolve_render_media(req)
         run_id = uuid.uuid4().hex[:8]
         work_dir = VIDEOLAB_ROOT / "renders" / run_id
         preflight_rep = preflight_planning_table(req.table, auto_fix=True)
@@ -600,6 +614,8 @@ def render_from_planning(req: PlanningRenderReq) -> dict[str, Any]:
             out_mp4=out_mp4,
             work_dir=work_dir,
             bgm_path=bgm_path,
+            bgm_volume=bgm_volume,
+            sfx_volume=sfx_volume,
             auto_enhance_voice=req.auto_enhance_voice,
             quality_preset=req.quality_preset,
             run_visual_qa=req.run_visual_qa,
@@ -997,9 +1013,13 @@ def planning_to_nle_endpoint(req: PlanningToNleReq) -> dict[str, Any]:
     try:
         from .timeline import planning_table_to_nle_project
 
-        safe_spk = _guard_local_path(req.speaker_src) if req.speaker_src else ""
-        safe_aud = _guard_local_path(req.audio_src) if req.audio_src else ""
-        safe_bgm = _guard_local_path(req.bgm_path) if req.bgm_path else ""
+        tbl = req.planning_table
+        spk_raw = req.speaker_src or tbl.speaker_src or ""
+        aud_raw = req.audio_src or tbl.audio_src or ""
+        bgm_raw = req.bgm_path or tbl.bgm_path or ""
+        safe_spk = _guard_local_path(spk_raw) if spk_raw else ""
+        safe_aud = _guard_local_path(aud_raw) if aud_raw else ""
+        safe_bgm = _guard_local_path(bgm_raw) if bgm_raw else ""
         proj = planning_table_to_nle_project(
             engine,
             req.planning_table,
@@ -1482,10 +1502,7 @@ def render_from_planning_async(req: PlanningRenderReq) -> dict[str, Any]:
     from .commercial_ops import run_background_job
 
     try:
-        speaker_src = _guard_local_path(req.speaker_src)
-        sticker_src = _guard_local_path(req.sticker_src)
-        audio_src = _guard_local_path(req.audio_src)
-        bgm_path = _guard_local_path(req.bgm_path)
+        speaker_src, sticker_src, audio_src, bgm_path, bgm_volume, sfx_volume = _resolve_render_media(req)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
@@ -1509,6 +1526,8 @@ def render_from_planning_async(req: PlanningRenderReq) -> dict[str, Any]:
             out_mp4=out_mp4,
             work_dir=work_dir,
             bgm_path=bgm_path,
+            bgm_volume=bgm_volume,
+            sfx_volume=sfx_volume,
             auto_enhance_voice=req.auto_enhance_voice,
             quality_preset=req.quality_preset,
             run_visual_qa=req.run_visual_qa,
@@ -1542,7 +1561,7 @@ def preview_planning_frame(req: PreviewFrameReq) -> dict[str, Any]:
     from .render_bridge import render_videolab_still
 
     try:
-        speaker_src = _guard_local_path(req.speaker_src)
+        speaker_src = _guard_local_path(req.speaker_src or req.table.speaker_src or "")
         sticker_src = _guard_local_path(req.sticker_src)
         sb = planning_table_to_storyboard(
             req.table,
@@ -1621,10 +1640,7 @@ def render_dual_aspect_async(req: PlanningRenderReq) -> dict[str, Any]:
     from .commercial_ops import run_background_job
 
     try:
-        speaker_src = _guard_local_path(req.speaker_src)
-        sticker_src = _guard_local_path(req.sticker_src)
-        audio_src = _guard_local_path(req.audio_src)
-        bgm_path = _guard_local_path(req.bgm_path)
+        speaker_src, sticker_src, audio_src, bgm_path, bgm_volume, sfx_volume = _resolve_render_media(req)
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
@@ -1662,6 +1678,8 @@ def render_dual_aspect_async(req: PlanningRenderReq) -> dict[str, Any]:
             out_mp4=out_p,
             work_dir=base_dir / "work_9x16",
             bgm_path=bgm_path,
+            bgm_volume=bgm_volume,
+            sfx_volume=sfx_volume,
             auto_enhance_voice=req.auto_enhance_voice,
             quality_preset=req.quality_preset,
             run_visual_qa=req.run_visual_qa,
@@ -1689,6 +1707,8 @@ def render_dual_aspect_async(req: PlanningRenderReq) -> dict[str, Any]:
             out_mp4=out_l,
             work_dir=base_dir / "work_16x9",
             bgm_path=bgm_path,
+            bgm_volume=bgm_volume,
+            sfx_volume=sfx_volume,
             auto_enhance_voice=req.auto_enhance_voice,
             quality_preset=req.quality_preset,
             run_visual_qa=req.run_visual_qa,
@@ -1769,6 +1789,19 @@ async def upload_bgm_track(file: UploadFile = File(...)) -> dict[str, Any]:
         "size_kb": round(len(data) / 1024.0, 1),
         "source": "custom",
     }
+
+
+@app.delete("/api/videolab/bgm/{bgm_id}")
+def delete_bgm_track(bgm_id: str) -> dict[str, Any]:
+    """Remove a single user-uploaded BGM track from the persistent library (explicit user action only)."""
+    if not bgm_id or "/" in bgm_id or "\\" in bgm_id or ".." in bgm_id:
+        raise HTTPException(status_code=400, detail="非法的 BGM 标识")
+    bgm_dir = (VIDEOLAB_ROOT / "bgm_library").resolve()
+    for p in bgm_dir.glob("*") if bgm_dir.exists() else []:
+        if p.is_file() and p.stem == bgm_id and p.resolve().parent == bgm_dir:
+            p.unlink()
+            return {"deleted": True, "id": bgm_id, "name": p.name}
+    raise HTTPException(status_code=404, detail="未找到该 BGM 曲目")
 
 
 @app.post("/api/videolab/matting/portrait-async")

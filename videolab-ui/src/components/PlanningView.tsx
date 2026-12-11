@@ -120,6 +120,31 @@ const SFX_LIST = [
 ];
 const TRANSITIONS = ["zoom_punch", "slam", "wipe_left", "glitch", "crossfade", "cut"];
 
+const SEGMENTS_STORAGE_KEY = "videolab_planning_segments_v1";
+const AUDIO_PREFS_KEY = "videolab_audio_prefs_v1";
+const DEFAULT_BGM_VOLUME = 0.06; // ≈ -24 dB under voice
+const DEFAULT_SFX_VOLUME = 0.9;
+
+type AudioPrefs = { bgm_path?: string; bgm_volume?: number; sfx_volume?: number };
+
+function loadAudioPrefs(): AudioPrefs {
+  try {
+    const raw = window.localStorage.getItem(AUDIO_PREFS_KEY);
+    const parsed = raw ? (JSON.parse(raw) as AudioPrefs) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveAudioPrefs(p: AudioPrefs) {
+  try {
+    window.localStorage.setItem(AUDIO_PREFS_KEY, JSON.stringify(p));
+  } catch {
+    // ignore storage failures
+  }
+}
+
 interface Props {
   stylePreset: StylePresetId;
   presets: StylePreset[];
@@ -166,7 +191,15 @@ export const PlanningView: React.FC<Props> = ({
   const [scriptInput, setScriptInput] = useState(
     "以前手剪一条口播要3小时，VS现在AI只需19秒。\n第一条核心规则就是不要割韭菜，直接喂一条对标视频。\n这20种动效风格全用2D画布画出来，8G内存也不会爆。"
   );
-  const [ingestedSegments, setIngestedSegments] = useState<Array<Record<string, unknown>>>([]);
+  const [ingestedSegments, setIngestedSegments] = useState<Array<Record<string, unknown>>>(() => {
+    try {
+      const raw = window.sessionStorage.getItem(SEGMENTS_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
   const [userAssets, setUserAssets] = useState<UserMediaAsset[]>(() => table.user_assets || []);
   const [directorInstruction, setDirectorInstruction] = useState("");
   const [previousTable, setPreviousTable] = useState<VisualPlanningTable | null>(null);
@@ -176,11 +209,13 @@ export const PlanningView: React.FC<Props> = ({
   const [aspect, setAspect] = useState<"16:9" | "9:16">(table.height > table.width ? "9:16" : "16:9");
   const [stickerPreview, setStickerPreview] = useState("");
   const [stickerPath, setStickerPath] = useState("");
+  // v1.2.1: speaker/voice paths are hydrated from the planning table (which lives in App.tsx),
+  // so switching tabs never drops them and renders never fall back to a voiceless black placeholder.
   const [ingestedSpeaker, setIngestedSpeaker] = useState(
-    bridgedMedia?.alpha_video_path || bridgedMedia?.avatar_video_path || ""
+    table.speaker_src || bridgedMedia?.alpha_video_path || bridgedMedia?.avatar_video_path || ""
   );
-  const [rawCleanSpeaker, setRawCleanSpeaker] = useState(bridgedMedia?.avatar_video_path || "");
-  const [ingestedAudio, setIngestedAudio] = useState(bridgedMedia?.audio_path || "");
+  const [rawCleanSpeaker, setRawCleanSpeaker] = useState(table.raw_speaker_src || bridgedMedia?.avatar_video_path || "");
+  const [ingestedAudio, setIngestedAudio] = useState(table.audio_src || bridgedMedia?.audio_path || "");
   const [speakerHasAlpha, setSpeakerHasAlpha] = useState(
     Boolean(bridgedMedia?.has_real_alpha ?? table.speaker_has_alpha)
   );
@@ -190,7 +225,16 @@ export const PlanningView: React.FC<Props> = ({
   const [enhanceVoiceOn, setEnhanceVoiceOn] = useState(true);
   const [qualityPreset, setQualityPreset] = useState<"commercial" | "preview">("commercial");
   const [customBgmList, setCustomBgmList] = useState<Array<{ id: string; name: string; path: string; url: string; size_kb: number }>>([]);
-  const [selectedBgmPath, setSelectedBgmPath] = useState("");
+  const [selectedBgmPath, setSelectedBgmPath] = useState<string>(() => table.bgm_path ?? loadAudioPrefs().bgm_path ?? "");
+  const [bgmVolume, setBgmVolume] = useState<number>(() => {
+    const prefs = loadAudioPrefs();
+    return typeof prefs.bgm_volume === "number" ? prefs.bgm_volume : typeof table.bgm_volume === "number" ? table.bgm_volume : DEFAULT_BGM_VOLUME;
+  });
+  const [sfxVolume, setSfxVolume] = useState<number>(() => {
+    const prefs = loadAudioPrefs();
+    return typeof prefs.sfx_volume === "number" ? prefs.sfx_volume : typeof table.sfx_volume === "number" ? table.sfx_volume : DEFAULT_SFX_VOLUME;
+  });
+  const [lastBgmVolume, setLastBgmVolume] = useState<number>(DEFAULT_BGM_VOLUME);
   const [dualOutputs, setDualOutputs] = useState<{ portraitUrl?: string; landscapeUrl?: string } | null>(null);
   const [expandedRowId, setExpandedRowId] = useState<number | null>(null);
   const [stillPreview, setStillPreview] = useState<{ rowId: number; url: string; timestamp: number; comp: string } | null>(null);
@@ -223,6 +267,50 @@ export const PlanningView: React.FC<Props> = ({
       setUserAssets(table.user_assets);
     }
   }, [table.user_assets, userAssets.length]);
+
+  // Persist ASR segments across tab switches (PlanningView is unmounted when leaving the tab)
+  useEffect(() => {
+    try {
+      window.sessionStorage.setItem(SEGMENTS_STORAGE_KEY, JSON.stringify(ingestedSegments || []));
+    } catch {
+      // ignore quota errors
+    }
+  }, [ingestedSegments]);
+
+  // Re-hydrate local media state if the table carries paths we don't have (e.g. after NLE sync-back)
+  useEffect(() => {
+    if (!ingestedSpeaker && table.speaker_src) setIngestedSpeaker(table.speaker_src);
+    if (!rawCleanSpeaker && table.raw_speaker_src) setRawCleanSpeaker(table.raw_speaker_src);
+    if (!ingestedAudio && table.audio_src) setIngestedAudio(table.audio_src);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [table.speaker_src, table.raw_speaker_src, table.audio_src]);
+
+  // Write media + audio mix back onto the table (single source of truth in App.tsx) and remember mix prefs
+  useEffect(() => {
+    const patch: Partial<VisualPlanningTable> = {};
+    if (ingestedSpeaker && table.speaker_src !== ingestedSpeaker) patch.speaker_src = ingestedSpeaker;
+    if (rawCleanSpeaker && table.raw_speaker_src !== rawCleanSpeaker) patch.raw_speaker_src = rawCleanSpeaker;
+    if (ingestedAudio && table.audio_src !== ingestedAudio) patch.audio_src = ingestedAudio;
+    if ((table.bgm_path || "") !== selectedBgmPath) patch.bgm_path = selectedBgmPath;
+    if (table.bgm_volume !== bgmVolume) patch.bgm_volume = bgmVolume;
+    if (table.sfx_volume !== sfxVolume) patch.sfx_volume = sfxVolume;
+    if (Object.keys(patch).length > 0) onTableChange({ ...table, ...patch });
+    saveAudioPrefs({ bgm_path: selectedBgmPath, bgm_volume: bgmVolume, sfx_volume: sfxVolume });
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    ingestedSpeaker,
+    rawCleanSpeaker,
+    ingestedAudio,
+    selectedBgmPath,
+    bgmVolume,
+    sfxVolume,
+    table.speaker_src,
+    table.raw_speaker_src,
+    table.audio_src,
+    table.bgm_path,
+    table.bgm_volume,
+    table.sfx_volume,
+  ]);
 
   const applyIngestResult = React.useCallback(
     (rawRes: Record<string, unknown>, sourceName = "") => {
@@ -265,6 +353,12 @@ export const PlanningView: React.FC<Props> = ({
       onTableChange({
         ...res.planning_table,
         speaker_has_alpha: hasAlpha,
+        speaker_src: res.clean_video || res.planning_table.speaker_src || "",
+        raw_speaker_src: res.raw_clean_video || res.planning_table.raw_speaker_src || res.clean_video || "",
+        audio_src: res.clean_audio || res.planning_table.audio_src || "",
+        bgm_path: selectedBgmPath,
+        bgm_volume: bgmVolume,
+        sfx_volume: sfxVolume,
         user_assets: userAssets.length > 0 ? userAssets : res.planning_table.user_assets || [],
         subtitle_position: table.subtitle_position || "standard",
         subtitle_size: table.subtitle_size || "md",
@@ -286,7 +380,7 @@ export const PlanningView: React.FC<Props> = ({
         `ASR 入表完成 (${res.asr_mode || "faster_whisper"} · ${rowCount} 镜头)。接下来可上传录屏/截图到「专属素材池」，再点「✨ AI 全文导演策划」！`
       );
     },
-    [onPreflightChange, onTableChange, onToast, table.subtitle_position, table.subtitle_size, table.subtitle_style, userAssets]
+    [onPreflightChange, onTableChange, onToast, table.subtitle_position, table.subtitle_size, table.subtitle_style, userAssets, selectedBgmPath, bgmVolume, sfxVolume]
   );
 
   const pollBackgroundJobUntilDone = React.useCallback(
@@ -352,7 +446,9 @@ export const PlanningView: React.FC<Props> = ({
 
   useEffect(() => {
     void videolabApi.listBgmLibrary().then((res) => {
-      setCustomBgmList(res.custom_bgm || []);
+      const list = res.custom_bgm || [];
+      setCustomBgmList(list);
+      setSelectedBgmPath((cur) => (cur && !list.some((b) => b.path === cur) ? "" : cur));
     }).catch(() => {});
     void videolabApi.getSettings().then((cfg) => {
       if (cfg.render_quality_preset === "preview" || cfg.render_quality_preset === "commercial") {
@@ -606,8 +702,15 @@ export const PlanningView: React.FC<Props> = ({
             fallback_reason?: string;
           };
           setIngestedSpeaker(res.alpha_video);
+          if (!rawCleanSpeaker) setRawCleanSpeaker(target);
           setSpeakerHasAlpha(true);
-          onTableChange({ ...table, speaker_has_alpha: true });
+          onTableChange({
+            ...table,
+            speaker_has_alpha: true,
+            speaker_src: res.alpha_video,
+            raw_speaker_src: rawCleanSpeaker || table.raw_speaker_src || target,
+            audio_src: ingestedAudio || table.audio_src || "",
+          });
           const saveTip = res.cost_saved_pct ? ` · 仅抠目标片段省费 ${res.cost_saved_pct}%` : "";
           const fbTip = res.fallback_reason ? ` (${res.fallback_reason})` : "";
           setRenderProg({
@@ -756,6 +859,45 @@ export const PlanningView: React.FC<Props> = ({
     }
   };
 
+  const handleDeleteBgm = async () => {
+    const cur = customBgmList.find((b) => b.path === selectedBgmPath);
+    if (!cur) return;
+    if (!window.confirm(`确定从永久 BGM 库中删除「${cur.name}」吗？此操作不可撤销。`)) return;
+    try {
+      await videolabApi.deleteBgmTrack(cur.id);
+      setCustomBgmList((prev) => prev.filter((b) => b.path !== cur.path));
+      setSelectedBgmPath("");
+      onToast(`已从 BGM 库删除「${cur.name}」`);
+    } catch (e) {
+      onToast(`删除 BGM 失败：${String(e)}`);
+    }
+  };
+
+  const toggleBgm = () => {
+    if (bgmVolume > 0.001) {
+      setLastBgmVolume(bgmVolume);
+      setBgmVolume(0);
+      onToast("🔇 已关闭 BGM：成片只保留口播人声 + 音效");
+    } else {
+      setBgmVolume(lastBgmVolume > 0.001 ? lastBgmVolume : DEFAULT_BGM_VOLUME);
+      onToast("🔊 已开启 BGM（自动侧链闪避，始终压在人声下方）");
+    }
+  };
+
+  /** Pre-render redline: never render without the speaker's own video/voice (old bug = voiceless black placeholder). */
+  const resolveRenderMedia = (): { speaker: string; audio: string } | null => {
+    const speaker = ingestedSpeaker || table.speaker_src || demoMedia?.before_video || "";
+    const audio = ingestedAudio || table.audio_src || "";
+    if (!speaker && !audio) {
+      const msg =
+        "未检测到口播视频/音频源，已阻止渲染（否则会导出无人声、黑色占位人像的废片）。请重新选择视频点「视频 ASR 入表」，或点击上方「一键载入最近 ASR 结果」。";
+      setJobError(msg);
+      onToast(msg);
+      return null;
+    }
+    return { speaker, audio };
+  };
+
   const handlePreflightFix = async () => {
     setBusy("preflight");
     try {
@@ -785,17 +927,22 @@ export const PlanningView: React.FC<Props> = ({
   });
 
   const handleRender = async () => {
+    const media = resolveRenderMedia();
+    if (!media) return;
+    setJobError("");
     setBusy("render");
     setDualOutputs(null);
     setRenderProg({ running: true, progress: 6, step: "已提交 Remotion 后台渲染队列..." });
     try {
       const job = await videolabApi.renderFromPlanningAsync({
         table,
-        speaker_src: ingestedSpeaker || demoMedia?.before_video || "",
+        speaker_src: media.speaker,
         speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
-        audio_src: ingestedAudio,
+        audio_src: media.audio,
         sticker_src: stickerPath,
         bgm_path: selectedBgmPath,
+        bgm_volume: bgmVolume,
+        sfx_volume: sfxVolume,
         auto_enhance_voice: enhanceVoiceOn,
         quality_preset: qualityPreset,
         run_visual_qa: true,
@@ -848,17 +995,22 @@ export const PlanningView: React.FC<Props> = ({
   }, [renderRequestSeq]);
 
   const handleRenderDual = async () => {
+    const media = resolveRenderMedia();
+    if (!media) return;
+    setJobError("");
     setBusy("render_dual");
     setDualOutputs(null);
     setRenderProg({ running: true, progress: 5, step: "已提交「一鱼两吃」9:16 竖屏 + 16:9 横屏双版渲染队列..." });
     try {
       const job = await videolabApi.renderDualAspectAsync({
         table,
-        speaker_src: ingestedSpeaker || demoMedia?.before_video || "",
+        speaker_src: media.speaker,
         speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
-        audio_src: ingestedAudio,
+        audio_src: media.audio,
         sticker_src: stickerPath,
         bgm_path: selectedBgmPath,
+        bgm_volume: bgmVolume,
+        sfx_volume: sfxVolume,
         auto_enhance_voice: enhanceVoiceOn,
         quality_preset: qualityPreset,
         run_visual_qa: true,
@@ -1061,17 +1213,27 @@ export const PlanningView: React.FC<Props> = ({
   const handleImportToNle = async () => {
     setBusy("to_nle");
     try {
-      const spk = ingestedSpeaker || demoMedia?.before_video || "";
+      const spk = ingestedSpeaker || table.speaker_src || demoMedia?.before_video || "";
+      const aud = ingestedAudio || table.audio_src || "";
       const res = await videolabApi.planningToNle({
-        planning_table: { ...table, user_assets: userAssets },
+        planning_table: {
+          ...table,
+          user_assets: userAssets,
+          speaker_src: spk,
+          raw_speaker_src: rawCleanSpeaker || table.raw_speaker_src || "",
+          audio_src: aud,
+          bgm_path: selectedBgmPath,
+          bgm_volume: bgmVolume,
+          sfx_volume: sfxVolume,
+        },
         speaker_src: spk,
-        audio_src: ingestedAudio,
+        audio_src: aud,
         bgm_path: selectedBgmPath,
       });
       if (onImportedToNle) {
         onImportedToNle(res.project, res.preflight, {
           speaker_src: spk,
-          audio_src: ingestedAudio,
+          audio_src: aud,
           speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
         });
       }
@@ -1451,6 +1613,87 @@ export const PlanningView: React.FC<Props> = ({
                   }}
                 />
               </label>
+              <span
+                className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300"
+                title="上传的 BGM 保存在本机工作区 bgm_library，重启/升级/清理缓存都不会删除"
+              >
+                已积累 {customBgmList.length} 首商用 BGM（永久保存）
+              </span>
+              {customBgmList.some((b) => b.path === selectedBgmPath) && (
+                <>
+                  <audio
+                    controls
+                    preload="none"
+                    src={customBgmList.find((b) => b.path === selectedBgmPath)?.url}
+                    className="h-6 max-w-[160px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteBgm()}
+                    className="rounded border border-rose-500/40 px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
+                    title="从永久 BGM 库删除当前曲目"
+                  >
+                    🗑️
+                  </button>
+                </>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-bg-2/70 px-2.5 py-1.5 text-[11px]">
+              <button
+                type="button"
+                onClick={toggleBgm}
+                className={`rounded border px-2 py-0.5 text-[11px] font-medium ${
+                  bgmVolume > 0.001
+                    ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-200"
+                    : "border-rose-500/50 bg-rose-500/15 text-rose-200"
+                }`}
+                title="一键开关 BGM（关闭后成片只有人声 + 音效）"
+              >
+                {bgmVolume > 0.001 ? "🔊 BGM 开" : "🔇 BGM 关"}
+              </button>
+              <label className="inline-flex items-center gap-1.5 text-fg-2" title="BGM 音量（有口播时会再自动侧链闪避）。默认 6% ≈ -24dB">
+                BGM 音量
+                <input
+                  type="range"
+                  min={0}
+                  max={25}
+                  step={1}
+                  value={Math.round(bgmVolume * 100)}
+                  onChange={(e) => setBgmVolume(Number(e.target.value) / 100)}
+                  className="w-28 accent-emerald-500"
+                />
+                <span className="w-9 tabular-nums text-fg">{Math.round(bgmVolume * 100)}%</span>
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-fg-2" title="关键词卡点音效音量，默认 90%">
+                音效音量
+                <input
+                  type="range"
+                  min={0}
+                  max={150}
+                  step={5}
+                  value={Math.round(sfxVolume * 100)}
+                  onChange={(e) => setSfxVolume(Number(e.target.value) / 100)}
+                  className="w-28 accent-amber-500"
+                />
+                <span className="w-10 tabular-nums text-fg">{Math.round(sfxVolume * 100)}%</span>
+              </label>
+              <button
+                type="button"
+                onClick={() => {
+                  setBgmVolume(DEFAULT_BGM_VOLUME);
+                  setSfxVolume(DEFAULT_SFX_VOLUME);
+                }}
+                className="rounded border border-border px-1.5 py-0.5 text-[11px] text-fg-2 hover:bg-bg-1"
+              >
+                恢复默认
+              </button>
+              <span className={`ml-auto text-[10px] ${ingestedAudio || table.audio_src ? "text-emerald-300" : "text-rose-300"}`}>
+                {ingestedAudio || table.audio_src
+                  ? "✅ 口播人声已就绪（-16 LUFS 母带）"
+                  : ingestedSpeaker || table.speaker_src
+                    ? "🎙️ 将从口播视频中自动提取人声"
+                    : "⚠️ 尚未载入口播视频/人声"}
+              </span>
               <div className="flex items-center gap-1.5 ml-auto">
                 <select
                   value={coverAspect}

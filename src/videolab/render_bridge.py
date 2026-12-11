@@ -377,7 +377,8 @@ def render_videolab_storyboard(
     out_mp4: str | Path,
     work_dir: str | Path,
     bgm_path: str = "",
-    bgm_volume: float = 0.14,
+    bgm_volume: float = 0.06,
+    sfx_volume: float = 0.90,
     auto_enhance_voice: bool = True,
     quality_preset: str = "commercial",
     run_visual_qa: bool = True,
@@ -388,6 +389,7 @@ def render_videolab_storyboard(
     and optionally run automated Keyframe Visual QA (concurrency-safe per-run asset staging).
     """
     import uuid
+    from .timeline import probe_media_real_duration
 
     out_mp4 = Path(out_mp4).resolve()
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
@@ -401,8 +403,32 @@ def render_videolab_storyboard(
             ev_t = sc.trigger_time if (sc.trigger_time > sc.start and sc.trigger_time < sc.end) else sc.start
             sfx_events.append((ev_t, sc.sfx))
 
-    # 1b. Broadcast -16 LUFS Voice Mastering (85Hz highpass -> FFT denoise -> 3:1 compressor -> EBU R128 loudnorm)
-    raw_voice = storyboard.audio_src if (storyboard.audio_src and Path(storyboard.audio_src).exists()) else None
+    # 1b. Broadcast -16 LUFS Voice Mastering with automatic speaker-video audio fallback!
+    # Never silently render a voiceless video when audio_src was omitted but speaker_src/raw_speaker_src has audio!
+    raw_voice: str | None = None
+    if storyboard.audio_src and Path(storyboard.audio_src).exists():
+        raw_voice = storyboard.audio_src
+    else:
+        for cand in (storyboard.raw_speaker_src, storyboard.speaker_src):
+            if cand and Path(cand).exists():
+                try:
+                    if probe_media_real_duration(cand).has_audio:
+                        extracted_wav = work_dir / "voice_extracted_from_speaker.wav"
+                        subprocess.run(
+                            [
+                                "ffmpeg", "-y", "-v", "error",
+                                "-i", str(cand),
+                                "-vn", "-ac", "2", "-ar", "48000",
+                                str(extracted_wav),
+                            ],
+                            check=True,
+                        )
+                        if extracted_wav.exists() and extracted_wav.stat().st_size > 128:
+                            raw_voice = str(extracted_wav)
+                            break
+                except Exception:
+                    continue
+
     effective_voice = raw_voice
     voice_mastered = False
     if raw_voice and auto_enhance_voice:
@@ -417,19 +443,22 @@ def render_videolab_storyboard(
             effective_voice = raw_voice
 
     has_custom_bgm = bool(bgm_path and Path(bgm_path).exists())
-    bgm_source = "custom" if has_custom_bgm else ("procedural" if storyboard.bgm_mood else "none")
+    bgm_enabled = float(bgm_volume) > 0.001
+    bgm_source = "none" if not bgm_enabled else ("custom" if has_custom_bgm else ("procedural" if storyboard.bgm_mood else "none"))
 
     if on_progress:
-        on_progress(10, f"正在混音 48kHz 人声 + 卡点音效 + 自动避让 BGM ({'真实商用曲库' if has_custom_bgm else '内置伴奏'})...")
+        bgm_desc = "已关闭 BGM" if not bgm_enabled else ("真实商用曲库" if has_custom_bgm else "内置轻伴奏")
+        on_progress(10, f"正在混音 48kHz 广播级人声 + 清脆卡点音效 + {bgm_desc}...")
     master_wav = mix_events_audio(
         duration_sec=storyboard.duration_sec,
         out_wav=work_dir / "master_audio.wav",
         work_dir=work_dir,
         sfx_events=sfx_events,
         voice_path=effective_voice,
-        bgm_path=bgm_path if has_custom_bgm else None,
-        bgm_mood=storyboard.bgm_mood,
-        bgm_volume=bgm_volume,
+        bgm_path=(bgm_path if (has_custom_bgm and bgm_enabled) else None),
+        bgm_mood=(storyboard.bgm_mood if bgm_enabled else ""),
+        bgm_volume=float(bgm_volume),
+        sfx_volume=float(sfx_volume),
     )
 
     # 2. Resolve cached Webpack bundle + Stage media assets into ISOLATED per-run folder

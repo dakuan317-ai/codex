@@ -247,6 +247,12 @@ class VisualPlanningTable(BaseModel):
     director_plan_summary: str = ""
     chapters: list[str] = Field(default_factory=list)
     user_assets: list[dict[str, Any]] = Field(default_factory=list)
+    speaker_src: str = ""
+    raw_speaker_src: str = ""
+    audio_src: str = ""
+    bgm_path: str = ""
+    bgm_volume: float = 0.06
+    sfx_volume: float = 0.90
     rows: list[PlanningRow] = Field(default_factory=list)
 
 
@@ -363,6 +369,7 @@ class VideoLabStoryboard(BaseModel):
     height: int = 1080
     duration_sec: float
     speaker_src: str = ""
+    raw_speaker_src: str = ""
     speaker_has_alpha: bool = False
     sticker_src: str = ""
     audio_src: str = ""
