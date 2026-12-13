@@ -58,40 +58,149 @@ def find_antigravity_cli() -> str | None:
     return None
 
 
+def _load_runtime_videolab_settings() -> Any | None:
+    try:
+        from videolab.settings import load_settings
+
+        return load_settings()
+    except Exception:
+        return None
+
+
+def _normalize_openai_base_url(raw_url: str) -> str | None:
+    base = (raw_url or "").strip().rstrip("/")
+    if not base:
+        return None
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
+    return base or None
+
+
 def get_brain_availability() -> dict[str, Any]:
     agy_bin = find_antigravity_cli()
     codex_st = get_codex_status()
-    openai_key = bool(os.getenv("OPENAI_API_KEY", "").strip())
+    vl_s = _load_runtime_videolab_settings()
+    openai_key = bool(
+        (getattr(vl_s, "openai_api_key", "") or "").strip()
+        or os.getenv("OPENAI_API_KEY", "").strip()
+    )
+    base_url = (
+        (getattr(vl_s, "openai_base_url", "") or "").strip()
+        or os.getenv("OPENAI_BASE_URL", "").strip()
+    )
     return {
         "antigravity_cli": {"available": bool(agy_bin), "path": agy_bin or ""},
         "chatgpt_oauth": codex_st,
-        "openai_api": {"available": openai_key, "base_url": os.getenv("OPENAI_BASE_URL", "")},
+        "openai_api": {"available": openai_key, "base_url": base_url},
     }
 
 
 def _extract_json_object(text: str) -> dict[str, Any]:
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
-    m = re.search(r"\{.*\}", text, re.S)
-    if not m:
-        raise ValueError("模型未返回有效 JSON 对象")
-    return json.loads(m.group(0))
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.S).strip()
+
+    # Try direct parse first
+    if cleaned.startswith("{"):
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+
+    # Scan for the first valid JSON object using JSONDecoder.raw_decode (avoids greedy regex traps)
+    dec = json.JSONDecoder()
+    idx = 0
+    while True:
+        pos = cleaned.find("{", idx)
+        if pos < 0:
+            break
+        try:
+            obj, _ = dec.raw_decode(cleaned, pos)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+        idx = pos + 1
+
+    raise ValueError("模型未返回有效 JSON 对象")
+
+
+_AGY_ENVELOPE_META_KEYS = {
+    "session_id",
+    "stats",
+    "usage",
+    "is_error",
+    "duration_ms",
+    "cost_usd",
+    "total_cost_usd",
+    "num_turns",
+    "subtype",
+    "type",
+    "model",
+    "error",
+}
+_AGY_ENVELOPE_VALUE_KEYS = ("response", "result", "output", "message", "text")
 
 
 def _unwrap_agy_output(raw: str) -> str:
+    """Unwrap Antigravity CLI `--output-format json` envelope without destroying valid domain JSON payloads
+    that happen to contain a `"text"` key (e.g. `{"text": "...", "note": "..."}`).
+    """
     text = raw.strip()
-    if text.startswith("{"):
-        try:
-            env_obj = json.loads(text)
-            if isinstance(env_obj, dict):
-                for key in ("response", "result", "text", "output", "message"):
-                    val = env_obj.get(key)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
-        except Exception:
-            pass
+    if not text.startswith("{"):
+        return text
+    try:
+        env_obj = json.loads(text)
+    except Exception:
+        return text
+    if not isinstance(env_obj, dict):
+        return text
+
+    keys = set(env_obj.keys())
+    has_envelope_meta = bool(keys & _AGY_ENVELOPE_META_KEYS)
+    is_single_wrapper = len(keys) == 1 and next(iter(keys)) in ("response", "result", "output")
+
+    if not has_envelope_meta and not is_single_wrapper:
+        # Domain JSON object (e.g. {"text": "...", "note": "..."}) — preserve intact!
+        return text
+
+    for key in _AGY_ENVELOPE_VALUE_KEYS:
+        val = env_obj.get(key)
+        if isinstance(val, str) and val.strip():
+            # Only unwrap "text"/"message" when envelope metadata is present AND inner string looks wrapped
+            # or keys are strictly envelope keys (no domain keys alongside).
+            if key in ("text", "message") and not (
+                "{" in val or (keys - {key}) <= _AGY_ENVELOPE_META_KEYS
+            ):
+                continue
+            return val.strip()
+        if isinstance(val, dict) and key in ("response", "result", "output"):
+            return json.dumps(val, ensure_ascii=False)
     return text
+
+
+def _resolve_cmd_shim_to_node(agy_bin: str) -> list[str] | None:
+    """On Windows, unwrap npm `.cmd`/`.bat` shims to `[node_exe, entry.js]` so subprocess never invokes `cmd.exe`."""
+    p = Path(agy_bin)
+    if p.suffix.lower() not in (".cmd", ".bat") or not p.exists():
+        return None
+    try:
+        content = p.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    base_dir = p.parent
+    # Match common npm shim patterns like "%dp0%\node_modules\...\cli.js" or "%~dp0\..."
+    matches = re.findall(r'"?%(?:~?dp0)%[\\/]([^"\r\n]+?\.(?:c?js|mjs))"?', content, flags=re.I)
+    for rel in matches:
+        candidate = (base_dir / rel.replace("\\", "/")).resolve()
+        if candidate.exists() and candidate.is_file():
+            node_local = base_dir / ("node.exe" if os.name == "nt" else "node")
+            node_exe = str(node_local) if node_local.exists() else (shutil.which("node") or "")
+            if node_exe:
+                return [node_exe, str(candidate)]
+    return None
 
 
 def _call_antigravity_cli(prompt: str, model: str = "") -> tuple[dict[str, Any], str]:
@@ -100,41 +209,64 @@ def _call_antigravity_cli(prompt: str, model: str = "") -> tuple[dict[str, Any],
         raise RuntimeError("未检测到本机 Antigravity CLI (agy)")
     import tempfile
 
-    arg_prompt = " ".join(prompt.splitlines()) if agy_bin.lower().endswith((".cmd", ".bat")) else prompt
+    is_cmd_shim = agy_bin.lower().endswith((".cmd", ".bat"))
+    unwrapped = _resolve_cmd_shim_to_node(agy_bin) if is_cmd_shim else None
+    exec_prefix = unwrapped if unwrapped else [agy_bin]
+    still_cmd_shim = is_cmd_shim and unwrapped is None
+
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    model_args = ["--model", model] if model else []
 
     with tempfile.TemporaryDirectory(prefix="autocut_agy_") as empty_cwd:
-        base_cmd = [agy_bin, "-p", arg_prompt]
-        if model:
-            base_cmd.extend(["--model", model])
+        # Never pass raw user prompt as CLI args to a Windows .cmd/.bat shim (prevents cmd.exe injection & 8191-char limit).
+        # Also prefer stdin whenever prompt is long (>6000 chars) to avoid OS command-line length limits.
+        use_stdin_primary = still_cmd_shim or len(prompt) > 6000
 
-        # Try headless plan + json mode first so agy never scans user home or waits on tool approvals
-        cmd_variants = [
-            [*base_cmd, "--mode", "plan", "--output-format", "json"],
-            base_cmd,
-        ]
+        invocations: list[tuple[list[str], str | None]] = []
+        if use_stdin_primary:
+            invocations.append(([*exec_prefix, *model_args, "--mode", "plan", "--output-format", "json"], prompt))
+            invocations.append(([*exec_prefix, *model_args], prompt))
+            if not still_cmd_shim and len(prompt) <= 24000:
+                invocations.append(([*exec_prefix, "-p", prompt, *model_args, "--mode", "plan", "--output-format", "json"], None))
+                invocations.append(([*exec_prefix, "-p", prompt, *model_args], None))
+        else:
+            invocations.append(([*exec_prefix, "-p", prompt, *model_args, "--mode", "plan", "--output-format", "json"], None))
+            invocations.append(([*exec_prefix, "-p", prompt, *model_args], None))
+
         last_err = ""
-        for idx, cmd in enumerate(cmd_variants):
-            res = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                cwd=empty_cwd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                encoding="utf-8",
-                errors="replace",
-                creationflags=creationflags,
-            )
+        for idx, (cmd, stdin_text) in enumerate(invocations):
+            run_kw: dict[str, Any] = {
+                "cwd": empty_cwd,
+                "env": env,
+                "capture_output": True,
+                "text": True,
+                "timeout": 60,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "creationflags": creationflags,
+            }
+            if stdin_text is not None:
+                run_kw["input"] = stdin_text
+            else:
+                run_kw["stdin"] = subprocess.DEVNULL
+
+            res = subprocess.run(cmd, **run_kw)
             if res.returncode == 0:
                 raw = _unwrap_agy_output(res.stdout)
-                return _extract_json_object(raw), raw
+                if raw.strip():
+                    return _extract_json_object(raw), raw
+                last_err = "agy 返回为空"
+                if idx + 1 < len(invocations):
+                    continue
+                raise RuntimeError(last_err)
             err = (res.stderr or res.stdout or "").strip()
             last_err = f"agy 执行失败 (code={res.returncode}): {err[:240]}"
-            flag_unsupported = any(tok in err.lower() for tok in ("unknown flag", "not defined", "invalid argument", "unrecognized"))
-            if idx == 0 and flag_unsupported:
+            flag_unsupported = any(
+                tok in err.lower()
+                for tok in ("unknown flag", "not defined", "invalid argument", "unrecognized", "missing required", "expected")
+            )
+            if idx + 1 < len(invocations) and (flag_unsupported or stdin_text is not None):
                 continue
             raise RuntimeError(last_err)
 
@@ -148,14 +280,44 @@ def call_json_brain(
     cfg: dict[str, Any],
 ) -> tuple[dict[str, Any] | None, ModelCallTrace]:
     """Route a structured JSON task through the highest-priority available LLM brain.
+    Respects runtime VideoLab settings (API key, base_url, provider, model) without being clobbered by .env.
     Returns (parsed_json_or_None, trace). Never raises so deterministic fallbacks can take over cleanly.
     """
     dir_cfg = cfg.get("director", {})
+    vl_s = _load_runtime_videolab_settings()
+
     preferred = str(dir_cfg.get("provider", "auto")).strip()
-    agy_model = str(dir_cfg.get("antigravity_model", "")).strip()
+    if preferred != "rules":
+        rt_prov = (
+            (getattr(vl_s, "llm_provider", "") or "").strip()
+            or os.getenv("VIDEOLAB_LLM_PROVIDER", "").strip()
+        )
+        if preferred in ("", "auto") and rt_prov:
+            prov_map = {
+                "rules_only": "rules",
+                "antigravity_cli": "antigravity",
+                "openai_api": "openai_api",
+                "auto": "auto",
+            }
+            preferred = prov_map.get(rt_prov, preferred or "auto")
+
+    agy_model = (
+        str(dir_cfg.get("antigravity_model", "")).strip()
+        or (getattr(vl_s, "agy_model", "") or "").strip()
+        or os.getenv("VIDEOLAB_AGY_MODEL", "").strip()
+    )
     raw_codex_model = str(dir_cfg.get("codex_model", "gpt-5.3-codex")).strip()
     codex_model = "gpt-5.3-codex" if not raw_codex_model or raw_codex_model == "gpt-5.2-codex" else raw_codex_model
-    openai_model = str(dir_cfg.get("openai_model", "gpt-4o-mini")).strip()
+
+    cfg_openai_model = str(dir_cfg.get("openai_model", "")).strip()
+    rt_llm_model = (
+        (getattr(vl_s, "llm_model", "") or "").strip()
+        or os.getenv("VIDEOLAB_LLM_MODEL", "").strip()
+    )
+    if cfg_openai_model and cfg_openai_model != "gpt-4o-mini":
+        openai_model = cfg_openai_model
+    else:
+        openai_model = rt_llm_model or cfg_openai_model or "gpt-4o-mini"
 
     if preferred == "rules":
         return None, ModelCallTrace(
@@ -217,12 +379,20 @@ def call_json_brain(
                 errors.append(f"ChatGPT OAuth: {exc}")
 
         elif prov == "openai_api":
-            api_key = os.getenv("OPENAI_API_KEY", "").strip()
+            api_key = (
+                (getattr(vl_s, "openai_api_key", "") or "").strip()
+                or os.getenv("OPENAI_API_KEY", "").strip()
+            )
             if not api_key:
                 continue
+            base_url = _normalize_openai_base_url(
+                (getattr(vl_s, "openai_base_url", "") or "").strip()
+                or os.getenv("OPENAI_BASE_URL", "").strip()
+            )
             try:
                 from openai import OpenAI
-                client = OpenAI(api_key=api_key, base_url=os.getenv("OPENAI_BASE_URL") or None)
+
+                client = OpenAI(api_key=api_key, base_url=base_url)
                 resp = client.chat.completions.create(
                     model=openai_model,
                     temperature=0.2,

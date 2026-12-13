@@ -21,6 +21,7 @@ import type { MotionTexture, ShotcraftRecipe, StylePreset, StylePresetId } from 
 import { videolabApi } from "../api";
 
 interface Props {
+  isActive?: boolean;
   recipes: ShotcraftRecipe[];
   presets: StylePreset[];
   stylePreset: StylePresetId;
@@ -38,6 +39,7 @@ const TEXTURE_TABS: Array<{ id: "all" | MotionTexture; label: string }> = [
 ];
 
 export const VibeMotionView: React.FC<Props> = ({
+  isActive = true,
   recipes,
   presets,
   stylePreset,
@@ -62,9 +64,23 @@ export const VibeMotionView: React.FC<Props> = ({
   const [renderedUrl, setRenderedUrl] = useState("");
 
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const renderedVideoRef = useRef<HTMLVideoElement | null>(null);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
+  const previewSeqRef = useRef(0);
+  const frameFloatRef = useRef(0);
   const [stageScale, setStageScale] = useState(0.62);
   const totalFrames = Math.max(1, Math.round(duration * fps));
+
+  useEffect(() => {
+    if (!isActive) {
+      setPlaying(false);
+      try {
+        renderedVideoRef.current?.pause();
+      } catch {
+        // ignore
+      }
+    }
+  }, [isActive]);
 
   useEffect(() => {
     const el = stageBoxRef.current;
@@ -82,26 +98,30 @@ export const VibeMotionView: React.FC<Props> = ({
     if (!selected && recipes.length > 0) setSelected(recipes[0]);
   }, [recipes, selected]);
 
-  const loadPreview = async (recipeObj?: ShotcraftRecipe | null) => {
+  const loadPreview = async (recipeObj?: ShotcraftRecipe | null, override?: { title?: string; duration?: number; fps?: number }) => {
     const r = recipeObj || selected;
     if (!r) return;
+    const seq = ++previewSeqRef.current;
     try {
       const html = await videolabApi.previewMotionHtml({
         recipe_id: r.id,
         texture: r.texture,
-        title,
+        title: override?.title ?? title,
         subtitle,
-        duration_sec: duration,
-        fps,
+        duration_sec: override?.duration ?? duration,
+        fps: override?.fps ?? fps,
         width: 1280,
         height: 720,
         style_preset: stylePreset,
         low_memory_2d: lowMem2d,
         custom_html: customHtml,
       });
+      if (seq !== previewSeqRef.current) return;
       setPreviewHtml(html);
+      frameFloatRef.current = 0;
       setFrameIdx(0);
     } catch (e) {
+      if (seq !== previewSeqRef.current) return;
       onToast(`预览加载失败：${String(e)}`);
     }
   };
@@ -112,35 +132,43 @@ export const VibeMotionView: React.FC<Props> = ({
   }, [selected?.id, stylePreset, lowMem2d]);
 
   const seekIframe = (f: number) => {
-    setFrameIdx(f);
+    const clamped = Math.max(0, Math.min(totalFrames - 1, Math.floor(f)));
+    frameFloatRef.current = clamped;
+    setFrameIdx(clamped);
     try {
       const win = iframeRef.current?.contentWindow as unknown as {
         __VIDEOLAB_SEEK__?: (frame: number, fps: number, total: number) => void;
       };
-      win?.__VIDEOLAB_SEEK__?.(f, fps, totalFrames);
+      win?.__VIDEOLAB_SEEK__?.(clamped, fps, totalFrames);
     } catch {
       // ignore cross-tick iframe mount race
     }
   };
 
+  // True wall-clock RAF driver: plays 30fps and 60fps recipes at exact 1.0x real-time speed & stops when hidden
   useEffect(() => {
-    if (!playing) return;
-    const id = window.setInterval(() => {
-      setFrameIdx((prev) => {
-        const nxt = (prev + 2) % totalFrames;
-        try {
-          const win = iframeRef.current?.contentWindow as unknown as {
-            __VIDEOLAB_SEEK__?: (frame: number, fps: number, total: number) => void;
-          };
-          win?.__VIDEOLAB_SEEK__?.(nxt, fps, totalFrames);
-        } catch {
-          // ignore
-        }
-        return nxt;
-      });
-    }, 33);
-    return () => window.clearInterval(id);
-  }, [playing, fps, totalFrames]);
+    if (!playing || !isActive) return;
+    let rafId = 0;
+    let lastTs = performance.now();
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      lastTs = now;
+      frameFloatRef.current = (frameFloatRef.current + dt * fps) % totalFrames;
+      const nxt = Math.floor(frameFloatRef.current);
+      setFrameIdx((prev) => (prev === nxt ? prev : nxt));
+      try {
+        const win = iframeRef.current?.contentWindow as unknown as {
+          __VIDEOLAB_SEEK__?: (frame: number, fps: number, total: number) => void;
+        };
+        win?.__VIDEOLAB_SEEK__?.(nxt, fps, totalFrames);
+      } catch {
+        // ignore
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [playing, isActive, fps, totalFrames]);
 
   const handleRenderMp4 = async () => {
     if (!selected) return;
@@ -151,7 +179,7 @@ export const VibeMotionView: React.FC<Props> = ({
         texture: selected.texture,
         title,
         subtitle,
-        duration_sec: duration,
+        duration_sec: Math.max(1, Math.min(15, duration)),
         fps,
         width: 1280,
         height: 720,
@@ -290,6 +318,7 @@ export const VibeMotionView: React.FC<Props> = ({
                 </div>
               </div>
               <video
+                ref={renderedVideoRef}
                 src={renderedUrl}
                 controls
                 autoPlay
@@ -385,7 +414,7 @@ export const VibeMotionView: React.FC<Props> = ({
               min={1}
               max={15}
               value={duration}
-              onChange={(e) => setDuration(Math.max(1, Number(e.target.value) || 3))}
+              onChange={(e) => setDuration(Math.min(15, Math.max(1, Number(e.target.value) || 3)))}
               className="h-8 bg-bg-2 border-border text-xs font-mono"
             />
           </div>

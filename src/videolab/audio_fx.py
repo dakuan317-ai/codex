@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import subprocess
+import uuid
 import wave
 from pathlib import Path
 from typing import Any
@@ -58,11 +59,22 @@ def _write_wav_stereo(path: Path, left: np.ndarray, right: np.ndarray | None = N
     lc = np.clip(left, -1.0, 1.0)
     rc = np.clip(r, -1.0, 1.0)
     pcm = np.column_stack([(lc * 32767.0).astype(np.int16), (rc * 32767.0).astype(np.int16)]).ravel()
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm.tobytes())
+    path = Path(path)
+    tmp = path.with_name(f".{path.stem}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with wave.open(str(tmp), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            # Windows: target locked by a concurrent reader/playback; identical content already exists
+            if not path.exists():
+                raise
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def generate_pro_sfx_bank(sfx_dir: str | Path) -> dict[str, Path]:
@@ -331,6 +343,17 @@ def generate_procedural_bgm(
     return out_path
 
 
+def _has_audio_stream(path: str | Path) -> bool:
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30,
+        )
+        return "audio" in (r.stdout or "")
+    except Exception:
+        return True
+
+
 def mix_events_audio(
     duration_sec: float,
     out_wav: str | Path,
@@ -349,6 +372,20 @@ def mix_events_audio(
     out_wav.parent.mkdir(parents=True, exist_ok=True)
 
     sfx_bank = generate_pro_sfx_bank(work_dir / "sfx_bank")
+    # Allow real recorded studio Foley WAV/MP3 overrides from VIDEOLAB_SFX_DIR or <workspace>/custom_sfx/
+    custom_sfx_dirs: list[Path] = []
+    env_sfx = os.getenv("VIDEOLAB_SFX_DIR", "").strip()
+    if env_sfx:
+        custom_sfx_dirs.append(Path(env_sfx))
+    ws_env = os.getenv("VIDEOLAB_WORKSPACE", "").strip()
+    if ws_env:
+        custom_sfx_dirs.append(Path(ws_env) / "custom_sfx")
+    for cdir in custom_sfx_dirs:
+        if cdir.exists():
+            for ext in (".wav", ".mp3", ".flac", ".m4a"):
+                for fp in cdir.glob(f"*{ext}"):
+                    sfx_bank[fp.stem.lower()] = fp
+
     valid_events = [(max(0.0, float(t)), k) for t, k in sfx_events if k in sfx_bank and 0.0 <= t <= duration_sec][:40]
 
     bgm_vol = max(0.0, min(0.35, float(bgm_volume)))
@@ -359,7 +396,7 @@ def mix_events_audio(
         elif bgm_mood and any(b["id"] == bgm_mood for b in BGM_CATALOG):
             resolved_bgm = generate_procedural_bgm(bgm_mood, work_dir / f"bgm_{bgm_mood}.wav", duration_sec=max(8.0, duration_sec + 1.0))
 
-    has_voice = bool(voice_path and Path(voice_path).exists())
+    has_voice = bool(voice_path and Path(voice_path).exists() and _has_audio_stream(voice_path))
     has_bgm = resolved_bgm is not None and bgm_vol > 0.001
 
     inputs: list[str] = []
@@ -407,20 +444,6 @@ def mix_events_audio(
             mix_labels.extend(["[voice]", "[bgm_only]"])
     else:
         mix_labels.append("[voice]")
-
-    # Allow real recorded studio Foley WAV/MP3 overrides from VIDEOLAB_SFX_DIR or <workspace>/custom_sfx/
-    custom_sfx_dirs: list[Path] = []
-    env_sfx = os.getenv("VIDEOLAB_SFX_DIR", "").strip()
-    if env_sfx:
-        custom_sfx_dirs.append(Path(env_sfx))
-    ws_env = os.getenv("VIDEOLAB_WORKSPACE", "").strip()
-    if ws_env:
-        custom_sfx_dirs.append(Path(ws_env) / "custom_sfx")
-    for cdir in custom_sfx_dirs:
-        if cdir.exists():
-            for ext in (".wav", ".mp3", ".flac", ".m4a"):
-                for fp in cdir.glob(f"*{ext}"):
-                    sfx_bank[fp.stem.lower()] = fp
 
     sfx_gain = max(0.0, min(1.5, float(sfx_volume)))
     if sfx_gain > 0.001:

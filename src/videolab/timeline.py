@@ -54,6 +54,24 @@ def snap_time_to_frame(sec: float, fps: int) -> float:
     return frames_to_sec(sec_to_frames(sec, fps), fps)
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    s = str(val).strip()
+    if not s or s.upper() == "N/A":
+        return default
+    try:
+        if "/" in s:
+            num_s, den_s = s.split("/", 1)
+            den = float(den_s)
+            if abs(den) < 1e-9:
+                return default
+            return float(num_s) / den
+        return float(s)
+    except (ValueError, TypeError, ZeroDivisionError):
+        return default
+
+
 def probe_media_real_duration(path: str | Path) -> ProbedMedia:
     """Probe actual media duration, dimensions, fps, and streams via ffprobe."""
     p = Path(path)
@@ -71,33 +89,29 @@ def probe_media_real_duration(path: str | Path) -> ProbedMedia:
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     data = json.loads(res.stdout or "{}")
-    duration = float(data.get("format", {}).get("duration") or 0.0)
+    duration = _safe_float(data.get("format", {}).get("duration"), 0.0)
     width, height, fps = 1920, 1080, 30.0
     has_video, has_audio = False, False
     for st in data.get("streams", []):
         ctype = st.get("codec_type")
         if ctype == "video" and not has_video:
             has_video = True
-            width = int(st.get("width") or 1920)
-            height = int(st.get("height") or 1080)
-            rate = str(st.get("r_frame_rate") or "30/1")
-            if "/" in rate:
-                num, den = rate.split("/", 1)
-                fps = float(num) / max(1.0, float(den))
-            else:
-                fps = float(rate)
-            st_dur = float(st.get("duration") or 0.0)
+            width = int(_safe_float(st.get("width"), 1920) or 1920)
+            height = int(_safe_float(st.get("height"), 1080) or 1080)
+            parsed_fps = _safe_float(st.get("r_frame_rate"), 30.0)
+            fps = parsed_fps if 1.0 <= parsed_fps <= 240.0 else 30.0
+            st_dur = _safe_float(st.get("duration"), 0.0)
             if duration <= 0 and st_dur > 0:
                 duration = st_dur
         elif ctype == "audio":
             has_audio = True
-            st_dur = float(st.get("duration") or 0.0)
+            st_dur = _safe_float(st.get("duration"), 0.0)
             if duration <= 0 and st_dur > 0:
                 duration = st_dur
 
     return ProbedMedia(
         path=str(p.resolve()),
-        duration=round(duration, 4),
+        duration=round(max(0.0, duration), 4),
         width=width,
         height=height,
         fps=round(fps, 3),
@@ -262,9 +276,12 @@ class MultiTrackEngine:
         label: str = "",
         separate_audio: bool = False,
         metadata: dict[str, Any] | None = None,
+        allow_loop: bool = False,
     ) -> TimelineClip:
         """Add a clip with real duration probing, integer-frame snapping, and collision prevention."""
         track = self._get_track(project, track_id)
+        if track.locked:
+            raise ValueError(f"轨道 {track_id} 已锁定，请先解锁后再添加片段")
         fps = project.fps
 
         real_dur = 0.0
@@ -278,10 +295,15 @@ class MultiTrackEngine:
         elif duration_sec is None:
             duration_sec = 3.0
 
-        # Clamp requested duration against real media duration so clips never overrun or swallow neighbors
-        if real_dur > 0:
+        meta_dict = dict(metadata or {})
+        is_loopable = bool(allow_loop or meta_dict.get("loop") or media_type == "image")
+
+        # Clamp requested duration against real media duration for non-loopable clips
+        if real_dur > 0 and not is_loopable:
             avail = max(1.0 / fps, real_dur - max(0.0, trim_in_sec))
             duration_sec = min(float(duration_sec), avail)
+        elif is_loopable and real_dur > 0 and float(duration_sec) > real_dur:
+            meta_dict["loop"] = True
 
         start_frame = sec_to_frames(start_sec, fps)
         dur_frames = max(1, sec_to_frames(duration_sec, fps))
@@ -337,7 +359,7 @@ class MultiTrackEngine:
             muted=muted or (separate_audio and track.kind == "video"),
             volume=volume,
             label=label,
-            metadata=metadata or {},
+            metadata=meta_dict,
         )
         track.clips.append(clip)
         track.clips.sort(key=lambda c: c.start_frame)
@@ -400,7 +422,6 @@ class MultiTrackEngine:
         updates: dict[str, Any],
     ) -> TimelineClip:
         """Update clip position, duration, normalized coordinates, mute, volume, or label with frame-snap guards."""
-        self._push_history(project)
         target_track: Track | None = None
         target_clip: TimelineClip | None = None
         for tr in project.tracks:
@@ -413,12 +434,35 @@ class MultiTrackEngine:
                 break
         if not target_clip or not target_track:
             raise ValueError(f"未找到片段 ID: {clip_id}")
+        if target_track.locked:
+            raise ValueError(f"轨道 {target_track.id} 已锁定，无法修改片段")
+
+        if "track_id" in updates and updates["track_id"] and updates["track_id"] != target_track.id:
+            dest_check = self._get_track(project, str(updates["track_id"]))
+            if dest_check.kind != target_track.kind:
+                raise ValueError(f"不能将 {target_track.kind} 片段移动到 {dest_check.kind} 轨道 ({dest_check.id})")
+            if dest_check.locked:
+                raise ValueError(f"目标轨道 {dest_check.id} 已锁定")
+
+        self._push_history(project)
 
         fps = project.fps
+        if "trim_in_sec" in updates and updates["trim_in_sec"] is not None:
+            new_trim = max(0.0, float(updates["trim_in_sec"]))
+            if target_clip.source_duration_sec > 0 and not (target_clip.metadata or {}).get("loop"):
+                max_trim = max(0.0, target_clip.source_duration_sec - 1.0 / fps)
+                new_trim = min(new_trim, max_trim)
+            target_clip.trim_in_sec = round(new_trim, 4)
+
+        is_loopable = bool(
+            (target_clip.metadata or {}).get("loop")
+            or target_clip.media_type == "image"
+            or target_clip.track_id == "A3"
+        )
         dur = target_clip.end_sec - target_clip.start_sec
         if "duration_sec" in updates and updates["duration_sec"] is not None:
             dur = max(1.0 / fps, float(updates["duration_sec"]))
-            if target_clip.source_duration_sec > 0:
+            if target_clip.source_duration_sec > 0 and not is_loopable:
                 avail = max(1.0 / fps, target_clip.source_duration_sec - target_clip.trim_in_sec)
                 dur = min(dur, avail)
         if "start_sec" in updates and updates["start_sec"] is not None:
@@ -458,10 +502,6 @@ class MultiTrackEngine:
 
         if "track_id" in updates and updates["track_id"] and updates["track_id"] != target_track.id:
             dest_track = self._get_track(project, str(updates["track_id"]))
-            if dest_track.kind != target_track.kind:
-                raise ValueError(f"不能将 {target_track.kind} 片段移动到 {dest_track.kind} 轨道 ({dest_track.id})")
-            if dest_track.locked:
-                raise ValueError(f"目标轨道 {dest_track.id} 已锁定")
             target_track.clips = [c for c in target_track.clips if c.id != target_clip.id]
             target_clip.track_id = dest_track.id
             dest_track.clips.append(target_clip)
@@ -493,52 +533,103 @@ class MultiTrackEngine:
         clip_id: str,
         split_sec: float,
     ) -> tuple[TimelineClip, TimelineClip]:
-        """Split a clip at exact integer frame boundary with zero 1-frame gap."""
-        self._push_history(project)
+        """Split a clip at exact integer frame boundary with zero 1-frame gap (syncing linked V1/A1)."""
         fps = project.fps
+        found_tr: Track | None = None
+        found_idx = -1
+        found_cl: TimelineClip | None = None
         for tr in project.tracks:
             for idx, cl in enumerate(tr.clips):
                 if cl.id == clip_id:
-                    split_f = sec_to_frames(split_sec, fps)
-                    if split_f <= cl.start_frame or split_f >= cl.end_frame:
-                        raise ValueError("切点必须位于片段内部时间范围内")
-                    split_t = frames_to_sec(split_f, fps)
-                    left_dur = split_t - cl.start_sec
-                    right_clip = cl.model_copy(deep=True)
-                    right_clip.id = f"clip_{uuid.uuid4().hex[:8]}"
-                    right_clip.name = f"{cl.name} (右段)"
-                    right_clip.trim_in_sec = round(cl.trim_in_sec + left_dur, 4)
-                    right_clip.start_frame = split_f
-                    right_clip.start_sec = split_t
+                    found_tr, found_idx, found_cl = tr, idx, cl
+                    break
+            if found_cl is not None:
+                break
+        if found_cl is None or found_tr is None:
+            raise ValueError(f"未找到片段 ID: {clip_id}")
+        if found_tr.locked:
+            raise ValueError(f"轨道 {found_tr.id} 已锁定，无法切分")
 
-                    cl.end_frame = split_f
-                    cl.end_sec = split_t
-                    tr.clips.insert(idx + 1, right_clip)
-                    self.save_project(project)
-                    return cl, right_clip
-        raise ValueError(f"未找到片段 ID: {clip_id}")
+        split_f = sec_to_frames(split_sec, fps)
+        if split_f <= found_cl.start_frame or split_f >= found_cl.end_frame:
+            raise ValueError("切点必须位于片段内部时间范围内")
+
+        self._push_history(project)
+
+        def _do_split(tr: Track, idx: int, cl: TimelineClip) -> tuple[TimelineClip, TimelineClip]:
+            split_t = frames_to_sec(split_f, fps)
+            left_dur = split_t - cl.start_sec
+            right_clip = cl.model_copy(deep=True)
+            right_clip.id = f"clip_{uuid.uuid4().hex[:8]}"
+            right_clip.name = f"{cl.name} (右段)"
+            right_clip.trim_in_sec = round(cl.trim_in_sec + left_dur, 4)
+            right_clip.start_frame = split_f
+            right_clip.start_sec = split_t
+
+            cl.end_frame = split_f
+            cl.end_sec = split_t
+            tr.clips.insert(idx + 1, right_clip)
+            return cl, right_clip
+
+        left_c, right_c = _do_split(found_tr, found_idx, found_cl)
+
+        # Keep V1 and A1 synchronized when splitting primary presenter track
+        if found_tr.id in ("V1", "A1"):
+            companion_id = "A1" if found_tr.id == "V1" else "V1"
+            comp_tr = next((t for t in project.tracks if t.id == companion_id), None)
+            if comp_tr and not comp_tr.locked:
+                for c_idx, c_cl in enumerate(comp_tr.clips):
+                    if c_cl.start_frame < split_f < c_cl.end_frame:
+                        _do_split(comp_tr, c_idx, c_cl)
+                        break
+
+        self.save_project(project)
+        return left_c, right_c
 
     def delete_clip(self, project: TimelineProject, clip_id: str, ripple: bool = False) -> bool:
-        self._push_history(project)
         fps = project.fps
+        target_tr: Track | None = None
+        removed: TimelineClip | None = None
         for tr in project.tracks:
-            removed = next((c for c in tr.clips if c.id == clip_id), None)
-            if removed is None:
-                continue
-            tr.clips = [c for c in tr.clips if c.id != clip_id]
-            if ripple:
-                gap_frames = max(0, removed.end_frame - removed.start_frame)
-                if gap_frames > 0:
-                    for cl in tr.clips:
+            cand = next((c for c in tr.clips if c.id == clip_id), None)
+            if cand is not None:
+                target_tr = tr
+                removed = cand
+                break
+        if removed is None or target_tr is None:
+            return False
+        if target_tr.locked:
+            raise ValueError(f"轨道 {target_tr.id} 已锁定，无法删除片段")
+
+        self._push_history(project)
+        target_tr.clips = [c for c in target_tr.clips if c.id != clip_id]
+
+        # When deleting V1 with ripple, synchronize linked A1 and ripple downstream unlocked tracks
+        if ripple:
+            gap_frames = max(0, removed.end_frame - removed.start_frame)
+            if gap_frames > 0:
+                ripple_tracks = [target_tr]
+                if target_tr.id == "V1":
+                    for tr in project.tracks:
+                        if tr.id in ("A1", "V2", "V3", "V4", "A2") and not tr.locked:
+                            # Remove A1 clip occupying the exact same span as deleted V1 clip
+                            if tr.id == "A1":
+                                tr.clips = [
+                                    c for c in tr.clips
+                                    if not (abs(c.start_frame - removed.start_frame) <= 2 and abs(c.end_frame - removed.end_frame) <= 2)
+                                ]
+                            ripple_tracks.append(tr)
+                for rtr in ripple_tracks:
+                    for cl in rtr.clips:
                         if cl.start_frame >= removed.end_frame:
                             cl.start_frame = max(0, cl.start_frame - gap_frames)
                             cl.end_frame = max(cl.start_frame + 1, cl.end_frame - gap_frames)
                             cl.start_sec = frames_to_sec(cl.start_frame, fps)
                             cl.end_sec = frames_to_sec(cl.end_frame, fps)
-                    tr.clips.sort(key=lambda c: c.start_frame)
-            self.save_project(project)
-            return True
-        return False
+                    rtr.clips.sort(key=lambda c: c.start_frame)
+
+        self.save_project(project)
+        return True
 
     def extract_audio_to_a1(self, project: TimelineProject, clip: TimelineClip) -> TimelineClip:
         """Extract clean 48kHz stereo WAV from a video clip onto track A1 with 15ms edge fades."""
@@ -700,20 +791,21 @@ class MultiTrackEngine:
 
 
 def _fmt_ass_time(sec: float) -> str:
-    s = max(0.0, float(sec))
-    h = int(s // 3600)
-    m = int((s % 3600) // 60)
-    rem = s % 60.0
-    cs = int(round((rem - int(rem)) * 100))
-    sec_i = int(rem)
-    if cs >= 100:
-        sec_i += 1
-        cs = 0
+    total_cs = max(0, int(round(float(sec) * 100.0)))
+    h = total_cs // 360000
+    rem = total_cs % 360000
+    m = rem // 6000
+    rem = rem % 6000
+    sec_i = rem // 100
+    cs = rem % 100
     return f"{h}:{m:02d}:{sec_i:02d}.{cs:02d}"
 
 
 def _esc_ass_text(txt: str) -> str:
-    return (txt or "").replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N").strip()
+    s = (txt or "").replace("\r\n", "\n").replace("\r", "\n")
+    # Escape braces and backslashes safely for libass without breaking line breaks
+    s = s.replace("\\", "＼").replace("{", "\\{").replace("}", "\\}").replace("\n", "\\N")
+    return s.strip()
 
 
 def _write_project_ass_overlays(project: TimelineProject, ass_path: Path) -> bool:
@@ -778,7 +870,15 @@ def _write_project_ass_overlays(project: TimelineProject, ass_path: Path) -> boo
 
 
 def _esc_ffmpeg_filter_path(p: Path) -> str:
-    return p.resolve().as_posix().replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    s = p.resolve().as_posix().replace("\\", "/")
+    # Escape characters special to FFmpeg filtergraph single-quoted arguments
+    return (
+        s.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "'\\\\\\''")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
 
 
 def render_multitrack_ffmpeg(project: TimelineProject, out_mp4: str | Path) -> Path:
@@ -795,19 +895,63 @@ def render_multitrack_ffmpeg(project: TimelineProject, out_mp4: str | Path) -> P
         if tr and not tr.muted:
             video_clips.extend([c for c in tr.clips if c.media_type in ("video", "image", "motion") and c.source_path and Path(c.source_path).exists()])
 
-    audio_clips: list[TimelineClip] = []
+    # Materialize synthesized A2 SFX & procedural A3 BGM clips so FFmpeg export preserves them
+    synth_dir = Path(project.workspace_dir) / "export_audio_cache"
+    sfx_bank: dict[str, Path] | None = None
+
+    audio_clips: list[tuple[TimelineClip, str, bool]] = []  # (clip, resolved_path, should_loop)
+    has_a1_audio = False
     for tid in ("A1", "A2", "A3"):
         tr = next((t for t in project.tracks if t.id == tid), None)
-        if tr and not tr.muted:
-            audio_clips.extend([c for c in tr.clips if c.source_path and Path(c.source_path).exists() and not c.muted])
+        if not tr or tr.muted:
+            continue
+        for cl in tr.clips:
+            if cl.muted or cl.volume <= 0.001:
+                continue
+            src_p = cl.source_path if (cl.source_path and Path(cl.source_path).exists()) else ""
+            if not src_p and tid == "A2":
+                sfx_id = str((cl.metadata or {}).get("sfx_id") or cl.label or "").strip()
+                if sfx_id and sfx_id.lower() != "none":
+                    try:
+                        if sfx_bank is None:
+                            from .audio_fx import generate_pro_sfx_bank
+                            sfx_bank = generate_pro_sfx_bank(synth_dir / "sfx")
+                        cand = sfx_bank.get(sfx_id) or sfx_bank.get("pop")
+                        if cand and cand.exists():
+                            src_p = str(cand)
+                    except Exception:
+                        pass
+            elif not src_p and tid == "A3":
+                mood = str((cl.metadata or {}).get("bgm_mood") or cl.label or "").strip()
+                if mood:
+                    try:
+                        from .audio_fx import generate_procedural_bgm
+                        bgm_wav = synth_dir / f"bgm_{mood}.wav"
+                        if not bgm_wav.exists():
+                            generate_procedural_bgm(mood, bgm_wav, duration_sec=min(60.0, max(12.0, total_dur)))
+                        if bgm_wav.exists():
+                            src_p = str(bgm_wav)
+                    except Exception:
+                        pass
+            if src_p and Path(src_p).exists():
+                if tid == "A1":
+                    has_a1_audio = True
+                should_loop = bool(tid == "A3" or (cl.metadata or {}).get("loop"))
+                audio_clips.append((cl, src_p, should_loop))
 
-    # Fallback: include non-muted video clip audio if A1 has no separated audio
-    if not audio_clips:
-        for vc in video_clips:
-            if not vc.muted:
-                info = probe_media_real_duration(vc.source_path)
-                if info.has_audio:
-                    audio_clips.append(vc)
+    # Fallback: include non-muted video clip audio whenever A1 has NO audio (even if A3 BGM is present!)
+    if not has_a1_audio:
+        a1_tr = next((t for t in project.tracks if t.id == "A1"), None)
+        a1_explicitly_muted = bool(a1_tr and a1_tr.muted)
+        if not a1_explicitly_muted:
+            for vc in video_clips:
+                if not vc.muted:
+                    try:
+                        info = probe_media_real_duration(vc.source_path)
+                        if info.has_audio:
+                            audio_clips.append((vc, vc.source_path, False))
+                    except Exception:
+                        pass
 
     inputs = ["-f", "lavfi", "-t", f"{total_dur:.3f}", "-i", f"color=c=#090A0D:s={W}x{H}:r={fps}"]
     filter_parts: list[str] = []
@@ -819,7 +963,14 @@ def render_multitrack_ffmpeg(project: TimelineProject, out_mp4: str | Path) -> P
         if vc.media_type == "image":
             inputs.extend(["-loop", "1", "-t", f"{dur:.3f}", "-i", vc.source_path])
         else:
-            inputs.extend(["-ss", f"{vc.trim_in_sec:.3f}", "-t", f"{dur:.3f}", "-i", vc.source_path])
+            needs_loop = bool(
+                (vc.metadata or {}).get("loop")
+                or (vc.source_duration_sec > 0 and dur > max(0.1, vc.source_duration_sec - vc.trim_in_sec) + 0.05)
+            )
+            if needs_loop:
+                inputs.extend(["-stream_loop", "-1", "-ss", f"{vc.trim_in_sec:.3f}", "-t", f"{dur:.3f}", "-i", vc.source_path])
+            else:
+                inputs.extend(["-ss", f"{vc.trim_in_sec:.3f}", "-t", f"{dur:.3f}", "-i", vc.source_path])
 
         pw = max(2, int(round(vc.rect.width * W)) // 2 * 2)
         ph = max(2, int(round(vc.rect.height * H)) // 2 * 2)
@@ -827,18 +978,20 @@ def render_multitrack_ffmpeg(project: TimelineProject, out_mp4: str | Path) -> P
         px = int(round((vc.rect.x + 0.5) * W - pw / 2.0))
         py = int(round((vc.rect.y + 0.5) * H - ph / 2.0))
 
-        # Apply clip transition_in alpha fade when configured (crossfade / slam / wipe_left / glitch)
+        # Apply clip transition_in alpha fade AFTER resetting PTS to 0 so trimmed clips fade properly
         trans_filter = ""
         if vc.transition_in and vc.transition_in.kind != "none" and vc.transition_in.duration_frames > 0:
             tdur = min(dur * 0.45, max(0.08, vc.transition_in.duration_frames / max(1, fps)))
-            trans_filter = f",format=rgba,fade=t=in:st=0:d={tdur:.3f}:alpha=1"
+            trans_filter = f",setpts=PTS-STARTPTS,format=rgba,fade=t=in:st=0:d={tdur:.3f}:alpha=1,setpts=PTS+{vc.start_sec:.3f}/TB"
+        else:
+            trans_filter = f",setpts=PTS-STARTPTS+{vc.start_sec:.3f}/TB"
 
         v_lbl = f"[vclip{idx}]"
         out_lbl = f"[vstage{idx}]"
         filter_parts.append(
             f"[{idx}:v]scale={pw}:{ph}:force_original_aspect_ratio=decrease,"
             f"pad={pw}:{ph}:(ow-iw)/2:(oh-ih)/2:color=#090A0D,"
-            f"setsar=1{trans_filter},setpts=PTS-STARTPTS+{vc.start_sec:.3f}/TB{v_lbl};"
+            f"setsar=1{trans_filter}{v_lbl};"
             f"{last_v}{v_lbl}overlay=x={px}:y={py}:enable='between(t,{vc.start_sec:.3f},{vc.end_sec:.3f})'{out_lbl}"
         )
         last_v = out_lbl
@@ -855,9 +1008,12 @@ def render_multitrack_ffmpeg(project: TimelineProject, out_mp4: str | Path) -> P
     audio_map: list[str] = []
     if audio_clips:
         mix_labels: list[str] = []
-        for ac in audio_clips:
+        for ac, src_p, should_loop in audio_clips:
             dur = max(0.05, ac.end_sec - ac.start_sec)
-            inputs.extend(["-ss", f"{ac.trim_in_sec:.3f}", "-t", f"{dur:.3f}", "-i", ac.source_path])
+            if should_loop:
+                inputs.extend(["-stream_loop", "-1", "-ss", f"{ac.trim_in_sec:.3f}", "-t", f"{dur:.3f}", "-i", src_p])
+            else:
+                inputs.extend(["-ss", f"{ac.trim_in_sec:.3f}", "-t", f"{dur:.3f}", "-i", src_p])
             delay_ms = max(0, int(round(ac.start_sec * 1000)))
             albl = f"[ac{idx}]"
             filter_parts.append(
@@ -910,9 +1066,12 @@ def _render_edited_v1_and_a1_for_remotion(
     a1_clips: list[TimelineClip],
 ) -> tuple[str, str, bool, bool]:
     """If V1 or A1 has been split/trimmed/deleted in the NLE, stitch ONLY the surviving edited cuts
-    via FFmpeg so Remotion renders the exact edited presenter video (preserving alpha if present) + dry vocal.
+    via FFmpeg (preserving timeline gaps so V1 stays 100% locked to A1 adelay!) so Remotion renders
+    the exact edited presenter video (preserving alpha if present) + dry vocal.
     Returns (speaker_src, audio_src, has_real_alpha, was_restitched).
     """
+    from .matting import _probe_has_alpha
+
     valid_v1 = [c for c in sorted(v1_clips, key=lambda x: x.start_sec) if c.source_path and Path(c.source_path).exists()]
     valid_a1 = [c for c in sorted(a1_clips, key=lambda x: x.start_sec) if c.source_path and Path(c.source_path).exists() and not c.muted]
     if not valid_v1:
@@ -920,12 +1079,17 @@ def _render_edited_v1_and_a1_for_remotion(
 
     first_v1 = valid_v1[0]
     alpha_p = str((first_v1.metadata or {}).get("alpha_video_path") or "")
-    has_real_alpha = bool(alpha_p and Path(alpha_p).exists()) or bool((first_v1.metadata or {}).get("has_real_alpha", False))
-    base_video = alpha_p if (alpha_p and Path(alpha_p).exists()) else first_v1.source_path
+    candidate_v = alpha_p if (alpha_p and Path(alpha_p).exists()) else first_v1.source_path
+    has_real_alpha = bool(candidate_v and Path(candidate_v).exists() and _probe_has_alpha(Path(candidate_v)))
+    base_video = candidate_v
 
-    # Detect whether the user actually edited/trimmed/split V1 or A1
+    # Detect whether the user actually edited/trimmed/split/shifted V1 or A1
+    v1_has_gap = first_v1.start_sec > 0.04 or any(
+        (valid_v1[i].start_sec - valid_v1[i - 1].end_sec) > 0.04 for i in range(1, len(valid_v1))
+    )
     v1_edited = (
         len(valid_v1) > 1
+        or v1_has_gap
         or first_v1.trim_in_sec > 0.05
         or (
             first_v1.source_duration_sec > 0
@@ -936,6 +1100,7 @@ def _render_edited_v1_and_a1_for_remotion(
         valid_a1
         and (
             len(valid_a1) > 1
+            or valid_a1[0].start_sec > 0.04
             or valid_a1[0].trim_in_sec > 0.05
             or (
                 valid_a1[0].source_duration_sec > 0
@@ -950,19 +1115,68 @@ def _render_edited_v1_and_a1_for_remotion(
 
     out_speaker = base_video
     if v1_edited:
+        try:
+            v_info = probe_media_real_duration(base_video)
+            vw = max(2, int(v_info.width) // 2 * 2)
+            vh = max(2, int(v_info.height) // 2 * 2)
+        except Exception:
+            vw, vh = max(2, project.width // 2 * 2), max(2, project.height // 2 * 2)
+
         seg_files: list[Path] = []
         ext = ".webm" if has_real_alpha else ".mp4"
+        cursor = 0.0
+        gap_idx = 0
+
+        def _make_gap_segment(gap_dur: float) -> Path:
+            nonlocal gap_idx
+            gap_idx += 1
+            gap_out = sync_dir / f"v1_gap_{gap_idx}{ext}"
+            if has_real_alpha:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-f", "lavfi", "-t", f"{gap_dur:.3f}",
+                        "-i", f"color=c=black@0.0:s={vw}x{vh}:r={project.fps},format=yuva420p",
+                        "-an", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+                        "-deadline", "realtime", "-cpu-used", "6", "-auto-alt-ref", "0",
+                        str(gap_out),
+                    ],
+                    check=True,
+                )
+            else:
+                subprocess.run(
+                    [
+                        "ffmpeg", "-y", "-v", "error",
+                        "-f", "lavfi", "-t", f"{gap_dur:.3f}",
+                        "-i", f"color=c=black:s={vw}x{vh}:r={project.fps}",
+                        "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                        "-r", str(project.fps),
+                        str(gap_out),
+                    ],
+                    check=True,
+                )
+            return gap_out
+
         for idx, cl in enumerate(valid_v1):
+            gap_dur = cl.start_sec - cursor
+            if gap_dur > 0.04:
+                seg_files.append(_make_gap_segment(gap_dur))
+                cursor = cl.start_sec
+
             src_alpha = str((cl.metadata or {}).get("alpha_video_path") or "")
             src_p = src_alpha if (has_real_alpha and src_alpha and Path(src_alpha).exists()) else cl.source_path
             seg_out = sync_dir / f"v1_cut_{idx}{ext}"
             dur = max(0.1, cl.end_sec - cl.start_sec)
+            # Only force libvpx-vp9 input decoder for .webm files (never .mov / ProRes / mp4!)
+            dec_args = ["-c:v", "libvpx-vp9"] if str(src_p).lower().endswith(".webm") else []
             if has_real_alpha:
                 cmd = [
                     "ffmpeg", "-y", "-v", "error",
                     "-ss", f"{max(0.0, cl.trim_in_sec):.3f}", "-t", f"{dur:.3f}",
-                    "-c:v", "libvpx-vp9", "-i", src_p, "-an",
+                    *dec_args, "-i", src_p, "-an",
+                    "-vf", f"scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:color=black@0.0,format=yuva420p",
                     "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-deadline", "realtime", "-cpu-used", "6", "-auto-alt-ref", "0",
+                    "-r", str(project.fps),
                     str(seg_out),
                 ]
             else:
@@ -970,11 +1184,13 @@ def _render_edited_v1_and_a1_for_remotion(
                     "ffmpeg", "-y", "-v", "error",
                     "-ss", f"{max(0.0, cl.trim_in_sec):.3f}", "-t", f"{dur:.3f}",
                     "-i", src_p, "-an",
+                    "-vf", f"scale={vw}:{vh}:force_original_aspect_ratio=decrease,pad={vw}:{vh}:(ow-iw)/2:(oh-ih)/2:color=black",
                     "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-r", str(project.fps),
                     str(seg_out),
                 ]
             subprocess.run(cmd, check=True)
             seg_files.append(seg_out)
+            cursor = max(cursor, cl.end_sec)
 
         stitched_v = sync_dir / f"speaker_edited_{int(project.duration_sec * 10)}{ext}"
         if len(seg_files) == 1:
@@ -1028,21 +1244,68 @@ def _render_edited_v1_and_a1_for_remotion(
     return out_speaker, out_audio, has_real_alpha, was_restitched
 
 
+_PRESERVED_ROW_DATA_KEYS = frozenset({
+    "media_src",
+    "media_duration_sec",
+    "display_style",
+    "broll_query",
+    "aspect",
+    "accent",
+    "theme",
+    "badge",
+    "callout",
+    "caption",
+    "camera_motion",
+    "zoom_target",
+    "overlay_mode",
+    "items",
+    "bars",
+    "left",
+    "right",
+    "left_title",
+    "right_title",
+    "left_items",
+    "right_items",
+    "metric_value",
+    "metric_label",
+    "unit",
+    "code_lines",
+    "before_lines",
+    "after_lines",
+    "notifications",
+    "steps",
+    "tags",
+    "cta_text",
+})
+
+
 def sync_project_to_planning_table(
     project: TimelineProject,
     existing_table: Any | None = None,
 ) -> dict[str, Any]:
-    """Synchronize live multi-track NLE edits (V1/V2/V3/V4/A1 cuts, moves, deletes, subtitle edits)
+    """Synchronize live multi-track NLE edits (V1/V2/V3/V4/A1/A2/A3 cuts, moves, deletes, mute flags, subtitle edits)
     back into a Remotion-ready VisualPlanningTable + speaker/audio/segments bundle (re-stitching edited V1/A1!).
     """
     from .schema import PlanningRow, VisualPlanningTable
 
-    v1_clips = next((t.clips for t in project.tracks if t.id == "V1"), [])
-    v2_clips = next((t.clips for t in project.tracks if t.id == "V2"), [])
-    v3_clips = next((t.clips for t in project.tracks if t.id == "V3"), [])
-    v4_clips = next((t.clips for t in project.tracks if t.id == "V4"), [])
-    a1_clips = next((t.clips for t in project.tracks if t.id == "A1"), [])
-    a2_clips = next((t.clips for t in project.tracks if t.id == "A2"), [])
+    def _track_obj(tid: str) -> Track | None:
+        return next((t for t in project.tracks if t.id == tid), None)
+
+    v1_tr = _track_obj("V1")
+    v2_tr = _track_obj("V2")
+    v3_tr = _track_obj("V3")
+    v4_tr = _track_obj("V4")
+    a1_tr = _track_obj("A1")
+    a2_tr = _track_obj("A2")
+    a3_tr = _track_obj("A3")
+
+    v1_clips = [] if (v1_tr and v1_tr.muted) else (v1_tr.clips if v1_tr else [])
+    v2_clips = [] if (v2_tr and v2_tr.muted) else (v2_tr.clips if v2_tr else [])
+    v3_clips = [] if (v3_tr and v3_tr.muted) else (v3_tr.clips if v3_tr else [])
+    v4_clips = [] if (v4_tr and v4_tr.muted) else (v4_tr.clips if v4_tr else [])
+    a1_clips = [] if (a1_tr and a1_tr.muted) else (a1_tr.clips if a1_tr else [])
+    a2_clips = [] if (a2_tr and a2_tr.muted) else (a2_tr.clips if a2_tr else [])
+    a3_clips = [] if (a3_tr and a3_tr.muted) else (a3_tr.clips if a3_tr else [])
 
     speaker_src, audio_src, has_real_alpha, v1_restitched = _render_edited_v1_and_a1_for_remotion(project, v1_clips, a1_clips)
     total_dur = round(max(2.0, project.duration_sec), 2)
@@ -1056,9 +1319,51 @@ def sync_project_to_planning_table(
         except Exception:
             meta_sidecar = {}
 
+    # Detect whether user intentionally muted/emptied A1 after having voice audio
+    a1_explicitly_silenced = bool(
+        (a1_tr and a1_tr.muted)
+        or (not a1_clips and bool(meta_sidecar.get("audio_src") or (v1_clips and all(c.muted for c in v1_clips))))
+    )
+    if a1_explicitly_silenced:
+        # Synthesize silent vocal track so render_bridge does not resurrect old raw_speaker_src audio!
+        sync_dir = Path(project.workspace_dir) / "synced_remotion"
+        sync_dir.mkdir(parents=True, exist_ok=True)
+        silent_wav = sync_dir / f"vocal_muted_{int(total_dur * 10)}.wav"
+        if not silent_wav.exists():
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-t", f"{total_dur:.3f}",
+                    "-i", "anullsrc=r=48000:cl=stereo",
+                    "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+                    str(silent_wav),
+                ],
+                check=True,
+            )
+        audio_src = str(silent_wav)
+
+    # Honor live A3 BGM track mute / delete / volume / source
+    active_a3 = [c for c in a3_clips if not c.muted and c.volume > 0.001]
+    if a3_tr is not None:
+        if a3_tr.muted or not active_a3:
+            synced_bgm_path = ""
+            synced_bgm_mood = ""
+            synced_bgm_vol = 0.0
+        else:
+            bclip = active_a3[0]
+            synced_bgm_path = bclip.source_path if (bclip.source_path and Path(bclip.source_path).exists()) else ""
+            synced_bgm_mood = str((bclip.metadata or {}).get("bgm_mood") or bclip.label or meta_sidecar.get("bgm_mood") or "magazine_funk")
+            synced_bgm_vol = max(0.0, min(1.0, float(bclip.volume)))
+    else:
+        synced_bgm_path = str(getattr(existing_table, "bgm_path", "") or meta_sidecar.get("bgm_path") or "")
+        synced_bgm_mood = str(getattr(existing_table, "bgm_mood", "") or meta_sidecar.get("bgm_mood") or "magazine_funk")
+        synced_bgm_vol = float(getattr(existing_table, "bgm_volume", meta_sidecar.get("bgm_volume", 0.06)))
+
     # Build synced subtitle segments directly from live V4 track
     segments: list[dict[str, Any]] = []
     for idx, sc in enumerate(sorted(v4_clips, key=lambda c: c.start_sec)):
+        if sc.muted:
+            continue
         txt = str((sc.metadata or {}).get("text") or sc.label or sc.name or "").strip()
         if not txt:
             continue
@@ -1074,7 +1379,7 @@ def sync_project_to_planning_table(
     from .director_pro import build_structured_scene_data
 
     # Reconstruct PlanningRows from edited V2 motion clips (or fallback to existing rows)
-    source_rows = sorted(v2_clips, key=lambda c: c.start_sec)
+    source_rows = sorted([c for c in v2_clips if not c.muted], key=lambda c: c.start_sec)
     is_portrait = project.height > project.width
     from .matting import _probe_has_alpha
 
@@ -1086,16 +1391,19 @@ def sync_project_to_planning_table(
     rows: list[PlanningRow] = []
     for idx, mc in enumerate(source_rows):
         meta = mc.metadata or {}
-        comp = str(meta.get("component_type") or "clean_talk")
+        has_v2_media = bool(mc.source_path and Path(mc.source_path).exists())
+        # Newly added V2 media clips without component_type default to broll_stage so they render visibly!
+        default_comp = "broll_stage" if has_v2_media else "clean_talk"
+        comp = str(meta.get("component_type") or default_comp)
         s0 = round(mc.start_sec, 2)
         s1 = round(max(s0 + 0.4, mc.end_sec), 2)
         # Match any overlapping V3 sticker, V4 subtitle, and A2 SFX inside [s0, s1]
-        st_match = next((s for s in v3_clips if s.start_sec >= s0 - 0.12 and s.start_sec < s1), None)
-        sfx_match = next((a for a in a2_clips if a.start_sec >= s0 - 0.12 and a.start_sec < s1), None)
+        st_match = next((s for s in v3_clips if not s.muted and s.start_sec >= s0 - 0.12 and s.start_sec < s1), None)
+        sfx_match = next((a for a in a2_clips if not a.muted and a.start_sec >= s0 - 0.12 and a.start_sec < s1), None)
         sub_texts = [
             str((sub.metadata or {}).get("text") or sub.name).strip()
             for sub in v4_clips
-            if ((sub.start_sec + sub.end_sec) / 2.0) >= s0 - 0.05 and ((sub.start_sec + sub.end_sec) / 2.0) <= s1 + 0.05
+            if not sub.muted and ((sub.start_sec + sub.end_sec) / 2.0) >= s0 - 0.05 and ((sub.start_sec + sub.end_sec) / 2.0) <= s1 + 0.05
         ]
         subtitle = "，".join([t for t in sub_texts if t]) or str(meta.get("subtitle") or mc.name)
         trig_word = str((st_match.metadata or {}).get("text") if st_match else "") or str(
@@ -1125,17 +1433,21 @@ def sync_project_to_planning_table(
         elif layout == "fullscreen":
             spk_shape = "cutout" if effective_alpha else "full"
         else:
-            spk_shape = "cutout" if effective_alpha else "circle"
+            spk_shape = "cutout" if effective_alpha else "rounded"
+        if not effective_alpha and spk_shape == "cutout":
+            spk_shape = "full" if layout == "fullscreen" else "rounded"
+        if layout in ("pip_bottom_left", "pip_bottom_center") and spk_shape == "full":
+            spk_shape = "cutout" if effective_alpha else "rounded"
 
         spk_x = float(meta["speaker_x"]) if meta.get("speaker_x") is not None else (50.0 if layout == "fullscreen" else (77.0 if is_portrait else 18.0))
-        spk_y = float(meta["speaker_y"]) if meta.get("speaker_y") is not None else (50.0 if layout == "fullscreen" else (76.0 if is_portrait else 68.0))
+        spk_y = float(meta["speaker_y"]) if meta.get("speaker_y") is not None else (50.0 if layout == "fullscreen" else (74.0 if is_portrait else 68.0))
         spk_scale = float(meta["speaker_scale"]) if meta.get("speaker_scale") is not None else (1.04 if layout == "fullscreen" else (0.72 if effective_alpha else 0.36))
         spk_outline = bool(meta.get("speaker_outline", False))
 
         raw_sfx = (
             str((sfx_match.metadata or {}).get("sfx_id") or sfx_match.label or "").strip()
             if sfx_match
-            else str(meta.get("sfx") or "").strip()
+            else ("none" if (a2_tr and a2_tr.muted) else str(meta.get("sfx") or "").strip())
         )
         valid_sfx = {
             "none", "pop", "whoosh", "swoosh_deep", "tick", "chime", "slam", "stamp_thud",
@@ -1160,10 +1472,15 @@ def sync_project_to_planning_table(
             topic_title=project.name,
             visual_cue=str(meta.get("visual_cue") or mc.name),
         )
+        # Only carry whitelisted media/layout/chart keys from saved_row_data so edited NLE titles/subtitles are NOT overwritten!
         saved_row_data = meta.get("row_data")
+        orig_title = str(meta.get("orig_title") or "")
+        title_changed = bool(orig_title and row_title != orig_title)
         if isinstance(saved_row_data, dict):
-            structured.update(saved_row_data)
-        if mc.source_path and Path(mc.source_path).exists() and not structured.get("media_src"):
+            for k, v in saved_row_data.items():
+                if k in _PRESERVED_ROW_DATA_KEYS or (not title_changed and k not in ("headline", "big_text", "title", "subtitle")):
+                    structured[k] = v
+        if has_v2_media and not structured.get("media_src"):
             structured["media_src"] = mc.source_path
         structured.update({"synced_from_nle": True, "clip_id": mc.id})
 
@@ -1213,6 +1530,9 @@ def sync_project_to_planning_table(
             )
         ]
 
+    resolved_audio = audio_src if a1_explicitly_silenced else (audio_src or str(getattr(existing_table, "audio_src", "") or meta_sidecar.get("audio_src") or ""))
+    resolved_sfx_vol = 0.0 if (a2_tr and a2_tr.muted) else float(getattr(existing_table, "sfx_volume", meta_sidecar.get("sfx_volume", 0.90)))
+
     table = VisualPlanningTable(
         title=project.name,
         fps=project.fps,
@@ -1221,7 +1541,7 @@ def sync_project_to_planning_table(
         duration_sec=total_dur,
         style_preset=project.style_preset,
         speaker_has_alpha=effective_alpha,
-        bgm_mood=str(getattr(existing_table, "bgm_mood", "") or meta_sidecar.get("bgm_mood") or "magazine_funk"),
+        bgm_mood=synced_bgm_mood,
         brand_author_tag=getattr(existing_table, "brand_author_tag", None) or meta_sidecar.get("brand_author_tag"),
         brand_disclaimer=getattr(existing_table, "brand_disclaimer", None) or meta_sidecar.get("brand_disclaimer"),
         show_hud=getattr(existing_table, "show_hud", None) if getattr(existing_table, "show_hud", None) is not None else meta_sidecar.get("show_hud"),
@@ -1236,17 +1556,17 @@ def sync_project_to_planning_table(
         user_assets=list(getattr(existing_table, "user_assets", None) or meta_sidecar.get("user_assets") or []),
         speaker_src=speaker_src or str(getattr(existing_table, "speaker_src", "") or meta_sidecar.get("speaker_src") or ""),
         raw_speaker_src=str(getattr(existing_table, "raw_speaker_src", "") or meta_sidecar.get("raw_speaker_src") or speaker_src or ""),
-        audio_src=audio_src or str(getattr(existing_table, "audio_src", "") or meta_sidecar.get("audio_src") or ""),
-        bgm_path=str(getattr(existing_table, "bgm_path", "") or meta_sidecar.get("bgm_path") or ""),
-        bgm_volume=float(getattr(existing_table, "bgm_volume", meta_sidecar.get("bgm_volume", 0.06))),
-        sfx_volume=float(getattr(existing_table, "sfx_volume", meta_sidecar.get("sfx_volume", 0.90))),
+        audio_src=resolved_audio,
+        bgm_path=synced_bgm_path,
+        bgm_volume=synced_bgm_vol,
+        sfx_volume=resolved_sfx_vol,
         rows=rows,
     )
     return {
         "planning_table": table.model_dump(),
         "segments": segments,
         "speaker_src": speaker_src,
-        "audio_src": audio_src,
+        "audio_src": resolved_audio,
         "speaker_has_alpha": table.speaker_has_alpha,
         "v1_restitched": v1_restitched,
         "synced_clips": {
@@ -1262,7 +1582,7 @@ def sync_project_to_planning_table(
 
 def planning_table_to_nle_project(
     engine: MultiTrackEngine,
-    table: VisualPlanningTable,
+    table: Any,
     *,
     speaker_src: str = "",
     audio_src: str = "",
@@ -1274,6 +1594,8 @@ def planning_table_to_nle_project(
     display_style, SFX, chapters, director notes) so editing in the NLE timeline and
     clicking '同步到编排表 / Remotion 终渲' round-trips losslessly.
     """
+    from .matting import _probe_has_alpha
+
     proj = engine.create_project(
         name=table.title or "编排表多轨精调工程",
         width=int(table.width or 1080),
@@ -1292,6 +1614,10 @@ def planning_table_to_nle_project(
     eff_audio = audio_src or table.audio_src
     eff_bgm = bgm_path or table.bgm_path
 
+    has_spk = bool(eff_speaker and Path(eff_speaker).exists())
+    has_aud = bool(eff_audio and Path(eff_audio).exists())
+    real_alpha = bool(has_spk and _probe_has_alpha(Path(eff_speaker)))
+
     # Persist table-level metadata sidecar for lossless round-trip
     meta_sidecar = {
         "bgm_mood": table.bgm_mood,
@@ -1301,7 +1627,7 @@ def planning_table_to_nle_project(
         "speaker_src": eff_speaker,
         "raw_speaker_src": table.raw_speaker_src or eff_speaker,
         "audio_src": eff_audio,
-        "speaker_has_alpha": bool(table.speaker_has_alpha),
+        "speaker_has_alpha": real_alpha,
         "brand_author_tag": table.brand_author_tag,
         "brand_disclaimer": table.brand_disclaimer,
         "show_hud": table.show_hud,
@@ -1321,15 +1647,12 @@ def planning_table_to_nle_project(
     )
 
     # V1: Primary speaker video (mute if separate A1 audio is supplied, else separate audio onto A1)
-    has_spk = bool(eff_speaker and Path(eff_speaker).exists())
-    has_aud = bool(eff_audio and Path(eff_audio).exists())
     speaker_src = eff_speaker
     audio_src = eff_audio
     bgm_path = eff_bgm
     if has_spk:
-        is_alpha_container = str(speaker_src).lower().endswith((".webm", ".mov"))
         spk_meta: dict[str, Any] = {
-            "has_real_alpha": bool(is_alpha_container and (table.speaker_has_alpha or str(speaker_src).lower().endswith(".webm"))),
+            "has_real_alpha": real_alpha,
             "from_planning": True,
         }
         engine.add_clip(
@@ -1368,7 +1691,7 @@ def planning_table_to_nle_project(
         row_data = dict(row.data or {})
         media_src = str(row_data.get("media_src") or "")
         is_media = bool(media_src and Path(media_src).exists())
-        is_img = is_media and Path(media_src).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+        is_img = is_media and Path(media_src).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp", ".gif")
 
         v2_clip = engine.add_clip(
             proj,
@@ -1379,6 +1702,7 @@ def planning_table_to_nle_project(
             duration_sec=dur,
             media_type=("image" if is_img else ("video" if is_media else "motion")),
             label=f"{row.component_type}",
+            allow_loop=True,
             metadata={
                 "component_type": row.component_type,
                 "texture": row.texture,
@@ -1390,6 +1714,7 @@ def planning_table_to_nle_project(
                 "speaker_shape": row.speaker_shape,
                 "speaker_outline": row.speaker_outline,
                 "title": row.title,
+                "orig_title": row.title,
                 "subtitle": row.subtitle,
                 "visual_cue": row.visual_action,
                 "trigger_word": row.trigger_word,
@@ -1399,6 +1724,7 @@ def planning_table_to_nle_project(
                 "narrative_role": row.narrative_role,
                 "director_note": row.director_note,
                 "row_data": row_data,
+                "loop": True,
             },
         )
         if row.transition_in and row.transition_in not in ("none", "cut"):
@@ -1445,12 +1771,13 @@ def planning_table_to_nle_project(
                 start_sec=t_sfx,
                 duration_sec=min(0.45, max(0.2, s0 + dur - t_sfx)),
                 media_type="audio",
-                volume=0.8,
+                volume=max(0.0, min(2.0, float(table.sfx_volume))),
                 label=sfx_id,
                 metadata={"sfx_id": sfx_id, "row_id": row.row_id},
             )
 
-    # A3: BGM track
+    # A3: BGM track (loopable across entire duration without truncation!)
+    bgm_vol = max(0.0, min(1.0, float(table.bgm_volume)))
     if bgm_path and Path(bgm_path).exists():
         engine.add_clip(
             proj,
@@ -1460,11 +1787,13 @@ def planning_table_to_nle_project(
             start_sec=0.0,
             duration_sec=total_dur,
             media_type="audio",
-            volume=0.18,
+            volume=bgm_vol if bgm_vol > 0 else 0.12,
+            muted=(bgm_vol <= 0.001),
             label="商用 BGM",
-            metadata={"bgm_mood": table.bgm_mood, "from_planning": True},
+            allow_loop=True,
+            metadata={"bgm_mood": table.bgm_mood, "from_planning": True, "loop": True},
         )
-    elif table.bgm_mood:
+    elif table.bgm_mood and bgm_vol > 0.001:
         engine.add_clip(
             proj,
             track_id="A3",
@@ -1473,11 +1802,40 @@ def planning_table_to_nle_project(
             start_sec=0.0,
             duration_sec=total_dur,
             media_type="audio",
-            volume=0.16,
+            volume=bgm_vol,
             label=table.bgm_mood,
-            metadata={"bgm_mood": table.bgm_mood, "procedural": True},
+            allow_loop=True,
+            metadata={"bgm_mood": table.bgm_mood, "procedural": True, "loop": True},
         )
 
     engine.save_project(proj)
     return proj
+
+
+def update_project_settings(
+    engine: MultiTrackEngine,
+    project_id: str,
+    *,
+    name: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    fps: int | None = None,
+) -> TimelineProject:
+    """Update multi-track project canvas dimensions (e.g. 16:9 <-> 9:16), fps, or title."""
+    proj = engine.load_project(project_id)
+    if name is not None:
+        cleaned = str(name).strip()
+        if cleaned:
+            proj.name = cleaned
+    if width is not None:
+        w = max(360, min(3840, int(width)))
+        proj.width = w - (w % 2)
+    if height is not None:
+        h = max(360, min(3840, int(height)))
+        proj.height = h - (h % 2)
+    if fps is not None:
+        proj.fps = max(15, min(60, int(fps)))
+    engine.save_project(proj)
+    return proj
+
 

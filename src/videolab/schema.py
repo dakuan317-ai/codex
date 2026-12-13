@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 MotionTexture = Literal["2d_canvas", "spring_ui", "camera_3d", "shader_fx"]
@@ -225,6 +225,12 @@ class PlanningRow(BaseModel):
     director_note: str = ""
     data: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _normalize_pip_speaker_shape(self) -> "PlanningRow":
+        if self.speaker_layout in ("pip_bottom_left", "pip_bottom_center") and self.speaker_shape == "full":
+            self.speaker_shape = "rounded"
+        return self
+
 
 class VisualPlanningTable(BaseModel):
     title: str
@@ -337,6 +343,12 @@ class VideoLabScene(BaseModel):
     sfx: SfxKind = "none"
     transition_in: TransitionKind = "cut"
     data: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _normalize_pip_speaker_shape(self) -> "VideoLabScene":
+        if self.speaker_layout in ("pip_bottom_left", "pip_bottom_center") and self.speaker_shape == "full":
+            self.speaker_shape = "rounded"
+        return self
 
 
 class VideoLabTheme(BaseModel):

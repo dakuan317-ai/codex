@@ -20,15 +20,44 @@ export const BehindHeadTitle: React.FC<{
   const opacity = interpolate(local, [0, 8], [0, 1], { extrapolateRight: "clamp" });
   const lineW = interpolate(local, [4, 24], [0, 100], { extrapolateRight: "clamp" });
 
-  // ~1/6 of frame height for strong visual punch
-  const fontSize = isPortrait ? 154 : Math.round(height / 5.8);
+  const cleanText = String(bigText || "").trim() || "KEY INSIGHT";
+  const charLen = cleanText.length;
+
+  // P1-24: Position portrait non-alpha title in upper safe band (above speaker face) and dynamically scale font size for long titles.
+  const baseLandscape = Math.round(height / 5.8);
+  const fontSize = isPortrait
+    ? hasAlpha
+      ? charLen <= 4
+        ? 148
+        : charLen <= 8
+          ? 112
+          : charLen <= 12
+            ? 84
+            : 66
+      : charLen <= 4
+        ? 102
+        : charLen <= 8
+          ? 78
+          : charLen <= 12
+            ? 62
+            : 50
+    : charLen <= 6
+      ? baseLandscape
+      : charLen <= 10
+        ? Math.round(baseLandscape * 0.78)
+        : charLen <= 16
+          ? Math.round(baseLandscape * 0.6)
+          : Math.round(baseLandscape * 0.48);
+
+  const letterSpacing = charLen > 8 ? (isPortrait ? 2 : 3) : isPortrait ? 4 : 8;
+  const topPad = isPortrait ? (hasAlpha ? 220 : 112) : hasAlpha ? 105 : 68;
 
   return (
     <AbsoluteFill
       style={{
         alignItems: "center",
         justifyContent: "flex-start",
-        paddingTop: isPortrait ? 230 : hasAlpha ? 105 : 72,
+        paddingTop: topPad,
         pointerEvents: "none",
       }}
     >
@@ -37,45 +66,57 @@ export const BehindHeadTitle: React.FC<{
           display: "flex",
           flexDirection: "column",
           alignItems: "center",
+          maxWidth: isPortrait ? "92%" : "90%",
           opacity,
           transform: `translateY(${translateY}px)`,
         }}
       >
-        <div
-          style={{
-            fontFamily: MONO_STACK,
-            fontSize: isPortrait ? 20 : 16,
-            letterSpacing: 4,
-            color: theme.accent,
-            marginBottom: 8,
-            textTransform: "uppercase",
-          }}
-        >
-          {kicker}
-        </div>
+        {kicker && (
+          <div
+            style={{
+              fontFamily: MONO_STACK,
+              fontSize: isPortrait ? 18 : 16,
+              letterSpacing: 4,
+              color: theme.accent,
+              marginBottom: 6,
+              textTransform: "uppercase",
+              textShadow: "0 2px 10px rgba(0,0,0,0.85)",
+            }}
+          >
+            {kicker}
+          </div>
+        )}
         <div
           style={{
             fontFamily: FONT_STACK,
             fontSize,
             fontWeight: 900,
-            lineHeight: 1.05,
-            letterSpacing: isPortrait ? 4 : 8,
+            lineHeight: 1.08,
+            letterSpacing,
             textAlign: "center",
+            maxWidth: "100%",
+            overflowWrap: "anywhere",
+            wordBreak: "break-word",
+            textWrap: "balance",
+            display: "-webkit-box",
+            WebkitLineClamp: isPortrait && !hasAlpha ? 2 : 3,
+            WebkitBoxOrient: "vertical",
+            overflow: "hidden",
             background: `linear-gradient(180deg, #FFFFFF 35%, ${theme.accent} 100%)`,
             WebkitBackgroundClip: "text",
             WebkitTextFillColor: "transparent",
-            filter: "drop-shadow(0 12px 32px rgba(0,0,0,0.8))",
-            padding: "0 36px",
+            filter: "drop-shadow(0 12px 32px rgba(0,0,0,0.85))",
+            padding: "0 28px",
           }}
         >
-          {bigText}
+          {cleanText}
         </div>
         <div
           style={{
-            marginTop: 12,
+            marginTop: 10,
             height: 5,
             width: `${lineW}%`,
-            maxWidth: isPortrait ? 420 : 520,
+            maxWidth: isPortrait ? 380 : 520,
             borderRadius: 99,
             backgroundColor: theme.accent,
             boxShadow: `0 0 18px ${theme.accent}`,

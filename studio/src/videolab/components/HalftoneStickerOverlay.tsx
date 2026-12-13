@@ -19,11 +19,16 @@ export const HalftoneStickerOverlay: React.FC<{
   const pop = spring({ frame: local, fps, config: { damping: 11, stiffness: 220 } });
   const scale = interpolate(pop, [0, 1], [0.2, 1.0]);
 
-  // Strict chest/corner safe zone — never overlaps speaker's upper-center face box!
+  // Strict chest/corner safe zone — safely ABOVE bottom subtitles (bottom: 240-360) and below speaker face!
   const posStyle: React.CSSProperties =
     anchor === "chest_left"
-      ? { left: isPortrait ? 44 : 76, bottom: isPortrait ? 310 : 120 }
-      : { right: isPortrait ? 44 : 88, bottom: isPortrait ? 310 : 120 };
+      ? { left: isPortrait ? 44 : 76, bottom: isPortrait ? 420 : 150 }
+      : { right: isPortrait ? 44 : 88, bottom: isPortrait ? 420 : 150 };
+  const resolvedSticker = stickerSrc
+    ? /^https?:\/\//i.test(stickerSrc)
+      ? stickerSrc
+      : staticFile(stickerSrc)
+    : "";
 
   return (
     <AbsoluteFill style={{ pointerEvents: "none", fontFamily: FONT_STACK }}>
@@ -38,9 +43,9 @@ export const HalftoneStickerOverlay: React.FC<{
           gap: 12,
         }}
       >
-        {stickerSrc ? (
+        {resolvedSticker ? (
           <Img
-            src={staticFile(stickerSrc)}
+            src={resolvedSticker}
             style={{
               width: isPortrait ? 240 : 230,
               height: "auto",

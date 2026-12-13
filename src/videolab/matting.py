@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 
@@ -75,6 +76,46 @@ def _probe_has_alpha(video_path: Path) -> bool:
         return False
 
 
+def _normalize_hex_color(value: str, default: str = "0x00FF00") -> str:
+    """Validate a 6-digit hex colour (with optional #/0x prefix) -> ffmpeg '0xRRGGBB'. Prevents filter injection."""
+    v = str(value or "").strip()
+    m = re.fullmatch(r"(?:#|0[xX])?([0-9A-Fa-f]{6})", v)
+    if not m:
+        if not v:
+            return default
+        raise ValueError("bg_color_hex 必须是 6 位十六进制颜色（如 #00FF00）")
+    return "0x" + m.group(1).upper()
+
+
+def _probe_display_size(path: Path, fallback_w: int, fallback_h: int) -> tuple[int, int]:
+    """Return display (rotation-aware) width/height, e.g. portrait iPhone MOV with rotate=-90 metadata."""
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_streams", "-of", "json", str(path)],
+            capture_output=True, text=True, check=True, timeout=30, creationflags=_SUBPROC_FLAGS,
+        )
+        st = (json.loads(res.stdout or "{}").get("streams") or [{}])[0]
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+        if w <= 0 or h <= 0:
+            return fallback_w, fallback_h
+        rot = 0.0
+        try:
+            rot = float((st.get("tags") or {}).get("rotate", 0) or 0)
+        except (TypeError, ValueError):
+            rot = 0.0
+        for sd in st.get("side_data_list") or []:
+            if isinstance(sd, dict) and "rotation" in sd:
+                try:
+                    rot = float(sd["rotation"])
+                except (TypeError, ValueError):
+                    pass
+        if int(round(abs(rot))) % 180 == 90:
+            w, h = h, w
+        return w, h
+    except Exception:
+        return fallback_w, fallback_h
+
+
 def _slice_segment(src: Path, dst: Path, start_sec: float, end_sec: float) -> Path:
     """Slice [start_sec, end_sec] into an MP4 segment so cloud matting only bills the required window."""
     dur = max(0.2, float(end_sec) - max(0.0, float(start_sec)))
@@ -95,6 +136,8 @@ def _slice_segment(src: Path, dst: Path, start_sec: float, end_sec: float) -> Pa
         "veryfast",
         "-crf",
         "20",
+        "-pix_fmt",
+        "yuv420p",
         "-an",
         str(dst),
     ]
@@ -175,7 +218,7 @@ def _normalize_to_vp9_alpha(
         return out_webm
 
     # Opaque fallback (e.g. green-screen MP4 from cloud API): chromakey -> VP9-Alpha
-    color = bg_color_hex.replace("#", "0x")
+    color = _normalize_hex_color(bg_color_hex)
     cmd = [
         "ffmpeg",
         "-y",
@@ -250,8 +293,12 @@ def _matte_via_fal_bria(clip_path: Path, out_webm: Path, fal_key: str) -> dict[s
     status_url = job.get("status_url")
     response_url = job.get("response_url")
     if status_url and not (job.get("video") or {}).get("url"):
+        from .commercial_ops import JobCanceledError, is_current_job_canceled
+
         deadline = time.time() + 180.0
         while time.time() < deadline:
+            if is_current_job_canceled():
+                raise JobCanceledError("用户已取消云端抠像")
             st = httpx.get(status_url, headers=headers, timeout=20.0)
             st.raise_for_status()
             sdata = st.json()
@@ -292,7 +339,11 @@ def _matte_via_replicate_rvm(clip_path: Path, out_webm: Path, token: str) -> dic
     pred = pred_r.json()
     poll_url = (pred.get("urls") or {}).get("get")
     deadline = time.time() + 180.0
+    from .commercial_ops import JobCanceledError, is_current_job_canceled
+
     while pred.get("status") not in ("succeeded", "failed", "canceled") and poll_url and time.time() < deadline:
+        if is_current_job_canceled():
+            raise JobCanceledError("用户已取消云端抠像")
         time.sleep(2.0)
         pr = httpx.get(poll_url, headers={"Authorization": f"Bearer {token}"}, timeout=20.0)
         pr.raise_for_status()
@@ -470,7 +521,12 @@ def _segment_frame_with_engine(
     engine: str,
     state: dict[str, Any],
 ) -> np.ndarray:
-    """Return HxW uint8 alpha matte for a single RGB frame."""
+    """Return HxW uint8 alpha matte for a single RGB frame.
+
+    On first engine failure, latches ``state["downgrade"]`` (onnx: CPU retry first, then soft_portrait)
+    so errors are not repeated per frame and the caller can report the engine truly used.
+    """
+    engine = state.get("downgrade") or engine
     if engine == "mediapipe":
         try:
             if "mp_seg" not in state:
@@ -481,8 +537,9 @@ def _segment_frame_with_engine(
             if res and res.segmentation_mask is not None:
                 m = np.clip((res.segmentation_mask - 0.15) / 0.70, 0.0, 1.0)
                 return (m * 255.0).astype(np.uint8)
-        except Exception:
-            pass
+        except Exception as exc:
+            state["downgrade"] = "soft_portrait"
+            state["downgrade_reason"] = f"mediapipe: {exc}"
 
     if engine == "rembg":
         try:
@@ -490,8 +547,9 @@ def _segment_frame_with_engine(
 
             pil_rgba = remove(Image.fromarray(rgb, mode="RGB"))
             return np.array(pil_rgba.convert("RGBA"))[:, :, 3]
-        except Exception:
-            pass
+        except Exception as exc:
+            state["downgrade"] = "soft_portrait"
+            state["downgrade_reason"] = f"rembg: {exc}"
 
     if engine == "onnx":
         try:
@@ -503,6 +561,8 @@ def _segment_frame_with_engine(
                     raise FileNotFoundError("RVM ONNX model not found")
                 avail = ort.get_available_providers()
                 provs = [p for p in ("CUDAExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider") if p in avail] or ["CPUExecutionProvider"]
+                if state.get("onnx_cpu_only"):
+                    provs = ["CPUExecutionProvider"]
                 state["ort_sess"] = ort.InferenceSession(str(model_path), providers=provs)
                 input_names = [i.name for i in state["ort_sess"].get_inputs()]
                 state["is_rvm"] = "r1i" in input_names and "downsample_ratio" in input_names
@@ -542,8 +602,15 @@ def _segment_frame_with_engine(
             pred = (pred - pred.min()) / max(1e-6, (pred.max() - pred.min()))
             m_img = Image.fromarray((np.clip(pred, 0.0, 1.0) * 255).astype(np.uint8)).resize((w, h))
             return np.array(m_img, dtype=np.uint8)
-        except Exception:
-            pass
+        except Exception as exc:
+            if not state.get("onnx_cpu_only"):
+                # Retry once on CPU (GPU/DirectML providers can fail at run time)
+                state["onnx_cpu_only"] = True
+                for k in ("ort_sess", "is_rvm", "rvm_rec"):
+                    state.pop(k, None)
+                return _segment_frame_with_engine(rgb, "onnx", state)
+            state["downgrade"] = "soft_portrait"
+            state["downgrade_reason"] = f"onnx: {exc}"
 
     alpha, bg_med = _compute_soft_portrait_alpha(rgb, state.get("bg_med"))
     state["bg_med"] = bg_med
@@ -637,7 +704,8 @@ def matte_portrait_video(
         info = probe_media_real_duration(work_src)
         chosen_engine = _detect_available_matting_engine(engine)
 
-        src_w, src_h = max(320, info.width), max(180, info.height)
+        disp_w, disp_h = _probe_display_size(work_src, info.width, info.height)
+        src_w, src_h = max(180, disp_w), max(180, disp_h)
         is_portrait = src_h > src_w
         if quality == "fast":
             target_fps = min(15, max(10, int(round(info.fps / 2)) or 15))
@@ -659,7 +727,7 @@ def matte_portrait_video(
         cf = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
         if chosen_engine == "chromakey":
-            color = bg_color_hex.replace("#", "0x")
+            color = _normalize_hex_color(bg_color_hex)
             vf = f"fps={target_fps},scale={out_w}:{out_h},format=rgba,chromakey={color}:{similarity:.2f}:{blend:.2f}"
             cmd = [
                 "ffmpeg",
@@ -778,6 +846,9 @@ def matte_portrait_video(
                     break
                 rgb = np.frombuffer(raw, dtype=np.uint8).reshape((out_h, out_w, 3))
                 alpha = _segment_frame_with_engine(rgb, chosen_engine, state)
+                if state.get("downgrade") and state["downgrade"] != chosen_engine and not state.get("_reported"):
+                    state["_reported"] = True
+                    fallback_reason = (fallback_reason + "; " if fallback_reason else "") + f"本地抠像引擎 {chosen_engine} 失败，已降级 {state['downgrade']}: {state.get('downgrade_reason', '')}"
                 if prev_alpha is not None:
                     alpha = (0.72 * alpha.astype(np.float32) + 0.28 * prev_alpha.astype(np.float32)).astype(np.uint8)
                 prev_alpha = alpha
@@ -800,7 +871,7 @@ def matte_portrait_video(
                 dec.stdout.close()
             if enc.stdin:
                 enc.stdin.close()
-            dec.wait()
+            dec_rc = dec.wait()
             enc_rc = enc.wait()
             if "mp_seg" in state:
                 try:
@@ -809,11 +880,15 @@ def matte_portrait_video(
                     pass
             if not was_canceled and enc_rc != 0:
                 raise RuntimeError(f"VP9-Alpha 抠像视频编码失败 (exit={enc_rc})")
+            if not was_canceled and dec_rc != 0:
+                raise RuntimeError(f"抠像源视频解码失败 (ffmpeg exit={dec_rc})，输出可能被截断")
+            if not was_canceled and frame_count == 0:
+                raise RuntimeError("抠像未解出任何视频帧，请检查源视频")
         _prog(100, f"{engine_label}完成 ({frame_count} 帧)")
 
         return {
             "alpha_video": str(out_path),
-            "engine_used": chosen_engine,
+            "engine_used": state.get("downgrade") or chosen_engine,
             "cloud_provider": "local",
             "fallback_reason": fallback_reason,
             "quality": quality,

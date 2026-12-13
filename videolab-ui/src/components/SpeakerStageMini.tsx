@@ -29,8 +29,10 @@ export const SpeakerStageMini: React.FC<Props> = ({ row, isPortrait, hasAlpha, o
     const el = boxRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     const nx = Math.round(Math.max(8, Math.min(92, ((clientX - rect.left) / rect.width) * 100)));
     const ny = Math.round(Math.max(10, Math.min(90, ((clientY - rect.top) / rect.height) * 100)));
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
     onChange({
       speaker_layout: shape === "full" && layout === "fullscreen" ? "fullscreen" : "custom",
       speaker_x: nx,
@@ -41,7 +43,11 @@ export const SpeakerStageMini: React.FC<Props> = ({ row, isPortrait, hasAlpha, o
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isHidden) return;
     draggingRef.current = true;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture not supported
+    }
     updatePosFromEvent(e.clientX, e.clientY);
   };
 
@@ -53,7 +59,13 @@ export const SpeakerStageMini: React.FC<Props> = ({ row, isPortrait, hasAlpha, o
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     if (draggingRef.current) {
       draggingRef.current = false;
-      e.currentTarget.releasePointerCapture(e.pointerId);
+      try {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore release error
+      }
     }
   };
 
@@ -64,12 +76,12 @@ export const SpeakerStageMini: React.FC<Props> = ({ row, isPortrait, hasAlpha, o
   const isCutout = shape === "cutout";
   const isFull = shape === "full" && layout === "fullscreen";
   const spkW = isFull
-    ? canvasW
+    ? Math.round(canvasW * Math.max(0.5, Math.min(1.5, spkScale)))
     : isCircle
       ? Math.round(Math.min(canvasW, canvasH) * 0.85 * spkScale)
       : Math.round(canvasW * (isCutout ? 0.85 : 0.78) * spkScale);
   const spkH = isFull
-    ? canvasH
+    ? Math.round(canvasH * Math.max(0.5, Math.min(1.5, spkScale)))
     : isCircle
       ? spkW
       : Math.round(canvasH * (isCutout ? 0.75 : 0.54) * spkScale);
@@ -92,6 +104,7 @@ export const SpeakerStageMini: React.FC<Props> = ({ row, isPortrait, hasAlpha, o
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
           style={{ width: canvasW, height: canvasH }}
           className="relative rounded-md border border-border bg-gradient-to-b from-slate-900 to-slate-950 overflow-hidden cursor-crosshair select-none touch-none"
           title="在画布内直接鼠标拖动调整口播人物位置"
@@ -105,28 +118,41 @@ export const SpeakerStageMini: React.FC<Props> = ({ row, isPortrait, hasAlpha, o
 
           {/* Speaker Preview Box */}
           {!isHidden && (
-            <div
-              style={{
-                left: isFull ? 0 : `${spkX}%`,
-                top: isFull ? 0 : `${spkY}%`,
-                width: spkW,
-                height: spkH,
-                transform: isFull ? undefined : "translate(-50%, -50%)",
-                borderRadius: isCircle ? "9999px" : isFull ? 0 : 8,
-              }}
-              className={`absolute flex flex-col items-center justify-center pointer-events-none transition-all duration-75 ${
-                isCutout
-                  ? "bg-emerald-500/20 border-2 border-dashed border-emerald-400 text-emerald-200"
-                  : isFull
-                    ? "bg-amber-400/15 border border-amber-400/50 text-amber-200"
-                    : "bg-amber-400/25 border-2 border-amber-400 text-amber-100 shadow-lg"
-              }`}
-            >
-              <span className="text-[10px] font-bold leading-none">
-                {isCutout ? "抠像人像" : isCircle ? "气泡" : isFull ? "全屏人像" : "浮窗"}
-              </span>
-              <span className="text-[9px] font-mono opacity-80">{Math.round(spkScale * 100)}%</span>
-            </div>
+            <>
+              <div
+                style={{
+                  left: `${spkX}%`,
+                  top: `${spkY}%`,
+                  width: spkW,
+                  height: spkH,
+                  transform: "translate(-50%, -50%)",
+                  borderRadius: isCircle ? "9999px" : isFull ? 0 : 8,
+                }}
+                className={`absolute flex flex-col items-center justify-center pointer-events-none transition-all duration-75 ${
+                  isCutout
+                    ? "bg-emerald-500/20 border-2 border-dashed border-emerald-400 text-emerald-200"
+                    : isFull
+                      ? "bg-amber-400/15 border border-amber-400/60 text-amber-200"
+                      : "bg-amber-400/25 border-2 border-amber-400 text-amber-100 shadow-lg"
+                }`}
+              >
+                <span className="text-[10px] font-bold leading-none">
+                  {isCutout ? "抠像人像" : isCircle ? "气泡" : isFull ? "全屏人像" : "浮窗"}
+                </span>
+                <span className="text-[9px] font-mono opacity-80">{Math.round(spkScale * 100)}%</span>
+                {isFull && (
+                  <span className="text-[8px] font-mono text-amber-300/90 mt-0.5">
+                    焦点 {Math.round(spkX)}%,{Math.round(spkY)}%
+                  </span>
+                )}
+              </div>
+              {isFull && (
+                <div
+                  style={{ left: `${spkX}%`, top: `${spkY}%`, transform: "translate(-50%, -50%)" }}
+                  className="absolute h-2.5 w-2.5 rounded-full border border-amber-300 bg-amber-400/70 pointer-events-none shadow"
+                />
+              )}
+            </>
           )}
 
           {/* Subtitle Safe Zone Guide */}
@@ -137,7 +163,9 @@ export const SpeakerStageMini: React.FC<Props> = ({ row, isPortrait, hasAlpha, o
             字幕安全区
           </div>
         </div>
-        <span className="text-[10px] text-fg-3">鼠标拖动人像位置</span>
+        <span className="text-[10px] text-fg-3">
+          {isFull ? "拖动调整全屏构图焦点" : "鼠标拖动人像位置"}
+        </span>
       </div>
 
       {/* Controls: Presets + Sliders + Shape + Outline */}

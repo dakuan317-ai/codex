@@ -25,7 +25,9 @@ export const CodeDiffTerminal: React.FC<{
   const isPortrait = height > width;
   const local = Math.max(0, frame - startFrame);
   const pop = spring({ frame: local, fps, config: { damping: 16, stiffness: 160 } });
-  const typedLen = Math.floor(interpolate(local, [10, 48], [0, after.length], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }));
+  const cleanBefore = (before || "").replace(/^\s*-\s*/, "");
+  const cleanAfter = (after || "").replace(/^\s*\+\s*/, "");
+  const typedLen = Math.floor(interpolate(local, [10, 48], [0, cleanAfter.length], { extrapolateLeft: "clamp", extrapolateRight: "clamp" }));
 
   return (
     <div
@@ -72,7 +74,7 @@ export const CodeDiffTerminal: React.FC<{
             textDecoration: "line-through",
           }}
         >
-          - {before}
+          - {cleanBefore}
         </div>
         <div
           style={{
@@ -86,7 +88,7 @@ export const CodeDiffTerminal: React.FC<{
             wordBreak: "break-all",
           }}
         >
-          + {after.slice(0, typedLen)}
+          + {cleanAfter.slice(0, typedLen)}
           <span style={{ opacity: Math.floor(local / 8) % 2 === 0 ? 1 : 0 }}>█</span>
         </div>
         <div style={{ display: "flex", justifyContent: "flex-end" }}>

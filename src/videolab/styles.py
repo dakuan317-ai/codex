@@ -490,7 +490,7 @@ def analyze_reference_video(
 
         pack = StyleRulePack(
             source_name=p.name,
-            preset_id=preset_hint,
+            preset_id=preset.id,
             palette=palette,
             avg_shot_sec=avg_shot_sec,
             ab_alternation_max_streak=2,

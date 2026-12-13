@@ -30,14 +30,33 @@ from .settings import VideoLabSettings, load_settings
 # ---------------- Unified Text & Vision LLM Callers ----------------
 
 
+
+def _sanitize_sfx(value: Any, default: str = "none") -> str:
+    """Whitelist LLM-provided sfx against schema.SfxKind; invalid -> default."""
+    from typing import get_args
+
+    from .schema import SfxKind
+
+    v = str(value or "").strip().lower()
+    return v if v in get_args(SfxKind) else default
+
+
 def _extract_json(text: str) -> dict[str, Any]:
     raw = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.S | re.I).strip()
     if raw.startswith("```"):
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
-    m = re.search(r"\{.*\}", raw, re.S)
-    if not m:
-        raise ValueError("模型未返回有效 JSON 对象")
-    return json.loads(m.group(0))
+    decoder = json.JSONDecoder()
+    # Try decoding the first valid JSON dict object via balanced brace scanning
+    for idx, ch in enumerate(raw):
+        if ch != "{":
+            continue
+        try:
+            obj, _ = decoder.raw_decode(raw, idx)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    raise ValueError("模型未返回有效 JSON 对象")
 
 
 def call_text_llm_json(
@@ -185,7 +204,9 @@ def semantic_rough_cut_segments(
                 drop_set.add(idx)
         if isinstance(parsed.get("hook_index"), int) and 0 <= parsed["hook_index"] < len(segments):
             hook_idx = parsed["hook_index"]
-        reasons = {str(k): str(v) for k, v in (parsed.get("reasons") or {}).items()}
+        raw_reasons = parsed.get("reasons")
+        if isinstance(raw_reasons, dict):
+            reasons = {str(k): str(v) for k, v in raw_reasons.items()}
     else:
         # Deterministic local NG/filler heuristic fallback
         for i, seg in enumerate(segments):
@@ -203,12 +224,19 @@ def semantic_rough_cut_segments(
     if len(drop_set) >= len(segments):
         drop_set.clear()
 
-    kept = [s for i, s in enumerate(segments) if i not in drop_set]
+    kept: list[dict[str, Any]] = []
+    remapped_hook = 0
+    for orig_i, seg in enumerate(segments):
+        if orig_i in drop_set:
+            continue
+        if orig_i == hook_idx:
+            remapped_hook = len(kept)
+        kept.append(seg)
     return kept, {
         **trace,
         "removed_count": len(drop_set),
         "dropped_indices": sorted(drop_set),
-        "hook_index": hook_idx,
+        "hook_index": remapped_hook,
         "reasons": reasons,
     }
 
@@ -299,18 +327,18 @@ _SPEAKER_CAM_PRESETS: dict[str, dict[str, Any]] = {
     "cutout_corner": {
         "speaker_layout": "pip_bottom_left",
         "speaker_shape": "cutout",
-        "speaker_x": 72.0,
-        "speaker_y": 68.0,
-        "speaker_scale": 0.68,
+        "speaker_x": 70.0,
+        "speaker_y": 66.0,
+        "speaker_scale": 0.64,
         "speaker_outline": True,
         "punch_in": False,
     },
     "circle_br": {
         "speaker_layout": "pip_bottom_left",
         "speaker_shape": "circle",
-        "speaker_x": 78.0,
+        "speaker_x": 76.0,
         "speaker_y": 64.0,
-        "speaker_scale": 0.36,
+        "speaker_scale": 0.34,
         "speaker_outline": True,
         "punch_in": False,
     },
@@ -319,7 +347,7 @@ _SPEAKER_CAM_PRESETS: dict[str, dict[str, Any]] = {
         "speaker_shape": "circle",
         "speaker_x": 50.0,
         "speaker_y": 64.0,
-        "speaker_scale": 0.42,
+        "speaker_scale": 0.38,
         "speaker_outline": True,
         "punch_in": False,
     },
@@ -360,21 +388,33 @@ _VALID_AI_COMPONENTS = {
 }
 
 _VALID_DISPLAY_STYLES = {"fullscreen", "tech_window", "tilt_3d", "spotlight_zoom", "gallery_cards"}
-_HAS_REAL_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?\s*(?:%|倍|万|亿|千|小时|分钟|秒|天|套|种|条|步|帧|K|M|fps|LUFS)?")
+# Match genuine quantitative metrics (e.g. 90%, 10倍, 3小时, 19秒), NOT model/resolution tokens like GPT-4o, 1080p, v1.3!
+_HAS_REAL_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9._-])\d+(?:\.\d+)?\s*(?:%|％|倍|万|亿|千|元|块|美元|小时|分钟|秒|天|周|个月|年|套|种|条|步|帧|次|名|人|fps|LUFS|x|X)(?![A-Za-z0-9])"
+)
 
 
 def _apply_cam_preset(row: Any, preset_key: str, *, has_alpha: bool, is_portrait: bool) -> None:
-    """Apply a named cinematography camera preset to a PlanningRow, respecting alpha availability."""
+    """Apply a named cinematography camera preset to a PlanningRow, respecting alpha availability and aspect safe zones."""
     key = preset_key if preset_key in _SPEAKER_CAM_PRESETS else "full_center"
     if key == "cutout_corner" and not has_alpha:
         key = "circle_br"
-    elif key == "cutout_hero" and not has_alpha and row.component_type != "behind_head":
+    elif key == "cutout_hero" and not has_alpha:
+        # Never keep speaker_shape='cutout' when opaque video has no alpha channel (even for behind_head!)
         key = "full_center"
     spec = _SPEAKER_CAM_PRESETS[key]
     row.speaker_layout = spec["speaker_layout"]
     row.speaker_shape = spec["speaker_shape"]
-    row.speaker_x = spec["speaker_x"]
-    row.speaker_y = spec["speaker_y"] if is_portrait else min(62.0, spec["speaker_y"])
+    if is_portrait:
+        row.speaker_x = spec["speaker_x"]
+        row.speaker_y = spec["speaker_y"]
+    else:
+        # On 16:9 widescreen, keep PiP on left (x=18) so cards sit cleanly on right without collision or right-edge clip
+        if key in ("cutout_corner", "circle_br"):
+            row.speaker_x = 18.0
+        else:
+            row.speaker_x = spec["speaker_x"]
+        row.speaker_y = min(64.0, spec["speaker_y"])
     row.speaker_scale = spec["speaker_scale"]
     row.speaker_outline = spec["speaker_outline"]
     row.data["punch_in"] = bool(spec["punch_in"])
@@ -749,7 +789,13 @@ def ai_full_director_plan(
                 table.director_plan_summary = str(parsed["director_plan_summary"]).strip()[:260]
             if isinstance(parsed.get("chapters"), list) and len(parsed["chapters"]) >= 2:
                 table.chapters = [str(c).strip()[:10] for c in parsed["chapters"] if str(c).strip()][:5]
-            by_id = {int(u["row_id"]): u for u in (parsed.get("updates") or []) if "row_id" in u}
+            by_id: dict[int, dict[str, Any]] = {}
+            for u in (parsed.get("updates") or []):
+                if isinstance(u, dict) and "row_id" in u:
+                    try:
+                        by_id[int(u["row_id"])] = u
+                    except (ValueError, TypeError):
+                        continue
             for r in table.rows:
                 upd = by_id.get(r.row_id)
                 if not upd:
@@ -764,6 +810,17 @@ def ai_full_director_plan(
                 tw = str(upd.get("trigger_word") or "").strip()
                 if 2 <= len(tw) <= 8:
                     r.trigger_word = tw
+                    r_words = r.data.get("words") if isinstance(r.data.get("words"), list) else []
+                    _, new_tt, new_sn = find_keyword_beat(r.subtitle or r.title, r.start, r.end, r_words, fps=fps)
+                    # Try direct match on chosen trigger_word inside word timestamps
+                    for w in r_words:
+                        wt = str(w.get("word") or "").strip()
+                        if wt and (wt in tw or tw in wt):
+                            new_tt = snap_time_to_frame(max(r.start, min(r.end, float(w.get("start", r.start)))), fps)
+                            new_sn = True
+                            break
+                    r.trigger_time = new_tt
+                    r.auto_snapped = new_sn
                 comp = str(upd.get("component_type") or "").strip()
                 if comp in _VALID_AI_COMPONENTS:
                     r.component_type = comp  # type: ignore[assignment]
@@ -771,7 +828,7 @@ def ai_full_director_plan(
                 if sp in _SPEAKER_CAM_PRESETS:
                     llm_presets[r.row_id] = sp
                     _apply_cam_preset(r, sp, has_alpha=has_alpha, is_portrait=is_portrait)
-                sx = str(upd.get("sfx") or "").strip()
+                sx = _sanitize_sfx(upd.get("sfx"), "")
                 if sx:
                     r.sfx = sx  # type: ignore[assignment]
                     llm_sfx[r.row_id] = sx
@@ -779,16 +836,24 @@ def ai_full_director_plan(
                     bw = str(upd["backdrop_word"]).strip()[:8]
                     r.data["backdrop_word"] = bw
                     r.data["big_text"] = bw
-                ua_id = str(upd.get("user_asset_id") or "").strip()
-                if ua_id and ua_id in assets_by_id:
-                    ua = assets_by_id[ua_id]
-                    r.component_type = "broll_stage"
-                    r.data["user_asset_id"] = ua_id
-                    r.data["media_src"] = str(ua["path"])
-                    r.data["media_duration_sec"] = float(ua.get("duration_sec") or 4.0)
-                    r.data["badge_text"] = str(ua.get("label") or "LIVE DEMO")[:16]
-                    ds = str(upd.get("display_style") or ua.get("suggested_style") or "tech_window").strip()
-                    r.data["display_style"] = ds if ds in _VALID_DISPLAY_STYLES else "tech_window"
+                if "user_asset_id" in upd:
+                    ua_id = str(upd.get("user_asset_id") or "").strip()
+                    if not ua_id:
+                        # Explicitly allow revise_mode to detach old asset & media_src
+                        r.data.pop("user_asset_id", None)
+                        r.data.pop("media_src", None)
+                        r.data.pop("badge_text", None)
+                    elif ua_id in assets_by_id:
+                        ua = assets_by_id[ua_id]
+                        ua_path = str(ua.get("path") or ua.get("file_path") or "")
+                        if ua_path:
+                            r.component_type = "broll_stage"
+                            r.data["user_asset_id"] = ua_id
+                            r.data["media_src"] = ua_path
+                            r.data["media_duration_sec"] = float(ua.get("duration_sec") or 4.0)
+                            r.data["badge_text"] = str(ua.get("badge_text") or ua.get("label") or "LIVE DEMO")[:16]
+                            ds = str(upd.get("display_style") or ua.get("recommended_style") or ua.get("suggested_style") or "tech_window").strip()
+                            r.data["display_style"] = ds if ds in _VALID_DISPLAY_STYLES else "tech_window"
                 elif upd.get("display_style") in _VALID_DISPLAY_STYLES:
                     r.data["display_style"] = str(upd["display_style"])
                 # Refresh structured scene data cleanly while keeping media/user asset fields
@@ -852,7 +917,8 @@ def ai_full_director_plan(
             "5. 专属素材自动落位 + 炫酷包装：用户上传的录屏/截图必须精准放到讲到该功能的镜头，设 component_type='broll_stage'、填入对应 user_asset_id，并根据画面特点选最炫酷的 display_style（tech_window 科技窗推镜 / tilt_3d 3D斜角悬浮扫光 / spotlight_zoom 局部聚光灯放大 / gallery_cards 杂志拼贴 / fullscreen）！\n"
             "6. 人物机位：有抠像时优先用 cutout_hero / cutout_corner（无黑框融入画面）；放录屏/卡片时用 cutout_corner / circle_br / hidden；绝不用 50/50 死分屏！\n"
             "7. 真实章节：输出 3–5 个贴合本片真实结构的中文短章节名（每名 2–5 字）。\n"
-            "8. 顺手精校 ASR 错别字：口播稿可能含同音错别字（如 漆口→气口、好秒→毫秒、多鬼→多轨、输品/横品→竖屏/横屏、单粘成→单帧成片、啥等→傻等、脚板→脚本、字坐在人后面→字放在人后面）。请为每个镜头输出 corrected_subtitle（仅修正错别字与标点，绝不删改原意或增减话术，保证与原口型和时间戳严格同步）！\n"
+            "8. 合法音效 sfx 仅限以下白名单：none | pop | whoosh | swoosh_deep | tick | chime | slam | stamp_thud | paper_rip | glitch | riser | shutter | keyboard | notification | sparkle | error_buzz | countdown_beep | boom_sub | laser_zap | camera_flash | coin_ping | scratch_dj | heartbeat | typing_burst | alarm_blip。\n"
+            "9. 顺手精校 ASR 错别字：口播稿可能含同音错别字（如 漆口→气口、好秒→毫秒、多鬼→多轨、输品/横品→竖屏/横屏、单粘成→单帧成片、啥等→傻等、脚板→脚本、字坐在人后面→字放在人后面）。请为每个镜头输出 corrected_subtitle（仅修正错别字与标点，绝不删改原意或增减话术，保证与原口型和时间戳严格同步）！\n"
             f"{asset_block}{instr_block}\n\n"
             "完整口播逐句稿：\n" + seg_text_block + "\n\n"
             "严格返回 JSON：\n"
@@ -885,10 +951,11 @@ def ai_full_director_plan(
 
         seg_by_id = {s["id"]: s for s in norm_segs}
         covered: set[int] = set()
-        new_rows: list[PlanningRow] = []
-        row_idx = 0
-
+        # First collect valid scene groups with their natural start times, then fill any skipped middle seg_ids in-place!
+        raw_groups: list[tuple[list[dict[str, Any]], dict[str, Any]]] = []
         for sc in llm_scenes:
+            if not isinstance(sc, dict):
+                continue
             raw_ids = sc.get("seg_ids") or []
             picked = []
             for x in raw_ids:
@@ -902,8 +969,43 @@ def ai_full_director_plan(
             if not picked:
                 continue
             picked.sort(key=lambda z: z["start"])
+            raw_groups.append((picked, sc))
+
+        # Re-insert any skipped segments in chronological order (middle skips become clean_talk, trailing become outro_cta)
+        uncovered = [s for s in norm_segs if s["id"] not in covered]
+        if uncovered:
+            uncovered.sort(key=lambda z: z["start"])
+            # Group contiguous uncovered segments into chronological runs
+            runs: list[list[dict[str, Any]]] = [[uncovered[0]]]
+            for seg in uncovered[1:]:
+                if seg["id"] == runs[-1][-1]["id"] + 1:
+                    runs[-1].append(seg)
+                else:
+                    runs.append([seg])
+            max_id = max(s["id"] for s in norm_segs)
+            for run in runs:
+                is_tail = run[-1]["id"] == max_id and bool(raw_groups)
+                raw_groups.append(
+                    (
+                        run,
+                        {
+                            "component_type": "outro_cta" if is_tail else "clean_talk",
+                            "narrative_role": "总结关注" if is_tail else "衔接口播",
+                            "director_note": "无缝承接尾段口播并引导关注" if is_tail else "自动补齐遗漏口播段落",
+                            "sfx": "chime" if is_tail else "none",
+                            "transition_in": "crossfade" if is_tail else "cut",
+                        },
+                    )
+                )
+
+        raw_groups.sort(key=lambda g: g[0][0]["start"])
+
+        new_rows: list[PlanningRow] = []
+        row_idx = 0
+        for grp_i, (picked, sc) in enumerate(raw_groups):
             row_idx += 1
-            s_t = picked[0]["start"] if not new_rows else new_rows[-1].end
+            # Force first scene start == 0.0 and consecutive scenes gapless
+            s_t = 0.0 if not new_rows else new_rows[-1].end
             e_t = max(s_t + 0.5, picked[-1]["end"])
             raw_joined = "。".join(p["text"].rstrip("。！？!? ") for p in picked) + "。"
             ai_sub = str(sc.get("corrected_subtitle") or sc.get("subtitle") or "").strip()
@@ -919,8 +1021,20 @@ def ai_full_director_plan(
             ai_tw = _clean_asr_typos(str(sc.get("trigger_word") or "").strip())
             fallback_tw, trig_time, snapped = find_keyword_beat(full_txt, s_t, e_t, win_words, fps=fps)
             trig_word = ai_tw if (2 <= len(ai_tw) <= 8 and ai_tw in full_txt) else (ai_tw if 2 <= len(ai_tw) <= 6 else fallback_tw)
-            if trig_word != fallback_tw and win_words:
-                _, trig_time, snapped = find_keyword_beat(full_txt, s_t, e_t, win_words, fps=fps)
+            if trig_word != fallback_tw:
+                # Recompute trigger_time to align precisely with AI's chosen trigger_word!
+                matched_w = False
+                for w in win_words:
+                    wt = str(w.get("word") or "").strip()
+                    if wt and (wt in trig_word or trig_word in wt):
+                        trig_time = snap_time_to_frame(max(s_t, min(e_t, float(w.get("start", s_t)))), fps)
+                        snapped = True
+                        matched_w = True
+                        break
+                if not matched_w and trig_word in full_txt:
+                    pos_ratio = full_txt.find(trig_word) / max(1, len(full_txt))
+                    trig_time = snap_time_to_frame(s_t + (e_t - s_t) * pos_ratio, fps)
+                    snapped = False
 
             comp = str(sc.get("component_type") or "clean_talk").strip()
             if comp not in _VALID_AI_COMPONENTS:
@@ -932,7 +1046,7 @@ def ai_full_director_plan(
             trans = str(sc.get("transition_in") or "cut").strip()
             if trans not in ("cut", "crossfade", "wipe_left", "zoom_punch", "slam", "glitch"):
                 trans = "cut"
-            sfx = str(sc.get("sfx") or "none").strip()
+            sfx = _sanitize_sfx(sc.get("sfx"), "none")
 
             data = build_structured_scene_data(
                 comp,  # type: ignore[arg-type]
@@ -954,20 +1068,22 @@ def ai_full_director_plan(
             ua_id = str(sc.get("user_asset_id") or "").strip()
             if ua_id and ua_id in assets_by_id:
                 ua = assets_by_id[ua_id]
-                used_asset_ids.add(ua_id)
-                comp = "broll_stage"
-                data["user_asset_id"] = ua_id
-                data["media_src"] = str(ua.get("path") or ua.get("file_path") or "")
-                data["media_duration_sec"] = float(ua.get("duration_sec") or 4.0)
-                data["badge_text"] = str(ua.get("badge_text") or ua.get("label") or "LIVE DEMO")[:16]
-                ds = str(sc.get("display_style") or ua.get("recommended_style") or ua.get("suggested_style") or "tech_window").strip()
-                data["display_style"] = ds if ds in _VALID_DISPLAY_STYLES else "tech_window"
-                data["caption"] = title
+                ua_path = str(ua.get("path") or ua.get("file_path") or "")
+                if ua_path:
+                    used_asset_ids.add(ua_id)
+                    comp = "broll_stage"
+                    data["user_asset_id"] = ua_id
+                    data["media_src"] = ua_path
+                    data["media_duration_sec"] = float(ua.get("duration_sec") or 4.0)
+                    data["badge_text"] = str(ua.get("badge_text") or ua.get("label") or "LIVE DEMO")[:16]
+                    ds = str(sc.get("display_style") or ua.get("recommended_style") or ua.get("suggested_style") or "tech_window").strip()
+                    data["display_style"] = ds if ds in _VALID_DISPLAY_STYLES else "tech_window"
+                    data["caption"] = title
 
             sp = str(sc.get("speaker_preset") or "").strip()
             if sp in _SPEAKER_CAM_PRESETS:
                 llm_presets[row_idx] = sp
-            if sfx:
+            if sfx and sfx != "none":
                 llm_sfx[row_idx] = sfx
 
             new_rows.append(
@@ -990,38 +1106,6 @@ def ai_full_director_plan(
                     narrative_role=role,
                     director_note=note,
                     data=data,
-                )
-            )
-
-        # Ensure any trailing uncovered ASR segments are appended seamlessly (zero lost speech!)
-        uncovered = [s for s in norm_segs if s["id"] not in covered]
-        if uncovered:
-            uncovered.sort(key=lambda z: z["start"])
-            row_idx += 1
-            s_t = new_rows[-1].end if new_rows else uncovered[0]["start"]
-            e_t = max(s_t + 0.5, uncovered[-1]["end"])
-            full_txt = "。".join(p["text"].rstrip("。！？!? ") for p in uncovered) + "。"
-            win_words = [w for p in uncovered for w in (p.get("words") or [])]
-            tw, tt, sn = find_keyword_beat(full_txt, s_t, e_t, win_words, fps=fps)
-            new_rows.append(
-                PlanningRow(
-                    row_id=row_idx,
-                    start=snap_time_to_frame(s_t, fps),
-                    end=snap_time_to_frame(e_t, fps),
-                    trigger_word=tw,
-                    trigger_time=tt,
-                    roll_type="B-roll",
-                    component_type="outro_cta",
-                    texture="spring_ui",
-                    title=full_txt[:14].rstrip("。，"),
-                    subtitle=full_txt[:140],
-                    visual_action="收尾关注引导",
-                    sfx="chime",
-                    transition_in="crossfade",
-                    auto_snapped=sn,
-                    narrative_role="总结关注",
-                    director_note="无缝承接尾段口播并引导关注",
-                    data=build_structured_scene_data("outro_cta", full_txt, full_txt[:14], tw, row_idx - 1, topic_title=table.title, words=win_words or None),
                 )
             )
 
@@ -1171,13 +1255,31 @@ def ai_director_and_auto_broll(
         for r in tbl.rows:
             if r.data.get("media_src"):
                 continue
+            # Never attach heavy B-roll media onto clean_talk / typography / chart / split scenes!
+            if r.component_type not in ("broll_stage", "torn_paper_gallery", "spotlight_focus") and r.roll_type != "B-roll":
+                continue
+            if r.component_type in (
+                "clean_talk",
+                "behind_head",
+                "typewriter_board",
+                "vs_split",
+                "chart_reveal",
+                "stat_counter",
+                "diagram_flow",
+                "chat_bubble_flow",
+                "code_diff_terminal",
+                "chapter_impact",
+                "checklist",
+                "outro_cta",
+            ):
+                continue
             q = str(r.data.get("broll_query") or _infer_broll_query(f"{r.title} {r.subtitle}"))
             r.data["broll_query"] = q
             items = search_broll_hub(q, orientation=orientation, count=2)
             if items:
                 r.data["broll_candidates"] = items
                 matched += 1
-                if materialize_broll:
+                if materialize_broll and (r.component_type == "broll_stage" or slots % 2 == 0):
                     real_cand = next(
                         (it for it in items if it.get("source") in ("local", "pexels", "pixabay") and (it.get("local_path") or it.get("download_url"))),
                         None,
@@ -1192,15 +1294,7 @@ def ai_director_and_auto_broll(
                             if real_cand.get("duration"):
                                 r.data["media_duration_sec"] = float(real_cand["duration"])
                             downloaded += 1
-                            if r.roll_type == "B-roll" and r.component_type not in (
-                                "clean_talk",
-                                "typewriter_board",
-                                "vs_split",
-                                "chart_reveal",
-                                "outro_cta",
-                                "chapter_impact",
-                                "behind_head",
-                            ) and slots % 2 == 0:
+                            if r.component_type != "broll_stage":
                                 r.component_type = "broll_stage"
                                 _apply_cam_preset(
                                     r,
@@ -1218,13 +1312,20 @@ def ai_director_and_auto_broll(
 
 
 def _build_contact_sheet(video_path: Path, out_jpg: Path, cols: int = 3, rows: int = 2) -> Path | None:
-    """Extract 6 evenly-spaced frames from reference video and stitch into a 3x2 contact sheet."""
+    """Extract 6 evenly-spaced frames across the ENTIRE reference video duration and stitch into a 3x2 contact sheet."""
     total_shots = cols * rows
+    try:
+        from .timeline import probe_media_real_duration
+
+        dur = max(1.0, float(probe_media_real_duration(video_path).duration or 6.0))
+    except Exception:
+        dur = 6.0
     with tempfile.TemporaryDirectory(prefix="vl_sheet_") as td:
         tdir = Path(td)
         frames: list[Image.Image] = []
         for idx in range(total_shots):
-            ts = 0.4 + idx * 0.8
+            ratio = (idx + 0.5) / float(total_shots)
+            ts = max(0.1, min(max(0.1, dur - 0.15), dur * ratio))
             out_f = tdir / f"f_{idx}.jpg"
             subprocess.run(
                 ["ffmpeg", "-y", "-ss", f"{ts:.2f}", "-i", str(video_path), "-frames:v", "1", "-vf", "scale=420:-1", str(out_f)],
@@ -1301,6 +1402,10 @@ def multimodal_review_visual_qa(
         ai_issues = [str(x) for x in (parsed.get("issues") or []) if str(x).strip()]
         if ai_issues and report.audits:
             report.audits[0].issues.extend([f"[Vision QA] {x}" for x in ai_issues[:3]])
+        if parsed.get("passed") is False or (isinstance(parsed.get("score"), (int, float)) and float(parsed["score"]) < 65):
+            report.passed = False
+            if report.audits:
+                report.audits[0].passed = False
         sugg = parsed.get("suggestions") or []
         if sugg:
             report.summary += f" ｜ Vision AI 复审：{'; '.join(str(x) for x in sugg[:2])}"
@@ -1339,14 +1444,15 @@ def polish_subtitles_and_packaging(
         )
         parsed, trace = call_text_llm_json("Stage 5 字幕精校+封面文案", prompt, cfg)
         if parsed:
-            corr = parsed.get("corrected") or {}
-            for k, v in corr.items():
-                try:
-                    idx = int(k)
-                    if 0 <= idx < len(polished) and str(v).strip():
-                        polished[idx]["text"] = str(v).strip()
-                except Exception:
-                    pass
+            corr = parsed.get("corrected")
+            if isinstance(corr, dict):
+                for k, v in corr.items():
+                    try:
+                        idx = int(k)
+                        if 0 <= idx < len(polished) and str(v).strip():
+                            polished[idx]["text"] = str(v).strip()
+                    except Exception:
+                        pass
             return {
                 "segments": polished,
                 "cover_titles": [str(x) for x in (parsed.get("cover_titles") or [])[:3]] or _fallback_covers(polished, topic_hint),

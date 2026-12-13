@@ -4,8 +4,8 @@ import { FONT_STACK, MONO_STACK } from "../theme";
 import { ThemeSpec } from "../types";
 
 export const PromptCard: React.FC<{
-  header: string;
-  prompt: string;
+  header?: string;
+  prompt?: string;
   theme: ThemeSpec;
   startFrame: number;
 }> = ({ header, prompt, theme, startFrame }) => {
@@ -14,11 +14,14 @@ export const PromptCard: React.FC<{
   const isPortrait = height > width;
   const local = Math.max(0, frame - startFrame);
 
+  const safePrompt = String(prompt ?? "");
+  const safeHeader = String(header ?? "").trim() || "AI 执行指令";
+
   const cardSpring = spring({ frame: local, fps, config: { damping: 16, stiffness: 130 } });
   const charCount = Math.floor(
-    interpolate(local, [8, 68], [0, prompt.length], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })
+    interpolate(local, [8, 68], [0, safePrompt.length], { extrapolateLeft: "clamp", extrapolateRight: "clamp" })
   );
-  const shown = prompt.slice(0, charCount);
+  const shown = safePrompt.slice(0, charCount);
   const cursorOn = Math.floor(local / 10) % 2 === 0;
 
   return (
@@ -50,7 +53,7 @@ export const PromptCard: React.FC<{
           <span style={{ width: 12, height: 12, borderRadius: "50%", backgroundColor: "#F59E0B" }} />
           <span style={{ width: 12, height: 12, borderRadius: "50%", backgroundColor: "#10B981" }} />
         </div>
-        <div style={{ fontSize: 16, fontWeight: 700, color: "#4B5563" }}>{header || "AI 执行指令"}</div>
+        <div style={{ fontSize: 16, fontWeight: 700, color: "#4B5563" }}>{safeHeader}</div>
         <div
           style={{
             fontFamily: MONO_STACK,
@@ -104,8 +107,8 @@ export const PromptCard: React.FC<{
               width: 48,
               height: 48,
               borderRadius: "50%",
-              backgroundColor: charCount >= prompt.length ? theme.accent : "#111827",
-              color: charCount >= prompt.length ? "#111827" : "#FFFFFF",
+              backgroundColor: charCount >= safePrompt.length ? theme.accent : "#111827",
+              color: charCount >= safePrompt.length ? "#111827" : "#FFFFFF",
               display: "flex",
               alignItems: "center",
               justifyContent: "center",

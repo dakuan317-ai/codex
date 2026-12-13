@@ -28,6 +28,7 @@ interface Props {
   preflightBusy?: boolean;
   preflightUpdatedAt?: string;
   scannedRowCount?: number;
+  videoFps?: number;
   qaReport: VisualQAReport | null;
   onQaReportChange: (r: VisualQAReport) => void;
   onRunPreflight: () => void | Promise<void>;
@@ -53,6 +54,7 @@ export const VisualQAView: React.FC<Props> = ({
   preflightBusy = false,
   preflightUpdatedAt = "",
   scannedRowCount = 0,
+  videoFps = 30,
   qaReport,
   onQaReportChange,
   onRunPreflight,
@@ -74,7 +76,8 @@ export const VisualQAView: React.FC<Props> = ({
     }
     setAuditing(true);
     try {
-      const rep = await videolabApi.runVisualQA(path, 30);
+      const effectiveFps = Number.isFinite(videoFps) && videoFps > 0 ? Math.round(videoFps) : 30;
+      const rep = await videolabApi.runVisualQA(path, effectiveFps);
       onQaReportChange(rep);
       onToast(rep.summary);
     } catch (e) {
@@ -84,9 +87,29 @@ export const VisualQAView: React.FC<Props> = ({
     }
   };
 
-  const copyText = (txt: string, label: string) => {
-    void navigator.clipboard?.writeText(txt);
-    onToast(`已复制 ${label}`);
+  const copyText = async (txt: string, label: string) => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(txt);
+        onToast(`已复制 ${label}`);
+        return;
+      }
+      const ta = document.createElement("textarea");
+      ta.value = txt;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      if (ok) {
+        onToast(`已复制 ${label}`);
+      } else {
+        onToast(`复制 ${label} 失败：浏览器拒绝剪贴板权限，请手动选中复制`);
+      }
+    } catch {
+      onToast(`复制 ${label} 失败：无法访问系统剪贴板，请手动选中复制`);
+    }
   };
 
   const neonCmd =
@@ -98,6 +121,8 @@ export const VisualQAView: React.FC<Props> = ({
     null,
     2
   );
+
+  const audioIssues = qaReport?.audio_issues || [];
 
   return (
     <div className="h-full overflow-y-auto bg-bg p-5 space-y-4">
@@ -131,9 +156,15 @@ export const VisualQAView: React.FC<Props> = ({
 
         <Card className="bg-bg-1 border-border py-3.5 gap-1.5">
           <CardHeader className="px-4 pb-0 flex flex-row items-center justify-between">
-            <CardDescription className="text-xs text-fg-3">关键帧视觉 QA</CardDescription>
+            <CardDescription className="text-xs text-fg-3">音画视觉 QA</CardDescription>
             <Badge variant={qaReport ? (qaReport.passed ? "default" : "destructive") : "secondary"}>
-              {qaReport ? (qaReport.passed ? "全部通过" : `${qaReport.failed_frames} 异常`) : "待抽检"}
+              {qaReport
+                ? qaReport.passed
+                  ? "全部通过"
+                  : qaReport.failed_frames > 0
+                    ? `${qaReport.failed_frames} 帧异常`
+                    : `${audioIssues.length} 音频异常`
+                : "待抽检"}
             </Badge>
           </CardHeader>
           <CardContent className="px-4">
@@ -163,10 +194,10 @@ export const VisualQAView: React.FC<Props> = ({
           <div>
             <CardTitle className="text-sm flex items-center gap-2 text-fg">
               <Eye className="h-4 w-4 text-accent" />
-              关键帧视觉 QA 自检廊 (0.6s 首屏 / 卡点 / 黑边 / 空白帧检测)
+              关键帧视觉 & 音频 QA 自检廊 (0.6s 首屏 / 卡点 / 黑边 / 空白帧 / 响度检测)
             </CardTitle>
             <CardDescription className="text-xs text-fg-3">
-              自动抽检成片关键帧，识别纯色空白帧、黑屏过暗、过曝与四周露黑边
+              自动抽检成片关键帧与音轨响度（当前按 {videoFps || 30}fps 采样），识别纯色空白帧、黑屏、黑边与静音/爆音异常
             </CardDescription>
           </div>
           <div className="flex items-center gap-2">
@@ -181,7 +212,39 @@ export const VisualQAView: React.FC<Props> = ({
             </Button>
           </div>
         </CardHeader>
-        <CardContent className="px-4">
+        <CardContent className="px-4 space-y-3">
+          {qaReport && (qaReport.audio_present !== undefined || qaReport.mean_volume_db != null || audioIssues.length > 0) && (
+            <div
+              className={`rounded-md border px-3 py-2 text-xs space-y-1 ${
+                audioIssues.length > 0 || qaReport.audio_present === false
+                  ? "border-rose-500/50 bg-rose-500/10 text-rose-200"
+                  : "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                <span className="font-semibold">
+                  {audioIssues.length > 0 || qaReport.audio_present === false
+                    ? "⚠️ 音频质检告警"
+                    : "🔊 音频质检正常"}
+                </span>
+                <div className="flex flex-wrap items-center gap-3">
+                  <span>音轨：{qaReport.audio_present === false ? "缺失" : "正常"}</span>
+                  {typeof qaReport.mean_volume_db === "number" && (
+                    <span>平均响度：{qaReport.mean_volume_db.toFixed(1)} dB</span>
+                  )}
+                  {typeof qaReport.duration_sec === "number" && (
+                    <span>成片时长：{qaReport.duration_sec.toFixed(2)}s</span>
+                  )}
+                </div>
+              </div>
+              {audioIssues.length > 0 && (
+                <div className="text-[11px] text-rose-300">
+                  异常明细：{audioIssues.join("；")}
+                </div>
+              )}
+            </div>
+          )}
+
           {!qaReport ? (
             <div className="rounded-lg border border-dashed border-border bg-bg-2/40 py-8 text-center text-xs text-fg-3">
               在「多轨剪辑 / Vibe Motion / 对标编排表」导出任意 MP4，或输入视频路径点击「立即抽检关键帧」即可生成视觉 QA 截图廊。

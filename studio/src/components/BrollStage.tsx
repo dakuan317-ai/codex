@@ -1,7 +1,8 @@
 import React from "react";
-import { Img, Loop, OffthreadVideo, Sequence, interpolate, spring, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
+import { Img, Loop, OffthreadVideo, Sequence, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { FONT_STACK, MONO_STACK, getColorGradeFilter } from "../theme";
 import { ThemeSpec } from "../types";
+import { resolveMediaSrc } from "../utils/media";
 
 export type BrollDisplayStyle = "fullscreen" | "tech_window" | "tilt_3d" | "spotlight_zoom" | "gallery_cards";
 
@@ -34,23 +35,34 @@ export const BrollStage: React.FC<{
   const local = Math.max(0, frame - startFrame);
 
   const s = spring({ frame: local, fps, config: { damping: 16, stiffness: 135 } });
-  const isImage = Boolean(mediaSrc && /\.(jpg|jpeg|png|webp)$/i.test(mediaSrc));
-  const loopFrames = Math.max(15, Math.floor((mediaDurationSec && mediaDurationSec > 0.5 ? mediaDurationSec : 4.0) * fps));
+  const resolvedUrl = resolveMediaSrc(mediaSrc);
+  const pathWithoutQuery = (mediaSrc || "").trim().split(/[?#]/)[0];
+  const isImage = Boolean(
+    pathWithoutQuery && /\.(jpg|jpeg|png|webp|gif|bmp|avif|svg)$/i.test(pathWithoutQuery)
+  );
+  const loopFrames = Math.max(
+    15,
+    Math.floor((mediaDurationSec && mediaDurationSec > 0.5 ? mediaDurationSec : 4.0) * fps)
+  );
   const brollGrade = getColorGradeFilter(theme.preset_id, "broll");
 
   const styleKind: BrollDisplayStyle = displayStyle || "tech_window";
   const isUiFrame = styleKind === "tech_window" || styleKind === "tilt_3d" || styleKind === "gallery_cards";
+  // P2-14: Use contain in 9:16 portrait (except spotlight_zoom) so 16:9 screen recordings never crop left/right UI edges.
+  const useContain = (isPortrait && styleKind !== "spotlight_zoom") || (isUiFrame && isImage);
 
   // Dynamic motion curves tailored to display style
   const zoom =
     styleKind === "spotlight_zoom"
       ? interpolate(local, [0, 75], [1.04, 1.32], { extrapolateRight: "clamp" })
-      : styleKind === "tilt_3d"
-        ? interpolate(local, [0, 90], [1.0, 1.06], { extrapolateRight: "clamp" })
-        : interpolate(local, [0, 120], [1.01, 1.08], { extrapolateRight: "clamp" });
+      : useContain
+        ? interpolate(local, [0, 120], [1.0, 1.03], { extrapolateRight: "clamp" })
+        : styleKind === "tilt_3d"
+          ? interpolate(local, [0, 90], [1.0, 1.06], { extrapolateRight: "clamp" })
+          : interpolate(local, [0, 120], [1.01, 1.08], { extrapolateRight: "clamp" });
 
   const panX =
-    styleKind === "spotlight_zoom"
+    styleKind === "spotlight_zoom" || useContain
       ? 0
       : interpolate(local, [0, 120], [-6, 6], { extrapolateRight: "clamp" });
 
@@ -62,24 +74,53 @@ export const BrollStage: React.FC<{
   const mediaStyle: React.CSSProperties = {
     width: "100%",
     height: "100%",
-    objectFit: isUiFrame && isImage ? "contain" : "cover",
+    objectFit: useContain ? "contain" : "cover",
     objectPosition: `${focusX}% ${focusY}%`,
     transformOrigin: `${focusX}% ${focusY}%`,
     transform: `scale(${zoom}) translateX(${panX}px)`,
     filter: brollGrade,
-    backgroundColor: "#0B0E16",
+    backgroundColor: useContain ? "transparent" : "#0B0E16",
+    position: "relative",
+    zIndex: 1,
   };
 
   const renderMedia = () =>
-    mediaSrc ? (
+    resolvedUrl ? (
       isImage ? (
-        <Img src={staticFile(mediaSrc)} style={mediaStyle} />
+        <>
+          {useContain && (
+            <Img
+              src={resolvedUrl}
+              style={{
+                position: "absolute",
+                inset: -24,
+                width: "calc(100% + 48px)",
+                height: "calc(100% + 48px)",
+                objectFit: "cover",
+                filter: "blur(26px) brightness(0.45) saturate(1.1)",
+                pointerEvents: "none",
+              }}
+            />
+          )}
+          <Img src={resolvedUrl} style={mediaStyle} />
+        </>
       ) : (
-        <Sequence from={startFrame} layout="none">
-          <Loop durationInFrames={loopFrames} layout="none">
-            <OffthreadVideo src={staticFile(mediaSrc)} muted style={mediaStyle} />
-          </Loop>
-        </Sequence>
+        <div
+          style={{
+            width: "100%",
+            height: "100%",
+            position: "relative",
+            background: useContain
+              ? `radial-gradient(ellipse at 50% 50%, ${theme.accent}20 0%, #0D111C 60%, #07090F 100%)`
+              : "#0B0E16",
+          }}
+        >
+          <Sequence from={startFrame} layout="none">
+            <Loop durationInFrames={loopFrames} layout="none">
+              <OffthreadVideo src={resolvedUrl} muted style={mediaStyle} />
+            </Loop>
+          </Sequence>
+        </div>
       )
     ) : (
       <div
@@ -98,7 +139,7 @@ export const BrollStage: React.FC<{
         }}
       >
         <span style={{ color: theme.accent, fontWeight: 800, fontSize: 16 }}>LIVE STAGE</span>
-        <span>{query.toUpperCase()}</span>
+        <span>{String(query || "VISUAL B-ROLL").toUpperCase()}</span>
       </div>
     );
 

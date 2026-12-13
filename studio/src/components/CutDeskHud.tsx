@@ -64,7 +64,7 @@ export const CutDeskHud: React.FC<{
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 16,
+          gap: isPortrait ? 10 : 16,
         }}
       >
         {/* Top-left tag (hidden in white-label mode when author_tag is empty) */}
@@ -73,10 +73,14 @@ export const CutDeskHud: React.FC<{
             display: "flex",
             alignItems: "center",
             gap: 8,
-            minWidth: isPortrait ? 120 : 140,
+            flexShrink: 0,
+            minWidth: isPortrait ? 84 : 140,
+            maxWidth: isPortrait ? 185 : 260,
+            overflow: "hidden",
+            whiteSpace: "nowrap",
             fontFamily: MONO_STACK,
-            fontSize: isPortrait ? 18 : 14,
-            letterSpacing: 1.4,
+            fontSize: isPortrait ? 16 : 14,
+            letterSpacing: 1.2,
             color: theme.text_muted,
           }}
         >
@@ -89,20 +93,27 @@ export const CutDeskHud: React.FC<{
                   borderRadius: 2,
                   backgroundColor: theme.accent,
                   display: "inline-block",
+                  flexShrink: 0,
                 }}
               />
-              <span>{theme.author_tag}</span>
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {theme.author_tag}
+              </span>
             </>
           )}
         </div>
 
-        {/* Center chapter bar */}
+        {/* Center chapter bar (strictly bounded so timecode is never pushed off-screen) */}
         {theme.show_chapter_bar && chapters.length > 0 && (
           <div
             style={{
               display: "flex",
               alignItems: "center",
               gap: isPortrait ? 6 : 10,
+              flex: "0 1 auto",
+              minWidth: 0,
+              maxWidth: isPortrait ? 560 : 1140,
+              overflow: "hidden",
               backgroundColor: "rgba(15, 17, 23, 0.78)",
               border: "1px solid rgba(255,255,255,0.1)",
               borderRadius: 999,
@@ -116,8 +127,11 @@ export const CutDeskHud: React.FC<{
               const prog = active
                 ? Math.min(1, Math.max(0, (t - ch.start) / Math.max(0.1, ch.end - ch.start)))
                 : done
-                ? 1
-                : 0;
+                  ? 1
+                  : 0;
+              const maxTitleW = isPortrait
+                ? Math.max(46, Math.floor(420 / Math.max(1, chapters.length)))
+                : 150;
               return (
                 <div
                   key={ch.id}
@@ -125,7 +139,8 @@ export const CutDeskHud: React.FC<{
                     display: "flex",
                     flexDirection: "column",
                     gap: 3,
-                    minWidth: isPortrait ? 70 : 96,
+                    flex: "1 1 0",
+                    minWidth: 0,
                   }}
                 >
                   <div
@@ -133,16 +148,26 @@ export const CutDeskHud: React.FC<{
                       display: "flex",
                       alignItems: "center",
                       justifyContent: "center",
-                      gap: 5,
-                      fontSize: isPortrait ? 15 : 13,
+                      gap: 4,
+                      fontSize: isPortrait ? 13 : 13,
                       fontWeight: active ? 700 : 500,
                       color: active ? theme.accent : done ? theme.text_primary : theme.text_muted,
                       whiteSpace: "nowrap",
+                      minWidth: 0,
                     }}
                   >
-                    <span style={{ opacity: 0.7, fontFamily: MONO_STACK }}>{ch.id}</span>
-                    <span>{ch.title}</span>
-                    {done && <span style={{ color: theme.accent, fontSize: 12 }}>✓</span>}
+                    <span style={{ opacity: 0.7, fontFamily: MONO_STACK, flexShrink: 0 }}>{ch.id}</span>
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        maxWidth: maxTitleW,
+                      }}
+                    >
+                      {ch.title}
+                    </span>
+                    {done && <span style={{ color: theme.accent, fontSize: 11, flexShrink: 0 }}>✓</span>}
                   </div>
                   <div
                     style={{
@@ -170,12 +195,14 @@ export const CutDeskHud: React.FC<{
         {/* Top-right timecode */}
         <div
           style={{
-            minWidth: isPortrait ? 120 : 140,
+            flexShrink: 0,
+            minWidth: isPortrait ? 142 : 150,
             textAlign: "right",
             fontFamily: MONO_STACK,
-            fontSize: isPortrait ? 18 : 14,
+            fontSize: isPortrait ? 16 : 14,
             color: theme.text_muted,
-            letterSpacing: 1.2,
+            letterSpacing: 1.0,
+            whiteSpace: "nowrap",
             fontVariantNumeric: "tabular-nums",
           }}
         >

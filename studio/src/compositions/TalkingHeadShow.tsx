@@ -1,5 +1,5 @@
 import React from "react";
-import { AbsoluteFill, Audio, Sequence, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, Audio, useCurrentFrame, useVideoConfig } from "remotion";
 import { BehindHeadTitle } from "../components/BehindHeadTitle";
 import { BilingualSubtitle } from "../components/BilingualSubtitle";
 import { BrollStage } from "../components/BrollStage";
@@ -14,6 +14,7 @@ import { SpeakerLayer } from "../components/SpeakerLayer";
 import { StatCounter } from "../components/StatCounter";
 import { TimelineCard } from "../components/TimelineCard";
 import { SceneBlock, StoryboardProps } from "../types";
+import { findActiveSceneIndex, resolveMediaSrc } from "../utils/media";
 
 const SceneStage: React.FC<{
   scene: SceneBlock;
@@ -23,6 +24,7 @@ const SceneStage: React.FC<{
   const { width, height } = useVideoConfig();
   const isPortrait = height > width;
   const d = scene.data || {};
+  const stickerText = String(scene.sticker_text || d.sticker_text || "").trim();
 
   if (scene.type === "opener_wall") {
     return (
@@ -30,7 +32,7 @@ const SceneStage: React.FC<{
         title={scene.title}
         subtitle={scene.subtitle}
         cards={d.cards || []}
-        sticker={d.sticker}
+        sticker={stickerText || d.sticker}
         theme={props.theme}
         startFrame={startFrame}
       />
@@ -38,13 +40,16 @@ const SceneStage: React.FC<{
   }
 
   if (scene.type === "behind_head") {
+    const bigText =
+      String(d.backdrop_word || d.big_text || scene.backdrop_word || scene.title || "").trim() ||
+      "KEY INSIGHT";
     return (
       <BehindHeadTitle
-        bigText={d.big_text || scene.title}
+        bigText={bigText}
         kicker={d.kicker || scene.badge}
         theme={props.theme}
         startFrame={startFrame}
-        hasAlpha={props.speaker_has_alpha}
+        hasAlpha={Boolean(props.speaker_has_alpha)}
       />
     );
   }
@@ -91,6 +96,7 @@ const SceneStage: React.FC<{
           title={scene.title}
           tracks={d.tracks || []}
           callout={d.callout}
+          durationSec={Math.max(1, Number(d.duration_sec) || scene.end - scene.start)}
           theme={props.theme}
           startFrame={startFrame}
         />
@@ -143,8 +149,15 @@ const SceneStage: React.FC<{
       card = (
         <BrollStage
           mediaSrc={d.media_src}
+          mediaDurationSec={
+            typeof d.media_duration_sec === "number" ? d.media_duration_sec : undefined
+          }
           caption={d.caption || scene.title}
-          query={d.query}
+          query={d.query || d.broll_query}
+          displayStyle={d.display_style}
+          badgeText={d.badge_text}
+          focusX={typeof d.focus_x === "number" ? d.focus_x : 50}
+          focusY={typeof d.focus_y === "number" ? d.focus_y : 45}
           theme={props.theme}
           startFrame={startFrame}
         />
@@ -160,24 +173,25 @@ export const TalkingHeadShow: React.FC<StoryboardProps> = (props) => {
   const { fps } = useVideoConfig();
   const t = frame / fps;
 
-  const activeScene =
-    props.scenes.find((s) => t >= s.start && t < s.end) ||
-    props.scenes[props.scenes.length - 1];
+  const resolvedIdx = findActiveSceneIndex(props.scenes, t);
+  const activeScene = resolvedIdx >= 0 ? props.scenes[resolvedIdx] : undefined;
 
   const activeStartFrame = activeScene ? Math.round(activeScene.start * fps) : 0;
+  const realAlpha = Boolean(props.speaker_has_alpha);
   const isFullBehindHead =
     activeScene?.type === "behind_head" && activeScene.speaker_layout === "fullscreen";
+  const audioUrl = resolveMediaSrc(props.audio_src);
 
   return (
     <AbsoluteFill style={{ backgroundColor: props.theme.bg_primary }}>
       {/* Master mixed audio (voice + SFX + ducked BGM) */}
-      {props.audio_src && <Audio src={staticFile(props.audio_src)} />}
+      {audioUrl && <Audio src={audioUrl} />}
 
       {/* Layer 1: Dynamic Hex Grid Backdrop */}
       <HexGridBackground theme={props.theme} />
 
       {/* Layer 2: When fullscreen speaker, render speaker behind foreground/behind-head layer (or alpha behind_head) */}
-      {isFullBehindHead && props.speaker_has_alpha && activeScene && (
+      {isFullBehindHead && realAlpha && activeScene && (
         <SceneStage scene={activeScene} startFrame={activeStartFrame} props={props} />
       )}
 
@@ -185,14 +199,14 @@ export const TalkingHeadShow: React.FC<StoryboardProps> = (props) => {
         <SpeakerLayer
           src={props.speaker_src}
           layout="fullscreen"
-          hasAlpha={props.speaker_has_alpha}
+          hasAlpha={realAlpha}
           theme={props.theme}
           sceneStartFrame={activeStartFrame}
         />
       )}
 
       {/* Layer 3: Scene cards / Opener wall / safe-zone behind-head text */}
-      {activeScene && (!isFullBehindHead || !props.speaker_has_alpha) && (
+      {activeScene && (!isFullBehindHead || !realAlpha) && (
         <SceneStage scene={activeScene} startFrame={activeStartFrame} props={props} />
       )}
 
@@ -201,7 +215,7 @@ export const TalkingHeadShow: React.FC<StoryboardProps> = (props) => {
         <SpeakerLayer
           src={props.speaker_src}
           layout={activeScene?.speaker_layout || "pip_bottom_left"}
-          hasAlpha={props.speaker_has_alpha}
+          hasAlpha={realAlpha}
           theme={props.theme}
           sceneStartFrame={activeStartFrame}
         />

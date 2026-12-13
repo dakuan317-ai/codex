@@ -182,14 +182,32 @@ export const BilingualSubtitle: React.FC<{
             const isActive = t >= tk.start && t <= tk.end + 0.08;
             const isPast = t > tk.end + 0.08;
             const isLatinOrNum = /^[A-Za-z0-9]/.test(tk.word);
-            const isKeyword = highlights.some(
-              (h) => tk.word.toLowerCase().includes(h) || h.includes(tk.word.toLowerCase().replace(/[，。！？、]/g, ""))
-            );
+            const strippedWord = tk.word
+              .toLowerCase()
+              .replace(/[\s，。！？、；：,.!?;:·"'“”‘’()（）【】《》\-—…]+/g, "");
+            const FILLER_1CHAR = new Set([
+              "的", "了", "呢", "吗", "吧", "啊", "哦", "嗯", "呀", "嘛",
+              "就", "都", "也", "和", "与", "在", "是", "有", "我", "你",
+              "他", "它", "这", "那", "一", "个", "a", "i",
+            ]);
+            const isKeyword =
+              strippedWord.length >= 2
+                ? highlights.some((h) => {
+                    const cleanH = h.replace(/[\s，。！？、；：,.!?;:·"'“”‘’]+/g, "");
+                    if (!cleanH) return false;
+                    return strippedWord.includes(cleanH) || cleanH.includes(strippedWord);
+                  })
+                : strippedWord.length === 1 && !FILLER_1CHAR.has(strippedWord)
+                  ? highlights.some(
+                      (h) => h.replace(/[\s，。！？、；：,.!?;:·"'“”‘’]+/g, "") === strippedWord
+                    )
+                  : false;
             const popFrames = Math.max(0, (t - tk.start) * fps);
             const popSpring = isActive
               ? spring({ frame: popFrames, fps, config: { damping: 12, stiffness: 280 } })
               : 0;
             const scale = isActive ? interpolate(popSpring, [0, 1], [1.14, 1.06]) : 1.0;
+            const activeBg = theme.accent_soft || `${theme.accent}29`;
 
             return (
               <span
@@ -201,7 +219,7 @@ export const BilingualSubtitle: React.FC<{
                   padding: isActive ? "0 4px" : "0 1px",
                   borderRadius: 8,
                   color: isActive ? theme.accent : isKeyword ? theme.accent : isPast ? "#FFFFFF" : "rgba(255,255,255,0.92)",
-                  backgroundColor: isActive && subStyle !== "stroke" ? "rgba(245, 197, 24, 0.16)" : "transparent",
+                  backgroundColor: isActive && subStyle !== "stroke" ? activeBg : "transparent",
                   transform: `scale(${scale})`,
                   fontWeight: isActive || isKeyword ? 900 : 800,
                 }}

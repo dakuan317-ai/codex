@@ -44,13 +44,16 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.event.inputs.release_tag || github.ref_name || 'videolab-v1.0.0' }}
+          TAG_NAME: ${{ github.event.inputs.release_tag || github.ref_name || '' }}
         run: |
+          pkg_ver="$(node -p "require('./videolab-desktop/package.json').version")"
           tag="$TAG_NAME"
-          if [ -z "$tag" ] || [ "$tag" = "main" ]; then tag="videolab-v1.0.0"; fi
+          if [ -z "$tag" ] || [ "$tag" = "main" ] || [ "$tag" = "videolab-v1.0.0" ]; then
+            tag="videolab-v${pkg_ver}"
+          fi
           exe="$(ls videolab-desktop/release/*.exe | head -n 1)"
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$exe" --clobber
           else
-            gh release create "$tag" "$exe" --title "VideoLab Pro $tag (Windows .exe)" --notes "Standalone Windows x64 installer bundling VideoLab Pro AI Workbench, FFmpeg, Node.js, offline Remotion headless browser, and Remotion Studio with automatic GTX 1660 Ti / NVIDIA GPU hardware acceleration."
+            gh release create "$tag" "$exe" --title "VideoLab Pro $tag (Windows .exe)" --notes "Standalone Windows x64 installer bundling VideoLab Pro AI Workbench, FFmpeg, Node.js, offline Remotion headless browser, and Remotion Studio with automatic GPU/CPU rendering."
           fi

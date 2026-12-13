@@ -97,6 +97,16 @@ export const ScriptAvatarView: React.FC<Props> = ({
   const baseVideoUploadRef = useRef<HTMLInputElement | null>(null);
   const voiceCloneUploadRef = useRef<HTMLInputElement | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const activeDraftIdRef = useRef<string>("");
+  const settingsInitializedRef = useRef(false);
+
+  const syncDraftState = (next: ScriptDraft | null) => {
+    activeDraftIdRef.current = next?.draft_id || "";
+    setDraft(next);
+    if (next) {
+      setDraftHistory((prev) => [next, ...prev.filter((d) => d.draft_id !== next.draft_id)]);
+    }
+  };
 
   const refreshLedger = () => {
     void videolabApi
@@ -107,11 +117,21 @@ export const ScriptAvatarView: React.FC<Props> = ({
 
   const startPollingAvatarJob = (draftId: string) => {
     if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+    let consecutiveErrors = 0;
     const pollOnce = async () => {
       try {
         const st = await videolabApi.getAvatarJobStatus(draftId);
-        setDraft(st.draft);
+        consecutiveErrors = 0;
+        // Always update history cache, but only mutate active UI if user is still viewing this draft!
         setDraftHistory((prev) => [st.draft, ...prev.filter((d) => d.draft_id !== st.draft.draft_id)]);
+        if (activeDraftIdRef.current && activeDraftIdRef.current !== draftId) {
+          if (st.status !== "running" && pollTimerRef.current) {
+            window.clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+          }
+          return;
+        }
+        setDraft(st.draft);
         setAvatarProgress({
           running: st.status === "running",
           progress: st.progress,
@@ -137,8 +157,15 @@ export const ScriptAvatarView: React.FC<Props> = ({
           refreshLedger();
           onToast(`数字人任务状态 (${st.status})：${st.error || st.current_step}`);
         }
-      } catch {
-        // transient poll miss
+      } catch (err) {
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+          setBusy("");
+          setAvatarProgress((prev) => ({ ...prev, running: false, step: `轮询连接中断：${String(err)}` }));
+          onToast(`数字人进度轮询失败：${String(err)}`);
+        }
       }
     };
     void pollOnce();
@@ -150,6 +177,8 @@ export const ScriptAvatarView: React.FC<Props> = ({
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
+    setBusy("");
+    activeDraftIdRef.current = d.draft_id;
     setDraft(d);
     setIdea(d.idea || "");
     setPersona(d.persona || "干货拆解");
@@ -207,11 +236,14 @@ export const ScriptAvatarView: React.FC<Props> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Initialize provider/voice defaults ONLY ONCE when settings load — never snap back user edits on keystrokes!
   useEffect(() => {
-    if (settingsInfo?.avatar_provider) setAvatarProvider(settingsInfo.avatar_provider);
-    if (settingsInfo?.minimax_voice_id && !voiceId) setVoiceId(settingsInfo.minimax_voice_id);
-    if (settingsInfo?.heygen_avatar_id && !heygenAvatarId) setHeygenAvatarId(settingsInfo.heygen_avatar_id);
-  }, [settingsInfo, voiceId, heygenAvatarId]);
+    if (!settingsInfo || settingsInitializedRef.current) return;
+    settingsInitializedRef.current = true;
+    if (settingsInfo.avatar_provider) setAvatarProvider(settingsInfo.avatar_provider);
+    if (settingsInfo.minimax_voice_id) setVoiceId(settingsInfo.minimax_voice_id);
+    if (settingsInfo.heygen_avatar_id) setHeygenAvatarId(settingsInfo.heygen_avatar_id);
+  }, [settingsInfo]);
 
   const isLocked = draft != null && draft.status !== "draft";
 
@@ -309,8 +341,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
         aspect,
         reference_copy: refCopy.trim(),
       });
-      setDraft(res.draft);
-      setDraftHistory((prev) => [res.draft, ...prev.filter((d) => d.draft_id !== res.draft.draft_id)]);
+      syncDraftState(res.draft);
       setCost(res.cost_estimate);
       setAudioUrl("");
       setAvatarUrl("");
@@ -325,7 +356,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
 
   const handleEditSegText = (segId: string, text: string) => {
     if (!draft || isLocked) return;
-    setDraft({
+    syncDraftState({
       ...draft,
       segments: draft.segments.map((s) => (s.seg_id === segId ? { ...s, text } : s)),
     });
@@ -336,7 +367,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
     setBusy("save");
     try {
       const res = await videolabApi.updateScriptSegments(draft.draft_id, draft.segments, draft.title);
-      setDraft(res.draft);
+      syncDraftState(res.draft);
       setCost(res.cost_estimate);
       onToast(`已保存人工修订（v${res.draft.version}）`);
     } catch (e) {
@@ -352,7 +383,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
     try {
       await videolabApi.updateScriptSegments(draft.draft_id, draft.segments, draft.title);
       const res = await videolabApi.polishScriptSegment(draft.draft_id, segId);
-      setDraft(res.draft);
+      syncDraftState(res.draft);
       onToast("已按 huashu-script-polish 去 AI 味润色该段");
     } catch (e) {
       onToast(`润色失败：${String(e)}`);
@@ -369,7 +400,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
         await videolabApi.updateScriptSegments(draft.draft_id, draft.segments, draft.title);
       }
       const res = await videolabApi.proofreadScriptDraft(draft.draft_id);
-      setDraft(res.draft);
+      syncDraftState(res.draft);
       onToast(
         res.issues.length === 0
           ? "huashu-proofreading 三遍审校通过：0 违禁词、0 AI 套话！"
@@ -390,7 +421,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
         await videolabApi.updateScriptSegments(draft.draft_id, draft.segments, draft.title);
       }
       const res = await videolabApi.approveScriptDraft(draft.draft_id, approved);
-      setDraft(res.draft);
+      syncDraftState(res.draft);
       setCost(res.cost_estimate);
       onToast(
         approved
@@ -413,7 +444,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
         voice_id: voiceId.trim(),
         speed,
       });
-      setDraft(res.draft);
+      syncDraftState(res.draft);
       setAudioUrl(res.audio_url ? `${res.audio_url}?t=${Date.now()}` : "");
       onToast(
         res.fallback_reason
@@ -441,7 +472,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
         green_screen: greenScreen,
         max_chunk_sec: 25.0,
       });
-      setDraft(startRes.draft);
+      syncDraftState(startRes.draft);
 
       if (startRes.status === "completed") {
         setAvatarProgress({ running: false, progress: 100, step: "数字人演练片已就绪", segDone: 1, segTotal: 1 });
@@ -469,7 +500,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
         heygen_avatar_id: heygenAvatarId.trim(),
         green_screen: greenScreen,
       });
-      setDraft(res.draft);
+      syncDraftState(res.draft);
       if (res.avatar_url) setAvatarUrl(`${res.avatar_url}?t=${Date.now()}`);
       onToast(`🔄 已单段重跑第 ${segIndex + 1} 段并重新无损拼接成片（不重花其余片段费用）`);
     } catch (e) {
@@ -483,7 +514,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
     if (!draft) return;
     try {
       const res = await videolabApi.cancelAvatarJob(draft.draft_id);
-      setDraft(res.draft);
+      syncDraftState(res.draft);
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
       setAvatarProgress({ running: false, progress: 0, step: "已请求安全取消任务（停止后续分段扣费）", segDone: 0, segTotal: 1 });
@@ -499,7 +530,7 @@ export const ScriptAvatarView: React.FC<Props> = ({
     setBusy("bridge");
     try {
       const res = await videolabApi.bridgeDraftToNle(draft.draft_id, stylePreset, aspect);
-      setDraft(res.draft);
+      syncDraftState(res.draft);
       onImportedToNle(res.project, res.planning_table, res.bridged_media);
       const alphaTip = res.bridged_media?.has_real_alpha
         ? "已自动转为 VP9-Alpha 真透明通道（直通字在人后）"
@@ -573,8 +604,12 @@ export const ScriptAvatarView: React.FC<Props> = ({
             variant="ghost"
             className="h-7 text-[11px] text-accent"
             onClick={() => {
-              if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
-              setDraft(null);
+              if (pollTimerRef.current) {
+                window.clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+              }
+              setBusy("");
+              syncDraftState(null);
               setAudioUrl("");
               setAvatarUrl("");
               setAvatarProgress({ running: false, progress: 0, step: "", segDone: 0, segTotal: 1 });

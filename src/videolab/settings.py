@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any, Literal
 
@@ -103,6 +104,17 @@ _SECRET_ENV_MAP = {
     "minimax_api_key": "MINIMAX_API_KEY",
     "elevenlabs_api_key": "ELEVENLABS_API_KEY",
     "heygen_api_key": "HEYGEN_API_KEY",
+}
+
+
+_FIELD_ENV_MAP = {
+    "openai_base_url": "OPENAI_BASE_URL",
+    "matting_custom_url": "VIDEOLAB_MATTING_CUSTOM_URL",
+    "minimax_group_id": "MINIMAX_GROUP_ID",
+    "minimax_voice_id": "MINIMAX_VOICE_ID",
+    "elevenlabs_voice_id": "ELEVENLABS_VOICE_ID",
+    "heygen_avatar_id": "HEYGEN_AVATAR_ID",
+    "avatar_custom_url": "VIDEOLAB_AVATAR_CUSTOM_URL",
 }
 
 
@@ -223,14 +235,28 @@ def save_settings(patch: dict[str, Any], workspace_dir: str | Path | None = None
     cur = load_settings(workspace_dir)
     data = cur.model_dump()
 
+    clear_targets: list[str] = []
+    cf = patch.get("clear_fields")
+    if isinstance(cf, (list, tuple, set)):
+        clear_targets.extend(str(x) for x in cf)
     for key, val in patch.items():
-        if key.startswith("clear_") and val is True:
-            target = key[len("clear_") :]
-            if target in SECRET_FIELDS:
-                data[target] = ""
-                env_name = _SECRET_ENV_MAP.get(target)
-                if env_name:
-                    os.environ.pop(env_name, None)
+        if key.startswith("clear_") and key != "clear_fields" and val is True:
+            clear_targets.append(key[len("clear_") :])
+    for target in clear_targets:
+        if target in data and target in SECRET_FIELDS:
+            data[target] = ""
+            env_name = _SECRET_ENV_MAP.get(target)
+            if env_name:
+                os.environ.pop(env_name, None)
+        elif target in data and isinstance(data[target], str):
+            data[target] = ""
+            env_name = _FIELD_ENV_MAP.get(target)
+            if env_name:
+                os.environ.pop(env_name, None)
+    for key, val in patch.items():
+        if key.startswith("clear_"):
+            continue
+        if key in clear_targets:
             continue
         if key not in data:
             continue
@@ -244,11 +270,16 @@ def save_settings(patch: dict[str, Any], workspace_dir: str | Path | None = None
 
     settings = VideoLabSettings.model_validate(data)
     p = _settings_path(workspace_dir)
-    p.write_text(settings.model_dump_json(indent=2), encoding="utf-8")
+    tmp = p.with_name(f"{p.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        os.chmod(p, 0o600)
-    except OSError:
-        pass
+        tmp.write_text(settings.model_dump_json(indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+    finally:
+        tmp.unlink(missing_ok=True)
     apply_settings_to_env(settings)
     return settings
 
@@ -338,9 +369,31 @@ def get_masked_settings(workspace_dir: str | Path | None = None) -> dict[str, An
     }
 
 
-def test_settings_connections(workspace_dir: str | Path | None = None) -> dict[str, Any]:
-    """Run lightweight, non-destructive connectivity checks for configured keys & providers."""
+def test_settings_connections(
+    workspace_dir: str | Path | None = None,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Run lightweight, non-destructive connectivity checks for configured keys & providers.
+
+    `overrides` lets the UI test unsaved form values (masked/empty secrets are ignored).
+    """
     s = load_settings(workspace_dir)
+    if overrides:
+        data = s.model_dump()
+        for k, v in overrides.items():
+            if k not in data or k.startswith("clear_"):
+                continue
+            if k in SECRET_FIELDS:
+                sv = str(v or "").strip()
+                if not sv or "****" in sv:
+                    continue
+                data[k] = sv
+            else:
+                data[k] = v
+        try:
+            s = VideoLabSettings.model_validate(data)
+        except Exception:
+            pass
     results: dict[str, dict[str, Any]] = {}
 
     # 1. Pexels test
@@ -392,7 +445,7 @@ def test_settings_connections(workspace_dir: str | Path | None = None) -> dict[s
                 timeout=8,
             )
             msg = "大模型 API 通道可用" if r.status_code == 200 else f"HTTP {r.status_code}（端点响应）"
-            ok_flag = r.status_code in (200, 404)
+            ok_flag = r.status_code == 200
             if r.status_code == 200:
                 try:
                     models_data = r.json().get("data") or []
@@ -444,7 +497,7 @@ def test_settings_connections(workspace_dir: str | Path | None = None) -> dict[s
                 timeout=8,
             )
             results["fal_bria"] = {
-                "ok": r.status_code in (200, 404, 405),
+                "ok": r.status_code == 200,
                 "status_code": r.status_code,
                 "message": "fal.ai Bria VRMBG 3.0 密钥有效" if r.status_code == 200 else f"fal.ai 响应 HTTP {r.status_code}",
             }
@@ -477,7 +530,7 @@ def test_settings_connections(workspace_dir: str | Path | None = None) -> dict[s
                 headers["Authorization"] = f"Bearer {s.matting_custom_key.strip()}"
             r = httpx.options(s.matting_custom_url.strip(), headers=headers, timeout=6)
             results["custom_matting"] = {
-                "ok": r.status_code < 500,
+                "ok": r.status_code < 400 or r.status_code == 405,
                 "status_code": r.status_code,
                 "message": f"自定义抠像端点可达 (HTTP {r.status_code})",
             }

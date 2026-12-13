@@ -15,9 +15,10 @@ export const TimelineCard: React.FC<{
   title: string;
   tracks: TrackItem[];
   callout?: string;
+  durationSec?: number;
   theme: ThemeSpec;
   startFrame: number;
-}> = ({ title, tracks, callout, theme, startFrame }) => {
+}> = ({ title, tracks, callout, durationSec, theme, startFrame }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
   const isPortrait = height > width;
@@ -25,6 +26,14 @@ export const TimelineCard: React.FC<{
 
   const cardSpring = spring({ frame: local, fps, config: { damping: 16, stiffness: 130 } });
   const barGrow = interpolate(local, [8, 36], [0, 1], { extrapolateLeft: "clamp", extrapolateRight: "clamp" });
+
+  const safeTracks = Array.isArray(tracks) ? tracks : [];
+  const totalDur = Math.max(1, Number(durationSec) || 5.0);
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((frac) => {
+    const v = totalDur * frac;
+    if (v === 0) return "0s";
+    return v >= 10 ? `${Math.round(v)}s` : `${v.toFixed(1)}s`;
+  });
 
   return (
     <div
@@ -63,7 +72,7 @@ export const TimelineCard: React.FC<{
         )}
       </div>
 
-      {/* Ruler ticks */}
+      {/* Dynamic ruler ticks derived from scene/timeline duration */}
       <div
         style={{
           display: "flex",
@@ -77,15 +86,13 @@ export const TimelineCard: React.FC<{
           paddingLeft: 140,
         }}
       >
-        <span>0s</span>
-        <span>0.6s</span>
-        <span>1.5s</span>
-        <span>3.0s</span>
-        <span>5.0s</span>
+        {ticks.map((tk, idx) => (
+          <span key={idx}>{tk}</span>
+        ))}
       </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-        {tracks.map((tr, idx) => {
+        {safeTracks.map((tr, idx) => {
           const leftPct = Math.max(0, Math.min(85, tr.bar_start * 100));
           const widthPct = Math.max(12, Math.min(100 - leftPct, (tr.bar_end - tr.bar_start) * 100)) * barGrow;
           const color = tr.alert ? theme.danger : theme.accent;

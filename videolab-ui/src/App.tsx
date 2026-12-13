@@ -102,6 +102,23 @@ const INITIAL_PLANNING: VisualPlanningTable = {
   ],
 };
 
+const TABLE_STORAGE_KEY = "videolab_planning_table_v1";
+
+function loadInitialTable(): VisualPlanningTable {
+  try {
+    const raw = window.localStorage.getItem(TABLE_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as VisualPlanningTable;
+      if (parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0 && parsed.width > 0 && parsed.height > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // ignore corrupt storage
+  }
+  return INITIAL_PLANNING;
+}
+
 export const App: React.FC = () => {
   const [mode, setMode] = useState<WorkbenchMode>("nle");
   const [health, setHealth] = useState<HealthInfo | null>(null);
@@ -114,7 +131,7 @@ export const App: React.FC = () => {
   const [settingsInfo, setSettingsInfo] = useState<VideoLabSettingsInfo | null>(null);
 
   const [project, setProject] = useState<TimelineProject | null>(null);
-  const [table, setTable] = useState<VisualPlanningTable>(INITIAL_PLANNING);
+  const [table, setTable] = useState<VisualPlanningTable>(() => loadInitialTable());
   const [styleRules, setStyleRules] = useState<StyleRulePack | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [preflightBusy, setPreflightBusy] = useState(false);
@@ -137,7 +154,15 @@ export const App: React.FC = () => {
     progress: number;
     step: string;
   } | null>(null);
-  const [toast, setToast] = useState("VideoLab Pro v1.2.4 已就绪（多轨实时音画预览 · 切屏不断渲 · 真透明抠像闭环）");
+  const [toast, setToast] = useState("VideoLab Pro v1.3.0 已就绪（全仓安全加固 · 监视器横竖屏一键切换 · 零遮挡成片）");
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(TABLE_STORAGE_KEY, JSON.stringify(table));
+    } catch {
+      // ignore quota errors
+    }
+  }, [table]);
 
   useEffect(() => {
     void (async () => {
@@ -160,7 +185,15 @@ export const App: React.FC = () => {
   }, []);
 
   const hasAnyKeyConfigured = Boolean(
-    settingsInfo?.pexels_configured || settingsInfo?.pixabay_configured || settingsInfo?.openai_configured
+    settingsInfo?.pexels_configured ||
+      settingsInfo?.pixabay_configured ||
+      settingsInfo?.openai_configured ||
+      settingsInfo?.fal_configured ||
+      settingsInfo?.replicate_configured ||
+      settingsInfo?.minimax_configured ||
+      settingsInfo?.elevenlabs_configured ||
+      settingsInfo?.heygen_configured ||
+      settingsInfo?.providers_status?.custom_matting?.available
   );
 
   const handleSeedDemo = async () => {
@@ -289,7 +322,7 @@ export const App: React.FC = () => {
             </span>
           </button>
 
-          <label className="hidden 2xl:flex items-center gap-1.5 text-[11px] text-fg-2 cursor-pointer whitespace-nowrap">
+          <label className="hidden xl:flex items-center gap-1.5 text-[11px] text-fg-2 cursor-pointer whitespace-nowrap">
             <span>2D 低内存保护</span>
             <Switch checked={lowMem2d} onCheckedChange={setLowMem2d} />
           </label>
@@ -369,7 +402,7 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Main Content Area — v1.2.2: keep all 5 views mounted via CSS so tab switching NEVER drops render/edit state */}
+      {/* Main Content Area — keep all 5 views mounted via CSS so tab switching NEVER drops render/edit state */}
       <main className="flex-1 min-h-0 overflow-hidden relative">
         <div className={mode === "script" ? "h-full" : "hidden"}>
           <ScriptAvatarView
@@ -379,7 +412,8 @@ export const App: React.FC = () => {
             onImportedToNle={(proj, tbl, media) => {
               setProject(proj);
               setTable(tbl);
-              if (media) setBridgedMedia(media);
+              if (tbl.style_preset) setStylePreset(tbl.style_preset);
+              setBridgedMedia(media || null);
               setMode("nle");
             }}
             onToast={setToast}
@@ -388,14 +422,25 @@ export const App: React.FC = () => {
 
         <div className={mode === "nle" ? "h-full" : "hidden"}>
           <NleWorkspaceView
-            isActive={mode === "nle"}
+            isActive={mode === "nle" && !settingsOpen}
             project={project}
-            onProjectChange={setProject}
+            onProjectChange={(p) => {
+              if (p && project && p.project_id !== project.project_id) {
+                setBridgedMedia(null);
+              }
+              setProject(p);
+            }}
+            onCanvasSizeChange={(w, h) => {
+              setTable((prev) => ({ ...prev, width: w, height: h }));
+            }}
             recipes={recipes}
             presets={presets}
             assets={assets}
             stylePreset={stylePreset}
-            onPresetChange={setStylePreset}
+            onPresetChange={(p) => {
+              setStylePreset(p);
+              setTable((prev) => ({ ...prev, style_preset: p }));
+            }}
             styleRules={styleRules}
             table={table}
             preflight={preflight}
@@ -406,21 +451,22 @@ export const App: React.FC = () => {
             onRenderedOutput={(u, p) => handleRendered(u, p)}
             onSyncedToPlanning={(tbl, rep, mediaPatch) => {
               setTable(tbl);
+              if (tbl.style_preset) setStylePreset(tbl.style_preset);
               recordPreflight(rep);
               if (mediaPatch) {
-                setBridgedMedia((prev) => ({
-                  draft_id: prev?.draft_id || "nle_synced",
-                  avatar_url: mediaPatch.speaker_src ? videolabApi.mediaStreamUrl(mediaPatch.speaker_src) : prev?.avatar_url || "",
-                  audio_url: mediaPatch.audio_src ? videolabApi.mediaStreamUrl(mediaPatch.audio_src) : prev?.audio_url || "",
-                  bgm_url: prev?.bgm_url || "",
-                  avatar_video_path: mediaPatch.speaker_src || prev?.avatar_video_path || "",
-                  alpha_video_path: mediaPatch.speaker_has_alpha ? mediaPatch.speaker_src : prev?.alpha_video_path,
-                  has_real_alpha: mediaPatch.speaker_has_alpha,
+                setBridgedMedia({
+                  draft_id: "nle_synced_" + Date.now(),
+                  avatar_url: mediaPatch.speaker_src ? videolabApi.mediaStreamUrl(mediaPatch.speaker_src) : "",
+                  audio_url: mediaPatch.audio_src ? videolabApi.mediaStreamUrl(mediaPatch.audio_src) : "",
+                  bgm_url: tbl.bgm_path ? videolabApi.mediaStreamUrl(tbl.bgm_path) : "",
+                  avatar_video_path: mediaPatch.speaker_src || "",
+                  alpha_video_path: mediaPatch.speaker_has_alpha ? mediaPatch.speaker_src : undefined,
+                  has_real_alpha: Boolean(mediaPatch.speaker_has_alpha),
                   needs_cloud_matting: !mediaPatch.speaker_has_alpha,
-                  audio_path: mediaPatch.audio_src || prev?.audio_path || "",
-                  green_screen: prev?.green_screen ?? mediaPatch.speaker_has_alpha,
-                  waveform: prev?.waveform || [],
-                }));
+                  audio_path: mediaPatch.audio_src || "",
+                  green_screen: Boolean(mediaPatch.speaker_has_alpha),
+                  waveform: [],
+                });
               }
               setMode("planning");
             }}
@@ -432,6 +478,7 @@ export const App: React.FC = () => {
 
         <div className={mode === "motion" ? "h-full" : "hidden"}>
           <VibeMotionView
+            isActive={mode === "motion"}
             recipes={recipes}
             presets={presets}
             stylePreset={stylePreset}
@@ -446,7 +493,11 @@ export const App: React.FC = () => {
             stylePreset={stylePreset}
             presets={presets}
             assets={assets}
-            onPresetChange={setStylePreset}
+            settingsInfo={settingsInfo}
+            onPresetChange={(p) => {
+              setStylePreset(p);
+              setTable((prev) => ({ ...prev, style_preset: p }));
+            }}
             table={table}
             onTableChange={setTable}
             preflight={preflight}
@@ -464,19 +515,21 @@ export const App: React.FC = () => {
                 const spkUrl = mediaPatch.speaker_url || videolabApi.mediaStreamUrl(mediaPatch.speaker_src);
                 const audUrl = mediaPatch.audio_url || videolabApi.mediaStreamUrl(mediaPatch.audio_src);
                 const bgmUrl = mediaPatch.bgm_url || videolabApi.mediaStreamUrl(mediaPatch.bgm_path);
-                setBridgedMedia((prev) => ({
+                setBridgedMedia({
                   draft_id: "planning_to_nle_" + Date.now(),
-                  avatar_url: spkUrl || prev?.avatar_url || "",
-                  audio_url: audUrl || prev?.audio_url || "",
+                  avatar_url: spkUrl || "",
+                  audio_url: audUrl || "",
                   bgm_url: bgmUrl || "",
-                  avatar_video_path: mediaPatch.speaker_src || prev?.avatar_video_path || "",
+                  avatar_video_path: mediaPatch.speaker_src || "",
                   alpha_video_path: mediaPatch.speaker_has_alpha ? mediaPatch.speaker_src : undefined,
                   has_real_alpha: Boolean(mediaPatch.speaker_has_alpha),
                   needs_cloud_matting: !mediaPatch.speaker_has_alpha,
-                  audio_path: mediaPatch.audio_src || prev?.audio_path || "",
+                  audio_path: mediaPatch.audio_src || "",
                   green_screen: Boolean(mediaPatch.speaker_has_alpha),
                   waveform: [],
-                }));
+                });
+              } else {
+                setBridgedMedia(null);
               }
               setMode("nle");
             }}

@@ -23,18 +23,67 @@ from .schema import (
 from .timeline import frames_to_sec, sec_to_frames, snap_time_to_frame
 
 
+def _compute_safe_sticker_xy(fbox: dict) -> tuple[float, float]:
+    """Compute normalized [-0.44, 0.44] x [-0.38, 0.34] sticker coordinates strictly outside the detected face box."""
+    x_min = float(fbox.get("x_min", 0.31))
+    x_max = float(fbox.get("x_max", 0.69))
+    y_min = float(fbox.get("y_min", 0.14))
+    y_max = float(fbox.get("y_max", 0.64))
+    cx = float(fbox.get("cx", (x_min + x_max) / 2.0))
+
+    # Candidate positions: right of face, left of face, below face, above face (corners preferred)
+    candidates: list[tuple[float, float]] = []
+    if x_max + 0.06 <= 0.94:
+        rx = min(0.92, max(0.82, x_max + 0.08))
+        candidates.append((rx - 0.5, min(0.80, max(0.70, y_max)) - 0.5))
+    if x_min - 0.06 >= 0.06:
+        lx = max(0.08, min(0.18, x_min - 0.08))
+        candidates.append((lx - 0.5, min(0.80, max(0.70, y_max)) - 0.5))
+    if y_max + 0.06 <= 0.84:
+        by = min(0.82, y_max + 0.08)
+        pref_x = -0.34 if cx > 0.54 else 0.34
+        candidates.append((pref_x, by - 0.5))
+    if y_min - 0.06 >= 0.10:
+        ty = max(0.12, y_min - 0.08)
+        pref_x = -0.34 if cx > 0.54 else 0.34
+        candidates.append((pref_x, ty - 0.5))
+
+    # Prefer side opposite to face center first
+    if cx > 0.54 and len(candidates) >= 2 and candidates[0][0] > 0 and candidates[1][0] < 0:
+        candidates[0], candidates[1] = candidates[1], candidates[0]
+
+    for sx, sy in candidates:
+        px, py = sx + 0.5, sy + 0.5
+        if not (x_min <= px <= x_max and y_min <= py <= y_max):
+            return (round(max(-0.44, min(0.44, sx)), 3), round(max(-0.38, min(0.34, sy)), 3))
+
+    # Extreme close-up where face spans nearly the entire frame: push to furthest lower corner
+    return (-0.42 if cx >= 0.5 else 0.42, 0.34)
+
+
 def preflight_project(project: TimelineProject, auto_fix: bool = True) -> PreflightReport:
     """Run pitfall checks (and optionally auto-fix) on a MultiTrack TimelineProject."""
     issues: list[PreflightIssue] = []
     fps = max(1, int(project.fps))
 
     for track in project.tracks:
-        track.clips.sort(key=lambda c: c.start_frame)
-        for i, clip in enumerate(track.clips):
+        if auto_fix:
+            track.clips.sort(key=lambda c: (c.start_sec, c.start_frame))
+            ordered_clips = track.clips
+        else:
+            ordered_clips = sorted(track.clips, key=lambda c: (c.start_sec, c.start_frame))
+
+        prev_ef = -1
+        for i, clip in enumerate(ordered_clips):
             # 1. FRAME_ALIGN
             sf = sec_to_frames(clip.start_sec, fps)
             ef = max(sf + 1, sec_to_frames(clip.end_sec, fps))
-            if abs(clip.start_sec - frames_to_sec(sf, fps)) > 1e-4 or abs(clip.end_sec - frames_to_sec(ef, fps)) > 1e-4:
+            if (
+                abs(clip.start_sec - frames_to_sec(sf, fps)) > 1e-4
+                or abs(clip.end_sec - frames_to_sec(ef, fps)) > 1e-4
+                or clip.start_frame != sf
+                or clip.end_frame != ef
+            ):
                 fixed = False
                 if auto_fix:
                     clip.start_frame = sf
@@ -54,14 +103,14 @@ def preflight_project(project: TimelineProject, auto_fix: bool = True) -> Prefli
                 )
 
             # 2. DURATION_BOUND
-            if clip.source_duration_sec > 0:
+            if clip.source_duration_sec > 0 and not (clip.metadata or {}).get("loopable"):
                 max_avail = max(1.0 / fps, clip.source_duration_sec - clip.trim_in_sec)
                 if (clip.end_sec - clip.start_sec) > max_avail + (1.0 / fps):
                     fixed = False
                     if auto_fix:
-                        new_ef = sf + max(1, sec_to_frames(max_avail, fps))
-                        clip.end_frame = new_ef
-                        clip.end_sec = frames_to_sec(new_ef, fps)
+                        ef = sf + max(1, sec_to_frames(max_avail, fps))
+                        clip.end_frame = ef
+                        clip.end_sec = frames_to_sec(ef, fps)
                         fixed = True
                     issues.append(
                         PreflightIssue(
@@ -76,7 +125,7 @@ def preflight_project(project: TimelineProject, auto_fix: bool = True) -> Prefli
 
             # 3. NORM_COORDS (Prevent pixel coordinate / off-screen black screen pitfall)
             r = clip.rect
-            if abs(r.x) > 0.5 or abs(r.y) > 0.5 or r.width > 1.0 or r.height > 1.0:
+            if abs(r.x) > 0.5 or abs(r.y) > 0.5 or r.width > 1.0 or r.height > 1.0 or r.width < 0.05 or r.height < 0.05:
                 fixed = False
                 if auto_fix:
                     r.x = max(-0.5, min(0.5, r.x))
@@ -95,39 +144,49 @@ def preflight_project(project: TimelineProject, auto_fix: bool = True) -> Prefli
                     )
                 )
 
-            # Overlap check within same track
-            if i > 0:
-                prev = track.clips[i - 1]
-                if clip.start_frame < prev.end_frame:
-                    fixed = False
-                    if auto_fix:
-                        dur_f = max(1, clip.end_frame - clip.start_frame)
-                        clip.start_frame = prev.end_frame
-                        clip.end_frame = clip.start_frame + dur_f
-                        clip.start_sec = frames_to_sec(clip.start_frame, fps)
-                        clip.end_sec = frames_to_sec(clip.end_frame, fps)
-                        fixed = True
-                    issues.append(
-                        PreflightIssue(
-                            rule_id="TRACK_COLLISION",
-                            severity="warning" if fixed else "error",
-                            message=f"轨道 {track.id} 片段 {clip.name} 与前片段撞车，已自动后移对齐" if fixed else f"轨道 {track.id} 片段碰撞",
-                            target_id=clip.id,
-                            auto_fixable=True,
-                            fixed=fixed,
-                        )
+            # True time overlap check within same track
+            cur_sf = clip.start_frame if auto_fix else sf
+            cur_ef = clip.end_frame if auto_fix else ef
+            if i > 0 and cur_sf < prev_ef:
+                fixed = False
+                if auto_fix:
+                    dur_f = max(1, cur_ef - cur_sf)
+                    clip.start_frame = prev_ef
+                    clip.end_frame = clip.start_frame + dur_f
+                    clip.start_sec = frames_to_sec(clip.start_frame, fps)
+                    clip.end_sec = frames_to_sec(clip.end_frame, fps)
+                    cur_ef = clip.end_frame
+                    fixed = True
+                issues.append(
+                    PreflightIssue(
+                        rule_id="TRACK_COLLISION",
+                        severity="warning" if fixed else "error",
+                        message=f"轨道 {track.id} 片段 {clip.name} 与前片段撞车，已自动后移对齐" if fixed else f"轨道 {track.id} 片段碰撞",
+                        target_id=clip.id,
+                        auto_fixable=True,
+                        fixed=fixed,
                     )
+                )
+            prev_ef = max(prev_ef, cur_ef)
 
-    # 4. AUDIO_SEPARATION check
+    # 4. AUDIO_SEPARATION check (only flag when two unmuted video clips actually overlap in time)
     unmuted_vid = [
-        c for t in project.tracks if t.kind == "video" for c in t.clips if c.media_type == "video" and not c.muted
+        c for t in project.tracks if t.kind == "video" and not t.muted
+        for c in t.clips if c.media_type == "video" and not c.muted
     ]
-    if len(unmuted_vid) > 1:
+    concurrent_audio_pairs = 0
+    for idx_a in range(len(unmuted_vid)):
+        ca = unmuted_vid[idx_a]
+        for idx_b in range(idx_a + 1, len(unmuted_vid)):
+            cb = unmuted_vid[idx_b]
+            if ca.start_sec < cb.end_sec - 1e-4 and cb.start_sec < ca.end_sec - 1e-4:
+                concurrent_audio_pairs += 1
+    if concurrent_audio_pairs > 0:
         issues.append(
             PreflightIssue(
                 rule_id="AUDIO_SEPARATION",
                 severity="warning",
-                message=f"检测到 {len(unmuted_vid)} 个未静音视频片段同时混音，建议开启 separate_audio=True 抽离到 A1 轨防丢块",
+                message=f"检测到 {concurrent_audio_pairs} 组时间重叠的未静音视频片段同时混音，建议开启 separate_audio=True 抽离到 A1 轨防丢块",
                 auto_fixable=False,
                 fixed=False,
             )
@@ -148,8 +207,9 @@ def preflight_project(project: TimelineProject, auto_fix: bool = True) -> Prefli
             ):
                 fixed = False
                 if auto_fix:
-                    cl.rect.x = -0.32 if float(fbox.get("cx", 0.5)) > 0.56 else 0.32
-                    cl.rect.y = 0.25
+                    safe_x, safe_y = _compute_safe_sticker_xy(fbox)
+                    cl.rect.x = safe_x
+                    cl.rect.y = safe_y
                     fixed = True
                 issues.append(
                     PreflightIssue(
@@ -162,6 +222,10 @@ def preflight_project(project: TimelineProject, auto_fix: bool = True) -> Prefli
                     )
                 )
 
+    if auto_fix:
+        max_end = max((cl.end_sec for tr in project.tracks for cl in tr.clips), default=0.0)
+        project.duration_sec = snap_time_to_frame(max_end, fps)
+
     return _summarize_issues(issues)
 
 
@@ -173,6 +237,8 @@ def preflight_planning_table(
     """Run pitfall checks (and auto-fix) on a VisualPlanningTable before rendering."""
     issues: list[PreflightIssue] = []
     fps = max(1, int(table.fps))
+    is_portrait = table.height > table.width
+    all_hidden_template = bool(table.rows) and all(r.speaker_layout == "hidden" for r in table.rows)
 
     streak_roll = ""
     streak_count = 0
@@ -183,6 +249,24 @@ def preflight_planning_table(
         # 1. FRAME_ALIGN
         s_snap = snap_time_to_frame(row.start, fps)
         e_snap = snap_time_to_frame(row.end, fps)
+        if i == 0 and s_snap > (0.5 / fps):
+            if auto_fix:
+                row.start = 0.0
+                s_snap = 0.0
+                if e_snap <= 0.0:
+                    row.end = snap_time_to_frame(2.5, fps)
+                    e_snap = row.end
+            issues.append(
+                PreflightIssue(
+                    rule_id="FRAME_ALIGN",
+                    severity="warning" if auto_fix else "error",
+                    message=f"第 {row.row_id} 行首镜起始时间已强制吸附至 0.000s，避免开头闪现尾镜",
+                    target_id=rid,
+                    auto_fixable=True,
+                    fixed=auto_fix,
+                )
+            )
+
         if abs(row.start - s_snap) > 1e-4 or abs(row.end - e_snap) > 1e-4:
             if auto_fix:
                 row.start = s_snap
@@ -217,6 +301,24 @@ def preflight_planning_table(
                     )
                 )
 
+        # Normalize invalid cutout without alpha or full shape on PiP layouts
+        if not table.speaker_has_alpha and row.speaker_shape == "cutout":
+            if auto_fix:
+                row.speaker_shape = "full" if row.speaker_layout == "fullscreen" else "rounded"
+            issues.append(
+                PreflightIssue(
+                    rule_id="ALPHA_GUARD",
+                    severity="warning" if auto_fix else "error",
+                    message=f"第 {row.row_id} 行无透明通道却使用 cutout，已降级为 {row.speaker_shape}",
+                    target_id=rid,
+                    auto_fixable=True,
+                    fixed=auto_fix,
+                )
+            )
+        if row.speaker_layout in ("pip_bottom_left", "pip_bottom_center") and row.speaker_shape == "full":
+            if auto_fix:
+                row.speaker_shape = "cutout" if table.speaker_has_alpha else "rounded"
+
         # 5. KEYWORD_BEAT_SYNC (Never snap trigger blindly to sentence start!)
         dur = max(0.2, row.end - row.start)
         if row.trigger_word and abs(row.trigger_time - row.start) < 0.04 and dur >= 1.0:
@@ -234,25 +336,31 @@ def preflight_planning_table(
                 )
             )
 
-        # 6. AB_ALTERNATION (Never >2 consecutive same roll_type — but NEVER clobber explicit user media / screenshots!)
+        # 6. AB_ALTERNATION (Never >2 consecutive same roll_type — but NEVER clobber explicit user media, outro_cta, chapter_impact, or hidden-speaker templates!)
         has_user_media = bool((row.data or {}).get("media_src") or (row.data or {}).get("user_asset_id"))
-        if has_user_media:
-            streak_roll = "USER_MEDIA"
+        is_protected_shot = (
+            has_user_media
+            or all_hidden_template
+            or row.speaker_layout == "hidden"
+            or row.component_type in ("outro_cta", "chapter_impact", "behind_head")
+        )
+        if is_protected_shot:
+            streak_roll = "PROTECTED"
             streak_count = 1
         elif row.roll_type == streak_roll:
             streak_count += 1
         else:
             streak_roll = row.roll_type
             streak_count = 1
-        if streak_count > 2 and not has_user_media:
+        if streak_count > 2 and not is_protected_shot:
             if auto_fix:
                 row.roll_type = "A-roll" if row.roll_type != "A-roll" else "B-roll"
                 if row.roll_type == "A-roll":
                     row.speaker_layout = "fullscreen"
-                    row.speaker_shape = "full"
+                    row.speaker_shape = "cutout" if table.speaker_has_alpha else "full"
                     row.speaker_x = 50.0
-                    row.speaker_y = 50.0
-                    row.speaker_scale = 1.08
+                    row.speaker_y = 58.0 if table.speaker_has_alpha else 50.0
+                    row.speaker_scale = 1.0 if table.speaker_has_alpha else 1.08
                     row.sfx = "none"
                     row.transition_in = "cut"
                     if row.component_type not in ("halftone_sticker", "behind_head"):
@@ -260,8 +368,9 @@ def preflight_planning_table(
                 else:
                     row.speaker_layout = "pip_bottom_left"
                     row.speaker_shape = "cutout" if table.speaker_has_alpha else "circle"
-                    row.speaker_x = 76.0
-                    row.speaker_y = 66.0 if table.height > table.width else 72.0
+                    # 16:9 cards sit on the right (left: 410px), so keep 16:9 PiP safely on the LEFT (x<=22)!
+                    row.speaker_x = 24.0 if is_portrait else 18.0
+                    row.speaker_y = 64.0 if is_portrait else 64.0
                     row.speaker_scale = 0.64 if table.speaker_has_alpha else 0.36
                     row.component_type = "typewriter_board"
                 streak_roll = row.roll_type
@@ -323,8 +432,9 @@ def preflight_planning_table(
             if auto_fix:
                 row.data["anchor"] = safe_anchor
                 if collides_xy:
-                    row.data["sticker_x"] = -0.32 if safe_anchor == "chest_left" else 0.32
-                    row.data["sticker_y"] = 0.25
+                    safe_x, safe_y = _compute_safe_sticker_xy(fbox)
+                    row.data["sticker_x"] = safe_x
+                    row.data["sticker_y"] = safe_y
             issues.append(
                 PreflightIssue(
                     rule_id="SAFE_ZONE_FACE",
@@ -352,6 +462,9 @@ def preflight_planning_table(
                         fixed=auto_fix,
                     )
                 )
+
+    if auto_fix and table.rows:
+        table.duration_sec = snap_time_to_frame(max(r.end for r in table.rows), fps)
 
     return _summarize_issues(issues)
 

@@ -32,7 +32,7 @@ def _resolve_env_path() -> Path:
 
 
 def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
-    load_dotenv(_resolve_env_path(), override=True)
+    load_dotenv(_resolve_env_path(), override=False)
     path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}

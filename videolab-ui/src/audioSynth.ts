@@ -4,6 +4,20 @@
 let sharedCtx: AudioContext | null = null;
 let bgmTimer: number | null = null;
 let currentBgmId: string | null = null;
+let bgmMasterGain: GainNode | null = null;
+const activeBgmNodes = new Set<AudioScheduledSourceNode>();
+
+function registerBgmNode(node: AudioScheduledSourceNode): void {
+  activeBgmNodes.add(node);
+  node.onended = () => {
+    activeBgmNodes.delete(node);
+    try {
+      node.disconnect();
+    } catch {
+      // already disconnected
+    }
+  };
+}
 
 function getCtx(): AudioContext | null {
   if (typeof window === "undefined") return null;
@@ -167,6 +181,27 @@ export function stopSynthBgm(): void {
     bgmTimer = null;
   }
   currentBgmId = null;
+  if (bgmMasterGain && sharedCtx) {
+    try {
+      const now = sharedCtx.currentTime;
+      bgmMasterGain.gain.cancelScheduledValues(now);
+      bgmMasterGain.gain.setValueAtTime(0, now);
+      bgmMasterGain.disconnect();
+    } catch {
+      // ignore
+    }
+    bgmMasterGain = null;
+  }
+  for (const node of Array.from(activeBgmNodes)) {
+    try {
+      node.onended = null;
+      node.stop();
+      node.disconnect();
+    } catch {
+      // node already stopped
+    }
+  }
+  activeBgmNodes.clear();
 }
 
 export function getPlayingBgmId(): string | null {
@@ -182,12 +217,16 @@ export function toggleSynthBgm(mood: string): boolean {
   const ctx = getCtx();
   if (!ctx) return false;
   const pat = BGM_PATTERNS[mood] || BGM_PATTERNS.magazine_funk;
+  const master = ctx.createGain();
+  master.gain.setValueAtTime(1.0, ctx.currentTime);
+  master.connect(ctx.destination);
+  bgmMasterGain = master;
   currentBgmId = mood;
   const stepMs = Math.round((60 / pat.bpm / 2) * 1000);
   let step = 0;
 
   const tick = () => {
-    if (!sharedCtx || currentBgmId !== mood) return;
+    if (!sharedCtx || currentBgmId !== mood || bgmMasterGain !== master) return;
     const now = sharedCtx.currentTime;
     const bar = Math.floor(step / 8) % pat.chords.length;
     const chord = pat.chords[bar];
@@ -202,7 +241,8 @@ export function toggleSynthBgm(mood: string): boolean {
         g.gain.setValueAtTime(0.001, now);
         g.gain.linearRampToValueAtTime(0.045, now + 0.04);
         g.gain.exponentialRampToValueAtTime(0.0008, now + (stepMs * 7.5) / 1000);
-        osc.connect(g).connect(sharedCtx!.destination);
+        osc.connect(g).connect(master);
+        registerBgmNode(osc);
         osc.start(now);
         osc.stop(now + (stepMs * 8) / 1000);
       });
@@ -214,7 +254,8 @@ export function toggleSynthBgm(mood: string): boolean {
       osc.frequency.setValueAtTime(bassFreq * (step % 4 === 2 ? 1.5 : 1), now);
       g.gain.setValueAtTime(0.11, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + (stepMs * 1.8) / 1000);
-      osc.connect(g).connect(sharedCtx.destination);
+      osc.connect(g).connect(master);
+      registerBgmNode(osc);
       osc.start(now);
       osc.stop(now + (stepMs * 2) / 1000);
     }
@@ -226,7 +267,8 @@ export function toggleSynthBgm(mood: string): boolean {
       osc.frequency.setValueAtTime(f, now);
       g.gain.setValueAtTime(0.055, now);
       g.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-      osc.connect(g).connect(sharedCtx.destination);
+      osc.connect(g).connect(master);
+      registerBgmNode(osc);
       osc.start(now);
       osc.stop(now + 0.16);
     }
@@ -237,7 +279,8 @@ export function toggleSynthBgm(mood: string): boolean {
       k.frequency.exponentialRampToValueAtTime(42, now + 0.09);
       kg.gain.setValueAtTime(0.18, now);
       kg.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-      k.connect(kg).connect(sharedCtx.destination);
+      k.connect(kg).connect(master);
+      registerBgmNode(k);
       k.start(now);
       k.stop(now + 0.12);
     }

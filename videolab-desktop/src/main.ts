@@ -10,6 +10,10 @@ let mainWindow: BrowserWindow | null = null;
 let backendExitCode: number | null = null;
 let backendLogTail: string[] = [];
 let backendLogPath = "";
+let logStream: fs.WriteStream | null = null;
+let backendLogBytes = 0;
+const MAX_LOG_BYTES = 5 * 1024 * 1024;
+let quitting = false;
 
 function appendBackendLog(chunk: Buffer | string): void {
   const text = String(chunk);
@@ -19,11 +23,12 @@ function appendBackendLog(chunk: Buffer | string): void {
       if (backendLogTail.length > 25) backendLogTail.shift();
     }
   }
-  if (backendLogPath) {
-    try {
-      fs.appendFileSync(backendLogPath, text, "utf-8");
-    } catch {
-      // ignore log file write failures
+  if (logStream && backendLogBytes < MAX_LOG_BYTES) {
+    backendLogBytes += Buffer.byteLength(text);
+    if (backendLogBytes >= MAX_LOG_BYTES) {
+      logStream.write("\n[log truncated: size limit reached]\n");
+    } else {
+      logStream.write(text);
     }
   }
 }
@@ -55,14 +60,22 @@ function waitForHealth(port: number, timeoutMs = 60000): Promise<void> {
       const logHint = backendLogPath ? `\n\n完整日志：${backendLogPath}` : "";
       reject(new Error(`${prefix}${detail}${logHint}`));
     };
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      fn();
+    };
     const ping = () => {
+      if (settled) return;
       if (backendExitCode !== null) {
-        failWithLogs(`VideoLab Pro 后台进程意外退出 (code=${backendExitCode})`);
+        done(() => failWithLogs(`VideoLab Pro 后台进程意外退出 (code=${backendExitCode})`));
         return;
       }
       const req = http.get(`http://127.0.0.1:${port}/api/videolab/health`, (res) => {
+        res.resume();
         if (res.statusCode === 200) {
-          resolve();
+          done(resolve);
         } else {
           retry();
         }
@@ -74,10 +87,11 @@ function waitForHealth(port: number, timeoutMs = 60000): Promise<void> {
       });
     };
     const retry = () => {
+      if (settled) return;
       if (backendExitCode !== null) {
-        failWithLogs(`VideoLab Pro 后台进程意外退出 (code=${backendExitCode})`);
+        done(() => failWithLogs(`VideoLab Pro 后台进程意外退出 (code=${backendExitCode})`));
       } else if (Date.now() - start > timeoutMs) {
-        failWithLogs("VideoLab Pro 后台服务启动超时，请检查杀毒软件是否拦截 videolab-backend.exe");
+        done(() => failWithLogs("VideoLab Pro 后台服务启动超时，请检查杀毒软件是否拦截 videolab-backend.exe"));
       } else {
         setTimeout(ping, 450);
       }
@@ -95,9 +109,15 @@ function startBackend(port: number): void {
   fs.mkdirSync(workspaceDir, { recursive: true });
   backendLogPath = path.join(userData, "backend.log");
   try {
-    fs.writeFileSync(backendLogPath, `=== VideoLab Pro Backend Start (${new Date().toISOString()}) ===\n`, "utf-8");
+    logStream?.end();
+    backendLogBytes = 0;
+    logStream = fs.createWriteStream(backendLogPath, { flags: "w", encoding: "utf-8" });
+    logStream.on("error", () => {
+      logStream = null;
+    });
+    logStream.write(`=== VideoLab Pro Backend Start (${new Date().toISOString()}) ===\n`);
   } catch {
-    // ignore
+    logStream = null;
   }
 
   const env: NodeJS.ProcessEnv = {
@@ -161,13 +181,30 @@ function startBackend(port: number): void {
 }
 
 function stopBackend(): void {
-  if (!backendProc || backendProc.killed) return;
-  if (process.platform === "win32" && backendProc.pid) {
-    spawnSync("taskkill", ["/PID", String(backendProc.pid), "/T", "/F"]);
-  } else {
-    backendProc.kill("SIGTERM");
-  }
+  const proc = backendProc;
   backendProc = null;
+  if (!proc || proc.pid === undefined || backendExitCode !== null) return;
+  if (process.platform === "win32") {
+    const r = spawnSync("taskkill", ["/PID", String(proc.pid), "/T", "/F"], { timeout: 8000 });
+    if (r.status !== 0) {
+      try {
+        proc.kill();
+      } catch {
+        // already gone
+      }
+    }
+  } else {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // already gone
+    }
+  }
+  try {
+    logStream?.end();
+  } catch {
+    // ignore
+  }
 }
 
 async function createWindow() {
@@ -186,7 +223,36 @@ async function createWindow() {
       preload: path.join(__dirname, "preload.js"),
       contextIsolation: true,
       nodeIntegration: false,
+      sandbox: true,
     },
+  });
+
+  const appOrigin = `http://127.0.0.1:${port}`;
+  const wc = mainWindow.webContents;
+  wc.on("will-navigate", (ev, url) => {
+    if (url.startsWith("data:text/html")) return;
+    if (!url.startsWith(appOrigin + "/") && url !== appOrigin) {
+      ev.preventDefault();
+      if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    }
+  });
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
+    return { action: "deny" };
+  });
+  // Block drag-and-drop file navigation (dropping a file would replace the app page)
+  wc.on("will-prevent-unload", (ev) => ev.preventDefault());
+  wc.session.on("will-download", (_ev, item) => {
+    const dir = app.getPath("downloads");
+    const safeName = path.basename(item.getFilename()) || "download";
+    item.setSavePath(path.join(dir, safeName));
+  });
+  wc.on("dom-ready", () => {
+    void wc.executeJavaScript(
+      `window.addEventListener("dragover",e=>{if(!e.target||!e.target.closest||!e.target.closest("[data-dropzone]"))e.preventDefault()});` +
+        `window.addEventListener("drop",e=>{if(!e.target||!e.target.closest||!e.target.closest("[data-dropzone]"))e.preventDefault()});`,
+      true
+    ).catch(() => undefined);
   });
 
   mainWindow.loadURL(
@@ -201,9 +267,11 @@ async function createWindow() {
 
   try {
     await waitForHealth(port);
-    await mainWindow.loadURL(`http://127.0.0.1:${port}`);
+    if (!quitting && mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.loadURL(`http://127.0.0.1:${port}`);
+    }
   } catch (err) {
-    dialog.showErrorBox("启动失败", `${err}`);
+    if (!quitting) dialog.showErrorBox("启动失败", `${err}`);
   }
 }
 
@@ -249,20 +317,43 @@ ipcMain.handle("dialog:selectMediaFiles", async () => {
   return res.filePaths || [];
 });
 
+const BLOCKED_EXT = new Set([".exe", ".bat", ".cmd", ".com", ".msi", ".ps1", ".vbs", ".js", ".jse", ".wsf", ".scr", ".lnk", ".reg", ".sh", ".app", ".jar", ".hta", ".cpl"]);
+
+function validateUserPath(targetPath: unknown, allowExecutable: boolean): string | null {
+  if (typeof targetPath !== "string" || !targetPath || targetPath.length > 1024) return null;
+  if (targetPath.includes("\0") || /^[a-z][a-z0-9+.-]+:\/\//i.test(targetPath)) return null;
+  if (!path.isAbsolute(targetPath)) return null;
+  const resolved = path.resolve(targetPath);
+  if (!fs.existsSync(resolved)) return null;
+  if (!allowExecutable && BLOCKED_EXT.has(path.extname(resolved).toLowerCase())) return null;
+  return resolved;
+}
+
 ipcMain.handle("shell:openPath", async (_ev, targetPath: string) => {
-  if (targetPath) {
-    await shell.openPath(targetPath);
-  }
+  const p = validateUserPath(targetPath, false);
+  if (p) await shell.openPath(p);
 });
 
 ipcMain.handle("shell:showItemInFolder", async (_ev, targetPath: string) => {
-  if (targetPath) {
-    shell.showItemInFolder(targetPath);
-  }
+  const p = validateUserPath(targetPath, true);
+  if (p) shell.showItemInFolder(p);
 });
 
-app.whenReady().then(createWindow);
-app.on("before-quit", stopBackend);
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+  });
+  app.whenReady().then(createWindow);
+}
+app.on("before-quit", () => {
+  quitting = true;
+  stopBackend();
+});
 app.on("window-all-closed", () => {
   stopBackend();
   if (process.platform !== "darwin") app.quit();

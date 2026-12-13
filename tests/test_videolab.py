@@ -2602,3 +2602,107 @@ def test_v124_stale_words_dropped_on_edited_subtitle_and_model_list_check(tmp_pa
     sb = planning_table_to_storyboard(tbl, workspace_dir=tmp_path)
     assert sb.subtitles and sb.subtitles[0].zh == "从写脚本到自动分镜"
     assert sb.subtitles[0].words == [], f"Stale raw Whisper words must be dropped when zh was edited: {sb.subtitles[0].words}"
+
+
+def test_v130_full_audit_hardening_and_orientation_toggle(tmp_path: Path, monkeypatch):
+    import videolab.ai_pipeline as aip
+    import videolab.server as srv
+    from videolab.director_pro import planning_table_to_storyboard
+    from videolab.settings import get_masked_settings, save_settings
+    from videolab.timeline import MultiTrackEngine, _fmt_ass_time, planning_table_to_nle_project
+
+    ws = tmp_path / "v130_ws"
+    ws.mkdir()
+    (ws / "videolab_settings.json").write_text('{"openai_api_key":"sk-secret"}', encoding="utf-8")
+    (ws / "videolab_ops.db").write_bytes(b"sqlite-dummy")
+
+    eng = MultiTrackEngine(ws / "projects")
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    monkeypatch.setattr(srv, "engine", eng)
+    client = TestClient(app)
+
+    # 1. Security: block sensitive workspace files, reject bg_color_hex injection, enforce localhost CORS
+    assert client.get("/api/videolab/files/videolab_settings.json").status_code == 403
+    assert client.get("/api/videolab/files/videolab_ops.db").status_code == 403
+    bad_matte = client.post(
+        "/api/videolab/matting/portrait",
+        json={"video_path": str(ws / "nonexistent.mp4"), "bg_color_hex": "00FF00,scale=1:1"},
+    )
+    assert bad_matte.status_code in (400, 422)
+
+    cors_evil = client.options(
+        "/api/videolab/health",
+        headers={"Origin": "https://evil.example.com", "Access-Control-Request-Method": "GET"},
+    )
+    assert cors_evil.headers.get("access-control-allow-origin") != "https://evil.example.com"
+    cors_local = client.options(
+        "/api/videolab/health",
+        headers={"Origin": "http://127.0.0.1:17861", "Access-Control-Request-Method": "GET"},
+    )
+    assert cors_local.headers.get("access-control-allow-origin") == "http://127.0.0.1:17861"
+
+    # 2. Settings clear_fields actually clears stored API key
+    save_settings({"openai_api_key": "sk-test-v130-secret"}, workspace_dir=ws)
+    assert get_masked_settings(ws)["openai_configured"] is True
+    save_settings({"clear_fields": ["openai_api_key"]}, workspace_dir=ws)
+    assert get_masked_settings(ws)["openai_configured"] is False
+
+    # 3. NLE Monitor 16:9 <-> 9:16 orientation toggle, locked track guard, and trim_in_sec persistence
+    tbl = VisualPlanningTable(
+        title="v130_toggle",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=4.0,
+        speaker_has_alpha=False,
+        rows=[
+            PlanningRow(
+                row_id=1, start=0.0, end=2.0, trigger_word="核心", trigger_time=0.5,
+                component_type="behind_head", speaker_layout="fullscreen", speaker_shape="cutout",
+                title="核心重点", subtitle="这是一句比较长的中文测试字幕，最后两个字完成。",
+            ),
+            PlanningRow(
+                row_id=2, start=2.0, end=4.0, trigger_word="效率", trigger_time=2.5,
+                component_type="vs_split", speaker_layout="pip_bottom_left", speaker_shape="cutout",
+                title="效率对比", subtitle="第二句口播字幕",
+            ),
+        ],
+    )
+    proj = planning_table_to_nle_project(eng, tbl)
+    r_land = client.patch(f"/api/videolab/projects/{proj.project_id}", json={"width": 1920, "height": 1080})
+    assert r_land.status_code == 200, r_land.text
+    assert r_land.json()["project"]["width"] == 1920 and r_land.json()["project"]["height"] == 1080
+    r_port = client.patch(f"/api/videolab/projects/{proj.project_id}", json={"width": 1080, "height": 1920})
+    assert r_port.status_code == 200
+    assert r_port.json()["project"]["width"] == 1080 and r_port.json()["project"]["height"] == 1920
+
+    # trim_in_sec persists via PATCH clip
+    v2_clip = next(t for t in proj.tracks if t.id == "V2").clips[0]
+    r_trim = client.patch(
+        f"/api/videolab/projects/{proj.project_id}/clips/{v2_clip.id}",
+        json={"start_sec": 0.4, "duration_sec": 1.6, "trim_in_sec": 0.4},
+    )
+    assert r_trim.status_code == 200, r_trim.text
+    reloaded_v2 = next(t for t in eng.load_project(proj.project_id).tracks if t.id == "V2").clips[0]
+    assert abs(reloaded_v2.trim_in_sec - 0.4) < 1e-3
+
+    # Locked track rejects mutations
+    assert client.patch(f"/api/videolab/projects/{proj.project_id}/tracks/V2", json={"locked": True}).status_code == 200
+    assert client.delete(f"/api/videolab/projects/{proj.project_id}/clips/{v2_clip.id}").status_code == 400
+
+    # 4. ASS timestamp carry-over (never :60.00)
+    assert _fmt_ass_time(59.999) == "0:01:00.00"
+
+    # 5. Director caption chunking preserves trailing short fragment + non-alpha cutout downgrade
+    sb = planning_table_to_storyboard(tbl, workspace_dir=ws)
+    all_zh = "".join(s.zh for s in sb.subtitles)
+    assert "完成" in all_zh, f"Trailing short fragment was dropped: {[s.zh for s in sb.subtitles]}"
+    assert sb.scenes[0].speaker_shape != "cutout"
+    assert sb.scenes[1].speaker_shape != "cutout"
+
+    # 6. AI Pipeline strict real-number detection & SFX whitelist sanitization
+    assert not aip._HAS_REAL_NUMBER_RE.search("我们用 GPT-4o 输出 1080p 视频")
+    assert aip._HAS_REAL_NUMBER_RE.search("剪辑效率提升 300%，节省 10 倍时间")
+    assert aip._sanitize_sfx("hallucinated_laser_boom") == "none"
+    assert aip._sanitize_sfx("whoosh") == "whoosh"
+

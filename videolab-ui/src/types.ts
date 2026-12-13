@@ -105,6 +105,8 @@ export interface TimelineProject {
   tracks: Track[];
 }
 
+export type MultiTrackProject = TimelineProject;
+
 export interface UserMediaAsset {
   asset_id: string;
   file_path: string;

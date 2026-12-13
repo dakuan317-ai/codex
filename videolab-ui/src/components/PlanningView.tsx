@@ -48,6 +48,7 @@ import type {
   StyleRulePack,
   TimelineProject,
   UserMediaAsset,
+  VideoLabSettingsInfo,
   VisualPlanningTable,
   VisualQAReport,
 } from "../types";
@@ -149,6 +150,7 @@ interface Props {
   stylePreset: StylePresetId;
   presets: StylePreset[];
   assets: AssetAmmunition | null;
+  settingsInfo?: VideoLabSettingsInfo | null;
   onPresetChange: (id: StylePresetId) => void;
   table: VisualPlanningTable;
   onTableChange: (t: VisualPlanningTable) => void;
@@ -184,6 +186,7 @@ export const PlanningView: React.FC<Props> = ({
   stylePreset,
   presets,
   assets,
+  settingsInfo,
   onPresetChange,
   table,
   onTableChange,
@@ -217,6 +220,7 @@ export const PlanningView: React.FC<Props> = ({
   const [previousTable, setPreviousTable] = useState<VisualPlanningTable | null>(null);
   const [changedRowIds, setChangedRowIds] = useState<number[]>([]);
   const [showPreflightDetail, setShowPreflightDetail] = useState(false);
+  const [confirmDeleteBgmId, setConfirmDeleteBgmId] = useState<string>("");
   const [refVideoPath, setRefVideoPath] = useState(demoMedia?.after_video || "");
   const [aspect, setAspect] = useState<"16:9" | "9:16">(table.height > table.width ? "9:16" : "16:9");
   const [stickerPreview, setStickerPreview] = useState("");
@@ -276,6 +280,8 @@ export const PlanningView: React.FC<Props> = ({
     result: Record<string, unknown>;
   } | null>(null);
   const unmountedRef = React.useRef(false);
+  const tableRef = React.useRef(table);
+  tableRef.current = table;
   const userAssetInputRef = React.useRef<HTMLInputElement | null>(null);
   const lastRenderSeqRef = React.useRef(renderRequestSeq);
 
@@ -285,6 +291,24 @@ export const PlanningView: React.FC<Props> = ({
       unmountedRef.current = true;
     };
   }, []);
+
+  // Sync aspect dropdown whenever table width/height changes externally (e.g. from NLE Monitor 16:9 <-> 9:16 toggle!)
+  useEffect(() => {
+    const nextAspect: "16:9" | "9:16" = table.height > table.width ? "9:16" : "16:9";
+    setAspect((cur) => (cur === nextAspect ? cur : nextAspect));
+  }, [table.width, table.height]);
+
+  // Honor saved matting & render quality settings from SettingsModal
+  useEffect(() => {
+    if (!settingsInfo) return;
+    if (settingsInfo.matting_provider) setMattingProvider(settingsInfo.matting_provider);
+    if (typeof settingsInfo.matting_segments_only === "boolean") {
+      setMattingSegmentsOnly(settingsInfo.matting_segments_only);
+    }
+    if (settingsInfo.render_quality_preset === "preview" || settingsInfo.render_quality_preset === "commercial") {
+      setQualityPreset(settingsInfo.render_quality_preset);
+    }
+  }, [settingsInfo]);
 
   useEffect(() => {
     if (Array.isArray(table.user_assets) && table.user_assets.length > 0 && userAssets.length === 0) {
@@ -395,6 +419,7 @@ export const PlanningView: React.FC<Props> = ({
         res.planning_table.height > res.planning_table.width ? "9:16" : "16:9";
       setAspect(nextAspect);
 
+      const latestTbl = tableRef.current;
       onTableChange({
         ...res.planning_table,
         speaker_has_alpha: hasAlpha,
@@ -405,9 +430,9 @@ export const PlanningView: React.FC<Props> = ({
         bgm_volume: bgmVolume,
         sfx_volume: sfxVolume,
         user_assets: userAssets.length > 0 ? userAssets : res.planning_table.user_assets || [],
-        subtitle_position: table.subtitle_position || "standard",
-        subtitle_size: table.subtitle_size || "md",
-        subtitle_style: table.subtitle_style || "stroke",
+        subtitle_position: latestTbl.subtitle_position || "standard",
+        subtitle_size: latestTbl.subtitle_size || "md",
+        subtitle_style: latestTbl.subtitle_style || "stroke",
       });
       if (res.preflight) onPreflightChange(res.preflight);
       const rowCount = res.planning_table.rows.length;
@@ -469,7 +494,7 @@ export const PlanningView: React.FC<Props> = ({
         if (isAlive) {
           onBackgroundJobChange?.({ jobId, kind: opts.kind, progress: pct, step: stepMsg });
         }
-        if (st.status === "completed" && st.result) {
+        if (st.status === "completed") {
           setActiveJobId("");
           onBackgroundJobChange?.(null);
           try {
@@ -477,7 +502,11 @@ export const PlanningView: React.FC<Props> = ({
           } catch {
             // ignore
           }
-          opts.onCompleted(st.result as Record<string, unknown>);
+          if (st.result) {
+            opts.onCompleted(st.result as Record<string, unknown>);
+          } else {
+            throw new Error("后台任务已完成但未返回结果数据");
+          }
           return;
         }
         if (st.status === "failed" || st.status === "interrupted" || st.status === "canceled") {
@@ -505,6 +534,8 @@ export const PlanningView: React.FC<Props> = ({
       if (cfg.render_quality_preset === "preview" || cfg.render_quality_preset === "commercial") {
         setQualityPreset(cfg.render_quality_preset);
       }
+      if (cfg.matting_provider) setMattingProvider(cfg.matting_provider);
+      if (typeof cfg.matting_segments_only === "boolean") setMattingSegmentsOnly(cfg.matting_segments_only);
     }).catch(() => {});
 
     // Auto-recover ANY running background job (Remotion render / dual render / matting / ASR ingest)
@@ -572,7 +603,7 @@ export const PlanningView: React.FC<Props> = ({
         );
         if (latestCompletedAsr && latestCompletedAsr.result) {
           const asrClean = String((latestCompletedAsr.result as { clean_video?: string }).clean_video || "");
-          const alreadyLoaded = Boolean(table.speaker_src && asrClean && table.speaker_src === asrClean);
+          const alreadyLoaded = Boolean(tableRef.current.speaker_src && asrClean && tableRef.current.speaker_src === asrClean);
           if (!alreadyLoaded) {
             const pt = (latestCompletedAsr.result as { planning_table: VisualPlanningTable }).planning_table;
             setRecoverableIngest({
@@ -594,7 +625,8 @@ export const PlanningView: React.FC<Props> = ({
     if (bridgedMedia.avatar_video_path) setRawCleanSpeaker(bridgedMedia.avatar_video_path);
     if (spk) setIngestedSpeaker(spk);
     if (bridgedMedia.audio_path) setIngestedAudio(bridgedMedia.audio_path);
-    setSpeakerHasAlpha(Boolean(bridgedMedia.has_real_alpha));
+    setAlphaVideoPath(bridgedMedia.alpha_video_path || "");
+    setSpeakerHasAlpha(Boolean(bridgedMedia.has_real_alpha && bridgedMedia.alpha_video_path));
   }, [bridgedMedia]);
 
   const activePreset = presets.find((p) => p.id === stylePreset);
@@ -604,11 +636,12 @@ export const PlanningView: React.FC<Props> = ({
     setBusy("tpl");
     try {
       const res = await videolabApi.applyTemplate(tplId);
+      const cur = tableRef.current;
       onTableChange({
         ...res.planning_table,
-        speaker_src: table.speaker_src || ingestedSpeaker || "",
-        raw_speaker_src: table.raw_speaker_src || rawCleanSpeaker || "",
-        audio_src: table.audio_src || ingestedAudio || "",
+        speaker_src: cur.speaker_src || ingestedSpeaker || "",
+        raw_speaker_src: cur.raw_speaker_src || rawCleanSpeaker || "",
+        audio_src: cur.audio_src || ingestedAudio || "",
         speaker_has_alpha: Boolean(alphaVideoPath && speakerHasAlpha),
         bgm_path: selectedBgmPath,
         bgm_volume: bgmVolume,
@@ -632,27 +665,41 @@ export const PlanningView: React.FC<Props> = ({
       .trim();
 
   const videoInputRef = React.useRef<HTMLInputElement | null>(null);
-  const pendingVideoActionRef = React.useRef<((pickedPath: string) => void) | null>(null);
+  const pendingVideoActionRef = React.useRef<{
+    cb?: (pickedPath: string) => void;
+    resolve?: (val: string) => void;
+    updateRefPath: boolean;
+  } | null>(null);
 
-  const pickVideoFile = async (onPicked?: (pickedPath: string) => void): Promise<string> => {
+  const pickVideoFile = async (
+    onPicked?: (pickedPath: string) => void,
+    updateRefPath = true
+  ): Promise<string> => {
     const desktopApi = (window as unknown as { videolabDesktop?: { selectVideoFile?: () => Promise<string> } }).videolabDesktop;
     if (desktopApi?.selectVideoFile) {
       const picked = cleanFilePath((await desktopApi.selectVideoFile()) || "");
       if (picked) {
-        setRefVideoPath(picked);
+        if (updateRefPath) setRefVideoPath(picked);
         onPicked?.(picked);
       }
       return picked;
     }
     if (videoInputRef.current) {
-      pendingVideoActionRef.current = onPicked || null;
-      videoInputRef.current.click();
+      return new Promise<string>((resolve) => {
+        pendingVideoActionRef.current = { cb: onPicked, resolve, updateRefPath };
+        videoInputRef.current?.click();
+      });
     }
     return "";
   };
 
   const handleBrowserVideoUpload = async (file?: File | null) => {
-    if (!file) return;
+    const pending = pendingVideoActionRef.current;
+    pendingVideoActionRef.current = null;
+    if (!file) {
+      pending?.resolve?.("");
+      return;
+    }
     setBusy("upload_video");
     try {
       const fd = new FormData();
@@ -662,14 +709,16 @@ export const PlanningView: React.FC<Props> = ({
       const data = (await res.json()) as { path?: string };
       const uploaded = cleanFilePath(data.path || "");
       if (uploaded) {
-        setRefVideoPath(uploaded);
-        onToast(`已选择视频：${file.name}`);
-        const cb = pendingVideoActionRef.current;
-        pendingVideoActionRef.current = null;
-        if (cb) cb(uploaded);
+        if (pending?.updateRefPath !== false) setRefVideoPath(uploaded);
+        onToast(`已选择文件：${file.name}`);
+        pending?.cb?.(uploaded);
+        pending?.resolve?.(uploaded);
+      } else {
+        pending?.resolve?.("");
       }
     } catch (e) {
-      onToast(`视频上传失败：${String(e)}`);
+      onToast(`文件上传失败：${String(e)}`);
+      pending?.resolve?.("");
     } finally {
       setBusy("");
     }
@@ -931,7 +980,12 @@ export const PlanningView: React.FC<Props> = ({
   const handleDeleteBgm = async () => {
     const cur = customBgmList.find((b) => b.path === selectedBgmPath);
     if (!cur) return;
-    if (!window.confirm(`确定从永久 BGM 库中删除「${cur.name}」吗？此操作不可撤销。`)) return;
+    if (confirmDeleteBgmId !== cur.id) {
+      setConfirmDeleteBgmId(cur.id);
+      onToast(`再次点击「确认删除」即可永久删除 BGM「${cur.name}」`);
+      return;
+    }
+    setConfirmDeleteBgmId("");
     try {
       await videolabApi.deleteBgmTrack(cur.id);
       setCustomBgmList((prev) => prev.filter((b) => b.path !== cur.path));
@@ -1047,12 +1101,13 @@ export const PlanningView: React.FC<Props> = ({
     if (res.preview_url) setAlphaPreviewUrl(res.preview_url);
     setIngestedSpeaker(res.alpha_video);
     setSpeakerHasAlpha(true);
+    const latestTbl = tableRef.current;
     const baseTbl: VisualPlanningTable = {
-      ...table,
+      ...latestTbl,
       speaker_has_alpha: true,
       speaker_src: res.alpha_video,
-      raw_speaker_src: rawCleanSpeaker || table.raw_speaker_src || fallbackRawSpeaker || "",
-      audio_src: ingestedAudio || table.audio_src || "",
+      raw_speaker_src: rawCleanSpeaker || latestTbl.raw_speaker_src || fallbackRawSpeaker || "",
+      audio_src: ingestedAudio || latestTbl.audio_src || "",
     };
     const { next, upgraded } = upgradeRowsForAlpha(baseTbl);
     onTableChange(next);
@@ -1328,16 +1383,17 @@ export const PlanningView: React.FC<Props> = ({
       return;
     }
     setBusy(reviseMode ? "ai_revise" : "ai_director");
-    setPreviousTable(JSON.parse(JSON.stringify(table)) as VisualPlanningTable);
+    const snapshot = JSON.parse(JSON.stringify(tableRef.current)) as VisualPlanningTable;
     try {
       const res = await videolabApi.aiDirectorPlan({
-        planning_table: { ...table, user_assets: userAssets },
+        planning_table: { ...tableRef.current, user_assets: userAssets },
         segments: ingestedSegments.length > 0 ? ingestedSegments : undefined,
         user_assets: userAssets,
         director_instruction: directorInstruction.trim(),
         revise_mode: reviseMode,
         auto_fetch_broll: autoFetchStockBroll,
       });
+      setPreviousTable(snapshot);
       onTableChange(res.planning_table);
       onPreflightChange(res.preflight);
       const trace = (res.trace || {}) as Record<string, unknown>;
@@ -1416,6 +1472,7 @@ export const PlanningView: React.FC<Props> = ({
 
   const handleUndoDirectorPlan = () => {
     if (!previousTable) return;
+    setUserAssets(previousTable.user_assets || []);
     onTableChange(previousTable);
     setPreviousTable(null);
     setChangedRowIds([]);
@@ -1862,24 +1919,36 @@ export const PlanningView: React.FC<Props> = ({
               >
                 已积累 {customBgmList.length} 首商用 BGM（永久保存）
               </span>
-              {customBgmList.some((b) => b.path === selectedBgmPath) && (
-                <>
-                  <audio
-                    controls
-                    preload="none"
-                    src={customBgmList.find((b) => b.path === selectedBgmPath)?.url}
-                    className="h-6 max-w-[160px]"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteBgm()}
-                    className="rounded border border-rose-500/40 px-1.5 py-0.5 text-[11px] text-rose-300 hover:bg-rose-500/15"
-                    title="从永久 BGM 库删除当前曲目"
-                  >
-                    🗑️
-                  </button>
-                </>
-              )}
+              {(() => {
+                const curBgm = customBgmList.find((b) => b.path === selectedBgmPath);
+                if (!curBgm) return null;
+                const confirming = confirmDeleteBgmId === curBgm.id;
+                return (
+                  <>
+                    <audio
+                      controls
+                      preload="none"
+                      src={curBgm.url}
+                      className="h-6 max-w-[160px]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteBgm()}
+                      onBlur={() => {
+                        if (confirming) setConfirmDeleteBgmId("");
+                      }}
+                      className={`rounded border px-1.5 py-0.5 text-[11px] ${
+                        confirming
+                          ? "border-rose-400 bg-rose-500/25 text-rose-100 font-medium"
+                          : "border-rose-500/40 text-rose-300 hover:bg-rose-500/15"
+                      }`}
+                      title="从永久 BGM 库删除当前曲目"
+                    >
+                      {confirming ? "确认删除?" : "🗑️"}
+                    </button>
+                  </>
+                );
+              })()}
             </div>
             <div className="flex flex-wrap items-center gap-3 rounded-md border border-border bg-bg-2/70 px-2.5 py-1.5 text-[11px]">
               <button
@@ -2073,7 +2142,8 @@ export const PlanningView: React.FC<Props> = ({
             <div className="flex gap-2">
               <Input
                 value={refVideoPath}
-                onChange={(e) => setRefVideoPath(cleanFilePath(e.target.value))}
+                onChange={(e) => setRefVideoPath(e.target.value)}
+                onBlur={(e) => setRefVideoPath(cleanFilePath(e.target.value))}
                 placeholder={demoMedia?.after_video || "点击「选择视频」或粘贴本地视频路径..."}
                 className="h-8 bg-bg-2 border-border text-xs"
               />
@@ -2841,7 +2911,8 @@ export const PlanningView: React.FC<Props> = ({
                                 <div className="flex items-center gap-1.5 min-w-0">
                                   <Input
                                     value={mediaSrcStr}
-                                    onChange={(e) => updateRowData(idx, { media_src: cleanFilePath(e.target.value) })}
+                                    onChange={(e) => updateRowData(idx, { media_src: e.target.value })}
+                                    onBlur={(e) => updateRowData(idx, { media_src: cleanFilePath(e.target.value) })}
                                     placeholder="可选 MP4 / PNG / JPG 路径"
                                     className="h-7 flex-1 min-w-0 bg-bg-1 border-border font-mono text-[11px]"
                                   />
@@ -2863,7 +2934,7 @@ export const PlanningView: React.FC<Props> = ({
                                         const p = cleanFilePath((await fn()) || "");
                                         if (p) updateRowData(idx, { media_src: p });
                                       } else {
-                                        await pickVideoFile((p) => updateRowData(idx, { media_src: p }));
+                                        await pickVideoFile((p) => updateRowData(idx, { media_src: p }), false);
                                       }
                                     }}
                                   >
@@ -2916,12 +2987,15 @@ export const PlanningView: React.FC<Props> = ({
                                         onChange={(e) => {
                                           const picked = userAssets.find((a) => a.file_path === e.target.value);
                                           if (picked) {
-                                            updateRowData(idx, {
-                                              media_src: picked.file_path,
-                                              display_style: picked.recommended_style || "tech_window",
-                                              badge_text: picked.badge_text || picked.filename.slice(0, 12),
+                                            updateRow(idx, {
+                                              component_type: "broll_stage",
+                                              data: {
+                                                ...rowData,
+                                                media_src: picked.file_path,
+                                                display_style: picked.recommended_style || "tech_window",
+                                                badge_text: picked.badge_text || picked.filename.slice(0, 12),
+                                              },
                                             });
-                                            updateRow(idx, { component_type: "broll_stage" });
                                           }
                                         }}
                                         className="h-7 rounded border border-border bg-bg-1 px-2 text-xs text-fg"

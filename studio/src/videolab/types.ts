@@ -52,6 +52,8 @@ export interface VideoLabScene {
   badge: string;
   sfx: string;
   transition_in?: string;
+  backdrop_word?: string;
+  sticker_text?: string;
   data: Record<string, any>;
 }
 

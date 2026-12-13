@@ -46,6 +46,8 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
   const [minimaxRegion, setMinimaxRegion] = useState<"cn" | "global">("cn");
   const [minimaxVoiceId, setMinimaxVoiceId] = useState("male-qn-qingse");
   const [minimaxSpeechModel, setMinimaxSpeechModel] = useState("speech-2.8-hd");
+  const [elevenlabsKey, setElevenlabsKey] = useState("");
+  const [elevenlabsVoiceId, setElevenlabsVoiceId] = useState("");
   const [avatarProvider, setAvatarProvider] = useState<NonNullable<VideoLabSettingsInfo["avatar_provider"]>>("fal_omnihuman");
   const [falAvatarModel, setFalAvatarModel] = useState("fal-ai/bytedance/omnihuman");
   const [falLipsyncModel, setFalLipsyncModel] = useState("fal-ai/sync-lipsync/v3");
@@ -69,32 +71,36 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
     void (async () => {
       try {
         let s = await videolabApi.getSettings();
-        // Auto-migrate any API keys stranded in browser localStorage from older v1.1.0/v1.1.1 offline fallback
+        // Auto-migrate legacy keys ONLY when real backend is reachable (never wipe localStorage in standalone offline mode!)
         try {
           const rawCached = window.localStorage.getItem("videolab_settings_v1");
           if (rawCached && window.location.protocol !== "file:") {
-            const cached = JSON.parse(rawCached) as Record<string, unknown>;
-            const migratePatch: Record<string, unknown> = {};
-            const keyMap: Array<[string, boolean]> = [
-              ["pexels_api_key", Boolean(s.pexels_configured)],
-              ["pixabay_api_key", Boolean(s.pixabay_configured)],
-              ["openai_api_key", Boolean(s.openai_configured)],
-              ["fal_api_key", Boolean(s.fal_configured)],
-              ["replicate_api_token", Boolean(s.replicate_configured)],
-              ["minimax_api_key", Boolean(s.minimax_configured)],
-              ["heygen_api_key", Boolean(s.heygen_configured)],
-            ];
-            for (const [k, alreadySet] of keyMap) {
-              const v = String(cached[k] || "").trim();
-              if (!alreadySet && v && !v.includes("****") && !v.includes("••••")) {
-                migratePatch[k] = v;
+            const healthCheck = await fetch("/api/videolab/health").then((r) => r.ok).catch(() => false);
+            if (healthCheck) {
+              const cached = JSON.parse(rawCached) as Record<string, unknown>;
+              const migratePatch: Record<string, unknown> = {};
+              const keyMap: Array<[string, boolean]> = [
+                ["pexels_api_key", Boolean(s.pexels_configured)],
+                ["pixabay_api_key", Boolean(s.pixabay_configured)],
+                ["openai_api_key", Boolean(s.openai_configured)],
+                ["fal_api_key", Boolean(s.fal_configured)],
+                ["replicate_api_token", Boolean(s.replicate_configured)],
+                ["minimax_api_key", Boolean(s.minimax_configured)],
+                ["elevenlabs_api_key", Boolean(s.elevenlabs_configured)],
+                ["heygen_api_key", Boolean(s.heygen_configured)],
+              ];
+              for (const [k, alreadySet] of keyMap) {
+                const v = String(cached[k] || "").trim();
+                if (!alreadySet && v && !v.includes("****") && !v.includes("••••")) {
+                  migratePatch[k] = v;
+                }
               }
+              if (Object.keys(migratePatch).length > 0) {
+                s = await videolabApi.saveSettings(migratePatch);
+                onToast(`已将此前暂存的 ${Object.keys(migratePatch).length} 项 API Key 自动同步写入本地后端`);
+              }
+              window.localStorage.removeItem("videolab_settings_v1");
             }
-            if (Object.keys(migratePatch).length > 0) {
-              s = await videolabApi.saveSettings(migratePatch);
-              onToast(`已将此前暂存的 ${Object.keys(migratePatch).length} 项 API Key 自动同步写入本地后端`);
-            }
-            window.localStorage.removeItem("videolab_settings_v1");
           }
         } catch {
           // ignore localStorage migration errors
@@ -125,6 +131,8 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
         setMinimaxRegion(s.minimax_region || "cn");
         setMinimaxVoiceId(s.minimax_voice_id || "male-qn-qingse");
         setMinimaxSpeechModel(s.minimax_speech_model || "speech-2.8-hd");
+        setElevenlabsKey("");
+        setElevenlabsVoiceId(s.elevenlabs_voice_id || "");
         setAvatarProvider(s.avatar_provider || "fal_omnihuman");
         setFalAvatarModel(s.fal_avatar_model || "fal-ai/bytedance/omnihuman");
         setFalLipsyncModel(s.fal_lipsync_model || "fal-ai/sync-lipsync/v3");
@@ -148,6 +156,66 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
 
   if (!open) return null;
 
+  const buildCurrentPatch = (): Record<string, unknown> => {
+    const patch: Record<string, unknown> = {
+      llm_provider: provider,
+      openai_base_url: openaiBase.trim(),
+      llm_model: llmModel.trim() || "gemini-2.5-flash",
+      vision_model: visionModel.trim() || "gemini-2.5-flash",
+      agy_model: agyModel.trim() || "gemini-4-neon-high",
+      matting_provider: mattingProvider,
+      matting_custom_url: customMattingUrl.trim(),
+      matting_segments_only: mattingSegmentsOnly,
+      tts_provider: ttsProvider,
+      minimax_group_id: minimaxGroupId.trim(),
+      minimax_region: minimaxRegion,
+      minimax_voice_id: minimaxVoiceId.trim() || "male-qn-qingse",
+      minimax_speech_model: minimaxSpeechModel.trim() || "speech-2.8-hd",
+      elevenlabs_voice_id: elevenlabsVoiceId.trim(),
+      avatar_provider: avatarProvider,
+      fal_avatar_model: falAvatarModel.trim() || "fal-ai/bytedance/omnihuman",
+      fal_lipsync_model: falLipsyncModel.trim() || "fal-ai/sync-lipsync/v3",
+      heygen_avatar_id: heygenAvatarId.trim(),
+      avatar_green_screen: avatarGreenScreen,
+      daily_budget_usd: Math.max(0, Number(dailyBudgetUsd) || 0),
+      max_single_job_usd: Math.max(0, Number(maxSingleJobUsd) || 0),
+      brand_author_tag: brandAuthorTag.trim(),
+      brand_disclaimer: brandDisclaimer.trim(),
+      show_corner_hud: showCornerHud,
+      show_chapter_bar: showChapterBar,
+      render_quality_preset: renderQualityPreset,
+      enable_semantic_rough_cut: st1,
+      enable_ai_director_broll: st2,
+      enable_multimodal_style: st3,
+      enable_multimodal_qa: st4,
+      enable_subtitle_polish_copy: st5,
+    };
+    if (pexelsKey.trim()) patch.pexels_api_key = pexelsKey.trim();
+    if (pixabayKey.trim()) patch.pixabay_api_key = pixabayKey.trim();
+    if (openaiKey.trim()) patch.openai_api_key = openaiKey.trim();
+    if (falKey.trim()) patch.fal_api_key = falKey.trim();
+    if (replicateToken.trim()) patch.replicate_api_token = replicateToken.trim();
+    if (customMattingKey.trim()) patch.matting_custom_key = customMattingKey.trim();
+    if (minimaxKey.trim()) patch.minimax_api_key = minimaxKey.trim();
+    if (elevenlabsKey.trim()) patch.elevenlabs_api_key = elevenlabsKey.trim();
+    if (heygenKey.trim()) patch.heygen_api_key = heygenKey.trim();
+    return patch;
+  };
+
+  const handleClearKey = async (field: string, label: string) => {
+    setBusy(`clear_${field}`);
+    try {
+      const updated = await videolabApi.saveSettings({ clear_fields: [field] });
+      setInfo(updated);
+      onSaved?.(updated);
+      onToast(`已清除 ${label}`);
+    } catch (e) {
+      onToast(`清除 ${label} 失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
   const handleCleanupStorage = async () => {
     setBusy("cleanup");
     try {
@@ -164,47 +232,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
   const handleSave = async () => {
     setBusy("save");
     try {
-      const patch: Record<string, unknown> = {
-        llm_provider: provider,
-        openai_base_url: openaiBase.trim(),
-        llm_model: llmModel.trim() || "gemini-2.5-flash",
-        vision_model: visionModel.trim() || "gemini-2.5-flash",
-        agy_model: agyModel.trim() || "gemini-4-neon-high",
-        matting_provider: mattingProvider,
-        matting_custom_url: customMattingUrl.trim(),
-        matting_segments_only: mattingSegmentsOnly,
-        tts_provider: ttsProvider,
-        minimax_group_id: minimaxGroupId.trim(),
-        minimax_region: minimaxRegion,
-        minimax_voice_id: minimaxVoiceId.trim() || "male-qn-qingse",
-        minimax_speech_model: minimaxSpeechModel.trim() || "speech-2.8-hd",
-        avatar_provider: avatarProvider,
-        fal_avatar_model: falAvatarModel.trim() || "fal-ai/bytedance/omnihuman",
-        fal_lipsync_model: falLipsyncModel.trim() || "fal-ai/sync-lipsync/v3",
-        heygen_avatar_id: heygenAvatarId.trim(),
-        avatar_green_screen: avatarGreenScreen,
-        daily_budget_usd: Math.max(0, Number(dailyBudgetUsd) || 0),
-        max_single_job_usd: Math.max(0, Number(maxSingleJobUsd) || 0),
-        brand_author_tag: brandAuthorTag.trim(),
-        brand_disclaimer: brandDisclaimer.trim(),
-        show_corner_hud: showCornerHud,
-        show_chapter_bar: showChapterBar,
-        render_quality_preset: renderQualityPreset,
-        enable_semantic_rough_cut: st1,
-        enable_ai_director_broll: st2,
-        enable_multimodal_style: st3,
-        enable_multimodal_qa: st4,
-        enable_subtitle_polish_copy: st5,
-      };
-      if (pexelsKey.trim()) patch.pexels_api_key = pexelsKey.trim();
-      if (pixabayKey.trim()) patch.pixabay_api_key = pixabayKey.trim();
-      if (openaiKey.trim()) patch.openai_api_key = openaiKey.trim();
-      if (falKey.trim()) patch.fal_api_key = falKey.trim();
-      if (replicateToken.trim()) patch.replicate_api_token = replicateToken.trim();
-      if (customMattingKey.trim()) patch.matting_custom_key = customMattingKey.trim();
-      if (minimaxKey.trim()) patch.minimax_api_key = minimaxKey.trim();
-      if (heygenKey.trim()) patch.heygen_api_key = heygenKey.trim();
-      const updated = await videolabApi.saveSettings(patch);
+      const updated = await videolabApi.saveSettings(buildCurrentPatch());
       setInfo(updated);
       setPexelsKey("");
       setPixabayKey("");
@@ -213,6 +241,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
       setReplicateToken("");
       setCustomMattingKey("");
       setMinimaxKey("");
+      setElevenlabsKey("");
       setHeygenKey("");
       onSaved?.(updated);
       onToast("已保存 Key、大模型、云端抠像、最新数字人/配音模型与预算熔断配置！");
@@ -226,9 +255,10 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
   const handleTest = async () => {
     setBusy("test");
     try {
-      const res = await videolabApi.testSettings();
+      // Pass current unsaved form values so testing immediately verifies what the user typed!
+      const res = await videolabApi.testSettings(buildCurrentPatch());
       setTestResults(res.results);
-      onToast("连通性检测已完成");
+      onToast("连通性检测已完成（已按当前表单配置实时检测）");
     } catch (e) {
       onToast(`检测失败：${String(e)}`);
     } finally {
@@ -269,7 +299,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">Pexels API Key (pexels.com/api)</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">Pexels API Key (pexels.com/api)</Label>
+                  {info?.pexels_configured && (
+                    <button type="button" onClick={() => void handleClearKey("pexels_api_key", "Pexels Key")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
                 <Input
                   type="password"
                   value={pexelsKey}
@@ -279,7 +314,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 />
               </div>
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">Pixabay API Key (pixabay.com/api/docs)</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">Pixabay API Key (pixabay.com/api/docs)</Label>
+                  {info?.pixabay_configured && (
+                    <button type="button" onClick={() => void handleClearKey("pixabay_api_key", "Pixabay Key")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
                 <Input
                   type="password"
                   value={pixabayKey}
@@ -317,7 +357,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 </select>
               </div>
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">OpenAI 兼容 API Key</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">OpenAI 兼容 API Key</Label>
+                  {info?.openai_configured && (
+                    <button type="button" onClick={() => void handleClearKey("openai_api_key", "OpenAI Key")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
                 <Input
                   type="password"
                   value={openaiKey}
@@ -413,7 +458,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 </select>
               </div>
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">fal.ai API Key (fal.ai/dashboard/keys)</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">fal.ai API Key (fal.ai/dashboard/keys)</Label>
+                  {info?.fal_configured && (
+                    <button type="button" onClick={() => void handleClearKey("fal_api_key", "fal.ai Key")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
                 <Input
                   type="password"
                   value={falKey}
@@ -423,7 +473,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 />
               </div>
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">Replicate API Token</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">Replicate API Token</Label>
+                  {info?.replicate_configured && (
+                    <button type="button" onClick={() => void handleClearKey("replicate_api_token", "Replicate Token")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
                 <Input
                   type="password"
                   value={replicateToken}
@@ -442,7 +497,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 />
               </div>
               <div className="space-y-1 sm:col-span-2">
-                <Label className="text-[11px] text-fg-2">自定义端点 Bearer Key（可选）</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">自定义端点 Bearer Key（可选）</Label>
+                  {info?.matting_custom_key_masked && (
+                    <button type="button" onClick={() => void handleClearKey("matting_custom_key", "自定义抠像 Key")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
                 <Input
                   type="password"
                   value={customMattingKey}
@@ -461,12 +521,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
             </div>
           </div>
 
-          {/* Section E: TTS Voice Cloning (MiniMax) & Digital Human Avatar (fal.ai Primary + HeyGen) */}
+          {/* Section E: TTS Voice Cloning (MiniMax / ElevenLabs) & Digital Human Avatar (fal.ai Primary + HeyGen) */}
           <div className="rounded-lg border border-border bg-bg-2/70 p-3.5 space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div className="font-semibold text-fg">E. 配音声音克隆（MiniMax）与数字人驱动（fal.ai 首选）</div>
+              <div className="font-semibold text-fg">E. 配音声音克隆（MiniMax / ElevenLabs）与数字人驱动（fal.ai 首选）</div>
               <span className="font-mono text-[10px] text-emerald-400">
-                {info?.fal_configured ? "fal.ai 共用 Key ✓" : "fal.ai 未填 Key"} · {info?.minimax_configured ? "MiniMax ✓" : "MiniMax 未填"}
+                {info?.fal_configured ? "fal.ai ✓" : "fal.ai 未填"} · {info?.minimax_configured ? "MiniMax ✓" : "MiniMax 未填"}{info?.elevenlabs_configured ? " · 11Labs ✓" : ""}
               </span>
             </div>
 
@@ -485,12 +545,41 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 </select>
               </div>
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">MiniMax API Key</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">MiniMax API Key</Label>
+                  {info?.minimax_configured && (
+                    <button type="button" onClick={() => void handleClearKey("minimax_api_key", "MiniMax Key")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
                 <Input
                   type="password"
                   value={minimaxKey}
                   onChange={(e) => setMinimaxKey(e.target.value)}
                   placeholder={info?.minimax_configured ? `已保存 (${info.minimax_api_key_masked})，留空不变` : "粘贴 MINIMAX_API_KEY"}
+                  className="h-8 bg-bg-1 border-border font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">ElevenLabs API Key（可选）</Label>
+                  {info?.elevenlabs_configured && (
+                    <button type="button" onClick={() => void handleClearKey("elevenlabs_api_key", "ElevenLabs Key")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
+                <Input
+                  type="password"
+                  value={elevenlabsKey}
+                  onChange={(e) => setElevenlabsKey(e.target.value)}
+                  placeholder={info?.elevenlabs_configured ? `已保存 (${info.elevenlabs_api_key_masked})，留空不变` : "sk_..."}
+                  className="h-8 bg-bg-1 border-border font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-[11px] text-fg-2">ElevenLabs Voice ID（可选）</Label>
+                <Input
+                  value={elevenlabsVoiceId}
+                  onChange={(e) => setElevenlabsVoiceId(e.target.value)}
+                  placeholder="21m00Tcm4TlvDq8ikWAM"
                   className="h-8 bg-bg-1 border-border font-mono text-xs"
                 />
               </div>
@@ -565,7 +654,12 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 </div>
               </div>
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">HeyGen API Key（备选）</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px] text-fg-2">HeyGen API Key（备选）</Label>
+                  {info?.heygen_configured && (
+                    <button type="button" onClick={() => void handleClearKey("heygen_api_key", "HeyGen Key")} className="text-[10px] text-rose-400 hover:underline">清除</button>
+                  )}
+                </div>
                 <Input
                   type="password"
                   value={heygenKey}

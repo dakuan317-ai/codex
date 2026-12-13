@@ -7,6 +7,10 @@ $UiDir = Join-Path $RootDir "videolab-ui"
 $StudioDir = Join-Path $RootDir "studio"
 $ResDir = Join-Path $DesktopDir "resources"
 
+function Assert-LastExit([string]$what) {
+  if ($LASTEXITCODE -ne 0) { throw "$what failed (exit code $LASTEXITCODE)" }
+}
+
 Write-Host "=== 1. Clean videolab-desktop resources ==="
 if (Test-Path $ResDir) { Remove-Item -Recurse -Force $ResDir }
 New-Item -ItemType Directory -Force -Path "$ResDir\backend", "$ResDir\ffmpeg", "$ResDir\studio", "$ResDir\node" | Out-Null
@@ -14,13 +18,18 @@ New-Item -ItemType Directory -Force -Path "$ResDir\backend", "$ResDir\ffmpeg", "
 Write-Host "=== 2. Build VideoLab Pro Singlefile React UI ==="
 Push-Location $UiDir
 npm ci
+Assert-LastExit "videolab-ui npm ci"
 npm run build
+Assert-LastExit "videolab-ui build"
 Pop-Location
 
 Write-Host "=== 3. Build VideoLab Python backend (PyInstaller) ==="
 Push-Location $RootDir
 python -m pip install --upgrade pip
+Assert-LastExit "pip upgrade"
 python -m pip install -e ".[dev]" pyinstaller
+Assert-LastExit "pip install"
+if (Test-Path "dist\videolab-backend") { Remove-Item -Recurse -Force "dist\videolab-backend" }
 pyinstaller --noconfirm --onedir --name videolab-backend `
   --add-data "config;config" `
   --add-data "src\videolab\ui_dist;videolab\ui_dist" `
@@ -37,7 +46,10 @@ pyinstaller --noconfirm --onedir --name videolab-backend `
   --hidden-import uvicorn.protocols.http.auto `
   --hidden-import uvicorn.lifespan.on `
   --hidden-import multipart `
+  --hidden-import python_multipart `
+  --collect-submodules python_multipart `
   src\videolab\backend_entry.py
+Assert-LastExit "PyInstaller"
 Copy-Item -Recurse -Force "dist\videolab-backend\*" "$ResDir\backend\"
 if (Test-Path "config") {
   Copy-Item -Recurse -Force "config" "$ResDir\backend\config"
@@ -117,11 +129,18 @@ Write-Host "=== 5. Bundle Remotion Studio, Offline Headless Browser & Portable N
 Copy-Item -Force (Get-Command node).Source "$ResDir\node\node.exe"
 Push-Location $StudioDir
 npm ci
+Assert-LastExit "studio npm ci"
 npx remotion browser ensure
+Assert-LastExit "remotion browser ensure"
+if (Test-Path "dist-bundle") { Remove-Item -Recurse -Force "dist-bundle" }
 npx remotion bundle src/index.ts --out-dir dist-bundle
+Assert-LastExit "remotion bundle"
 Copy-Item -Recurse -Force "dist-bundle" "$ResDir\studio\dist-bundle"
 Copy-Item -Recurse -Force "node_modules" "$ResDir\studio\node_modules"
 Copy-Item -Force "package.json" "$ResDir\studio\package.json"
+if (Test-Path "remotion.config.ts") {
+  Copy-Item -Force "remotion.config.ts" "$ResDir\studio\remotion.config.ts"
+}
 New-Item -ItemType Directory -Force -Path "$ResDir\studio\public" | Out-Null
 if (Test-Path "public\grain_256.png") {
   Copy-Item -Force "public\grain_256.png" "$ResDir\studio\public\grain_256.png"
@@ -131,7 +150,9 @@ Pop-Location
 Write-Host "=== 6. Build Electron NSIS Windows Installer (.exe) ==="
 Push-Location $DesktopDir
 npm install --no-audit --no-fund
+Assert-LastExit "desktop npm install"
 npm run dist:win
+Assert-LastExit "electron-builder"
 Pop-Location
 
 Write-Host "=== Done! VideoLab Pro Windows Installer ready in $DesktopDir\release ==="

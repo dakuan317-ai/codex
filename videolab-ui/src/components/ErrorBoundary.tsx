@@ -3,15 +3,16 @@ import React from "react";
 interface State {
   hasError: boolean;
   errorMessage: string;
+  resetKey: number;
 }
 
 export class ErrorBoundary extends React.Component<{ children: React.ReactNode }, State> {
   constructor(props: { children: React.ReactNode }) {
     super(props);
-    this.state = { hasError: false, errorMessage: "" };
+    this.state = { hasError: false, errorMessage: "", resetKey: 0 };
   }
 
-  static getDerivedStateFromError(error: Error): State {
+  static getDerivedStateFromError(error: Error): Partial<State> {
     return { hasError: true, errorMessage: error?.message || String(error) };
   }
 
@@ -32,10 +33,16 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => this.setState({ hasError: false, errorMessage: "" })}
+                onClick={() =>
+                  this.setState((prev) => ({
+                    hasError: false,
+                    errorMessage: "",
+                    resetKey: prev.resetKey + 1,
+                  }))
+                }
                 className="rounded-md bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-white"
               >
-                尝试原地恢复工作台
+                重建工作台并恢复
               </button>
               <button
                 type="button"
@@ -49,6 +56,6 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
         </div>
       );
     }
-    return this.props.children;
+    return <React.Fragment key={this.state.resetKey}>{this.props.children}</React.Fragment>;
   }
 }

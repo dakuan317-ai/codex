@@ -186,7 +186,17 @@ def _drafts_dir(workspace_dir: str | Path | None = None) -> Path:
     return d
 
 
+_SAFE_DRAFT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_\-]{0,100}$")
+
+
+def _check_draft_id(draft_id: str) -> str:
+    if not isinstance(draft_id, str) or not _SAFE_DRAFT_ID.match(draft_id):
+        raise ValueError(f"非法草稿 ID: {draft_id!r}")
+    return draft_id
+
+
 def save_draft(draft: ScriptDraft, workspace_dir: str | Path | None = None) -> ScriptDraft:
+    _check_draft_id(draft.draft_id)
     for seg in draft.segments:
         seg.est_duration_sec = estimate_spoken_duration_sec(seg.text)
     draft.updated_at = datetime.now(timezone.utc).isoformat()
@@ -198,6 +208,7 @@ def save_draft(draft: ScriptDraft, workspace_dir: str | Path | None = None) -> S
 
 
 def load_draft(draft_id: str, workspace_dir: str | Path | None = None) -> ScriptDraft:
+    _check_draft_id(draft_id)
     path = _drafts_dir(workspace_dir) / f"{draft_id}.json"
     if not path.exists():
         raise FileNotFoundError(f"找不到口播稿草稿: {draft_id}")
@@ -505,6 +516,8 @@ def approve_script_draft(
 ) -> ScriptDraft:
     """Human-in-the-Loop hard approval gate: lock script before spending TTS / Digital Human credits."""
     draft = load_draft(draft_id, workspace_dir=workspace_dir)
+    if not approved and draft.status == "avatar_rendering":
+        raise ValueError("数字人渲染进行中，禁止解锁口播稿（请先取消渲染任务）")
     if approved:
         issues = _run_proofread_rules(draft)
         draft.proofread_issues = issues
@@ -523,8 +536,20 @@ def estimate_production_cost(
     *,
     tts_provider: str = "minimax",
     avatar_provider: str = "fal_omnihuman",
+    workspace_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Transparent pre-flight cost & latency estimator before triggering cloud TTS or Digital Human APIs."""
+    if tts_provider == "auto" or avatar_provider == "auto":
+        try:
+            _s = load_settings(workspace_dir)
+            if tts_provider == "auto":
+                tts_provider = _s.tts_provider if _s.tts_provider != "auto" else (
+                    "minimax" if _s.minimax_api_key.strip() else "elevenlabs" if _s.elevenlabs_api_key.strip() else "local_edge"
+                )
+            if avatar_provider == "auto":
+                avatar_provider = _s.avatar_provider
+        except Exception:
+            pass
     full_text = "".join(s.text for s in draft.segments)
     char_count = len(re.sub(r"\s+", "", full_text))
     est_sec = round(sum(estimate_spoken_duration_sec(s.text) for s in draft.segments), 1)

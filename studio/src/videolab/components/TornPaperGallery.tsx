@@ -84,7 +84,19 @@ export const TornPaperGallery: React.FC<{
                   clipPath: TORN_BOTTOM_CLIP,
                 }}
               >
-                <div style={{ fontFamily: MONO_STACK, fontSize: 16, fontWeight: 900, color: theme.danger, marginBottom: 8 }}>
+                <div
+                  style={{
+                    display: "inline-block",
+                    fontFamily: MONO_STACK,
+                    fontSize: 16,
+                    fontWeight: 900,
+                    color: i === 1 ? "#FAF7F0" : theme.danger,
+                    backgroundColor: i === 1 ? "#0F172A" : "transparent",
+                    padding: i === 1 ? "3px 10px" : 0,
+                    borderRadius: i === 1 ? 6 : 0,
+                    marginBottom: 8,
+                  }}
+                >
                   {c.tag}
                 </div>
                 <div style={{ fontFamily: SERIF_STACK, fontSize: isPortrait ? 36 : 32, fontWeight: 900, lineHeight: 1.2 }}>

@@ -211,18 +211,18 @@ def _resolve_browser_executable(studio_dir: Path) -> str | None:
     3. Otherwise probe PATH and standard Windows Chrome/Edge install paths (every Win10/11 PC has Edge).
     """
     explicit = os.getenv("VIDEOLAB_CHROMIUM_PATH", "").strip() or os.getenv("AUTOCUT_CHROMIUM_PATH", "").strip()
-    if explicit and Path(explicit).exists():
+    if explicit and Path(explicit).is_file():
         return explicit
 
     remotion_browser_dir = studio_dir / "node_modules" / ".remotion"
     if remotion_browser_dir.exists():
         for exe_name in ("chrome-headless-shell.exe", "chrome-headless-shell"):
-            if any(remotion_browser_dir.rglob(exe_name)):
+            if any(p.is_file() for p in remotion_browser_dir.rglob(exe_name)):
                 return None
 
     for candidate in ("google-chrome", "chromium", "chrome", "msedge"):
         found = shutil.which(candidate)
-        if found and Path(found).exists():
+        if found and Path(found).is_file():
             return found
 
     if os.name == "nt":
@@ -241,7 +241,7 @@ def _resolve_browser_executable(studio_dir: Path) -> str | None:
                 continue
             for rel in rel_candidates:
                 p = Path(root) / rel
-                if p.exists():
+                if p.is_file():
                     return str(p)
     return None
 
@@ -260,19 +260,32 @@ def _sync_prebuilt_bundle_to_writable(prebuilt: Path, writable_dir: Path) -> Pat
     marker = writable_dir / ".prebuilt_sig"
     if (writable_dir / "index.html").exists() and marker.exists():
         if marker.read_text(encoding="utf-8").strip() == sig:
+            (writable_dir / "public" / "assets").mkdir(parents=True, exist_ok=True)
             return writable_dir
-    if writable_dir.exists():
-        shutil.rmtree(writable_dir, ignore_errors=True)
-    shutil.copytree(prebuilt, writable_dir)
-    (writable_dir / "public" / "assets").mkdir(parents=True, exist_ok=True)
-    marker.write_text(sig, encoding="utf-8")
-    return writable_dir
+    # Stage into a versioned writable directory first so active Windows file locks never break sync
+    target = writable_dir
+    if target.exists():
+        try:
+            shutil.rmtree(target)
+        except OSError:
+            # Windows file lock on old bundle: use fresh versioned sibling dir instead of falling back to read-only Program Files!
+            target = writable_dir.with_name(f"{writable_dir.name}_{sig[:8]}")
+            if (target / "index.html").exists() and (target / ".prebuilt_sig").exists():
+                (target / "public" / "assets").mkdir(parents=True, exist_ok=True)
+                return target
+            shutil.rmtree(target, ignore_errors=True)
+    shutil.copytree(prebuilt, target)
+    (target / "public" / "assets").mkdir(parents=True, exist_ok=True)
+    (target / ".prebuilt_sig").write_text(sig, encoding="utf-8")
+    return target
 
 
 def _get_or_build_studio_bundle(studio_dir: Path, base_cmd: list[str]) -> Path | None:
     """Cache pre-built Remotion Webpack bundle keyed by studio/src/ fingerprint,
     or sync packaged read-only VIDEOLAB_STUDIO_BUNDLE into a writable AppData directory on Windows.
     """
+    import tempfile
+
     if os.getenv("VIDEOLAB_DISABLE_BUNDLE_CACHE", "").strip() == "1":
         return None
 
@@ -282,12 +295,12 @@ def _get_or_build_studio_bundle(studio_dir: Path, base_cmd: list[str]) -> Path |
         if env_bundle:
             prebuilt = Path(env_bundle)
             if (prebuilt / "index.html").exists():
-                if writable_override:
-                    try:
-                        return _sync_prebuilt_bundle_to_writable(prebuilt, Path(writable_override))
-                    except Exception:
-                        pass
-                return prebuilt
+                target_writable = (
+                    Path(writable_override)
+                    if writable_override
+                    else Path(tempfile.gettempdir()) / "videolab_studio_bundle"
+                )
+                return _sync_prebuilt_bundle_to_writable(prebuilt, target_writable)
 
         bundle_dir = studio_dir / "dist-bundle"
         hash_file = bundle_dir / ".src_hash"
@@ -298,25 +311,45 @@ def _get_or_build_studio_bundle(studio_dir: Path, base_cmd: list[str]) -> Path |
                     if writable_override:
                         return _sync_prebuilt_bundle_to_writable(bundle_dir, Path(writable_override))
                     return bundle_dir
-            subprocess.run(
-                [*base_cmd, "bundle", "src/index.ts", "--out-dir", str(bundle_dir), "--bundle-cache", "--quiet"],
-                cwd=str(studio_dir),
-                check=True,
-                capture_output=True,
-            )
-            if (bundle_dir / "index.html").exists():
-                hash_file.write_text(fp, encoding="utf-8")
-                if writable_override:
-                    return _sync_prebuilt_bundle_to_writable(bundle_dir, Path(writable_override))
-                return bundle_dir
-        except Exception:
-            if (bundle_dir / "index.html").exists():
-                if writable_override:
-                    try:
+            # Build into a fresh staging directory first so a failed build NEVER leaves a broken or stale bundle
+            staging_dir = studio_dir / f".dist-bundle-staging-{uuid.uuid4().hex[:6]}"
+            try:
+                subprocess.run(
+                    [*base_cmd, "bundle", "src/index.ts", "--out-dir", str(staging_dir), "--bundle-cache", "--quiet"],
+                    cwd=str(studio_dir),
+                    check=True,
+                    capture_output=True,
+                )
+                if (staging_dir / "index.html").exists():
+                    (staging_dir / ".src_hash").write_text(fp, encoding="utf-8")
+                    # Preserve any active per-run staged assets in existing bundle_dir/public/assets
+                    existing_assets = bundle_dir / "public" / "assets"
+                    if existing_assets.exists():
+                        (staging_dir / "public" / "assets").mkdir(parents=True, exist_ok=True)
+                        for child in existing_assets.iterdir():
+                            dest_child = staging_dir / "public" / "assets" / child.name
+                            if not dest_child.exists():
+                                try:
+                                    shutil.copytree(child, dest_child) if child.is_dir() else shutil.copy2(child, dest_child)
+                                except OSError:
+                                    pass
+                    if bundle_dir.exists():
+                        try:
+                            shutil.rmtree(bundle_dir)
+                            staging_dir.rename(bundle_dir)
+                        except OSError:
+                            # If Windows locked old bundle_dir, serve directly from staging_dir
+                            bundle_dir = staging_dir
+                    else:
+                        staging_dir.rename(bundle_dir)
+                    if writable_override:
                         return _sync_prebuilt_bundle_to_writable(bundle_dir, Path(writable_override))
-                    except Exception:
-                        pass
-                return bundle_dir
+                    return bundle_dir
+            finally:
+                if staging_dir.exists() and staging_dir != bundle_dir:
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+        except Exception:
+            # Never return a stale/mismatched bundle on failed rebuild — let Remotion render from src/index.ts cleanly
             return None
     return None
 
@@ -389,15 +422,32 @@ def _stage_storyboard_assets(
                     if on_progress:
                         on_progress(14, "当前口播视频未生成透明通道，已自动回退原画构图避免背景遮挡文字")
                     sb_copy.speaker_has_alpha = False
-                    for sc in sb_copy.scenes:
-                        if sc.speaker_shape == "cutout":
-                            sc.speaker_shape = "full" if sc.speaker_layout == "fullscreen" else "circle"
         sb_copy.speaker_src = _stage_file(speaker_path, public_assets, "speaker", asset_prefix)
+    else:
+        # Missing / empty speaker file: never leak the raw local path into staticFile().
+        sb_copy.speaker_src = ""
+        sb_copy.speaker_has_alpha = False
+    if not sb_copy.speaker_has_alpha:
+        for sc in sb_copy.scenes:
+            if sc.speaker_shape == "cutout":
+                if sc.speaker_layout == "fullscreen":
+                    sc.speaker_shape = "full"
+                elif sc.speaker_layout in ("pip_bottom_left", "pip_bottom_center"):
+                    sc.speaker_shape = "rounded"
+                else:
+                    sc.speaker_shape = "circle"
     if storyboard.sticker_src and Path(storyboard.sticker_src).exists():
         sb_copy.sticker_src = _stage_file(storyboard.sticker_src, public_assets, "sticker", asset_prefix)
+    else:
+        sb_copy.sticker_src = ""
 
     for idx, sc in enumerate(sb_copy.scenes):
         media = sc.data.get("media_src")
+        if media and str(media).lower().startswith(("http://", "https://")):
+            continue
+        if media and not Path(str(media)).exists():
+            sc.data["media_src"] = ""
+            media = ""
         if media and Path(str(media)).exists():
             mp = Path(str(media))
             if mp.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp") and not sc.data.get("media_duration_sec"):
@@ -447,7 +497,7 @@ def render_videolab_storyboard(
     if storyboard.audio_src and Path(storyboard.audio_src).exists():
         raw_voice = storyboard.audio_src
     else:
-        for cand in (storyboard.raw_speaker_src, storyboard.speaker_src):
+        for cand in (storyboard.speaker_src, storyboard.raw_speaker_src):
             if cand and Path(cand).exists():
                 try:
                     if probe_media_real_duration(cand).has_audio:
@@ -729,11 +779,28 @@ def render_videolab_still(
                 c.extend(["--browser-executable", chrome_bin])
             return c
 
-        r = subprocess.run(_build_still_cmd(hw["gl"]), cwd=str(studio_dir), capture_output=True)
+        r = subprocess.run(
+            _build_still_cmd(hw["gl"]),
+            cwd=str(studio_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_SUBPROC_FLAGS,
+        )
         if r.returncode != 0 and hw["gl"] != "auto":
-            subprocess.run(_build_still_cmd("auto"), cwd=str(studio_dir), check=True, capture_output=True, creationflags=_SUBPROC_FLAGS)
-        elif r.returncode != 0:
-            raise subprocess.CalledProcessError(r.returncode, r.args, output=r.stdout, stderr=r.stderr)
+            r = subprocess.run(
+                _build_still_cmd("auto"),
+                cwd=str(studio_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=_SUBPROC_FLAGS,
+            )
+        if r.returncode != 0:
+            err_tail = ((r.stderr or "") + "\n" + (r.stdout or "")).strip().splitlines()[-12:]
+            raise RuntimeError(f"Remotion 单帧预览渲染失败 (code={r.returncode}): " + " | ".join(err_tail))
     finally:
         shutil.rmtree(public_assets, ignore_errors=True)
 

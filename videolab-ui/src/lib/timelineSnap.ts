@@ -138,38 +138,50 @@ export function computeMagneticSnap(input: MagneticSnapInput): MagneticSnapResul
       };
     }
   } else if (mode === "resize-l") {
+    let bestDock: { startSec: number; dist: number } | null = null;
     for (const o of sameTrackOthers) {
       if (o.endSec <= origEnd - minDur + 0.001) {
         const otherDur = Math.max(0.05, o.endSec - o.startSec);
         const effBreak = Math.min(detentBreakSec, Math.max(snapThreshSec, otherDur * 0.45));
         if (rawStart >= o.endSec - effBreak && rawStart <= o.endSec + snapThreshSec) {
-          const ns = r2(Math.min(origEnd - minDur, o.endSec));
-          return {
-            startSec: ns,
-            endSec: r2(origEnd),
-            snapLineSec: ns,
-            snapReason: "首尾贴合",
-            isSameTrackDock: true,
-          };
+          const dist = Math.abs(rawStart - o.endSec);
+          if (!bestDock || dist < bestDock.dist) {
+            bestDock = { startSec: r2(Math.min(origEnd - minDur, o.endSec)), dist };
+          }
         }
       }
     }
+    if (bestDock) {
+      return {
+        startSec: bestDock.startSec,
+        endSec: r2(origEnd),
+        snapLineSec: bestDock.startSec,
+        snapReason: "首尾贴合",
+        isSameTrackDock: true,
+      };
+    }
   } else if (mode === "resize-r") {
+    let bestDock: { endSec: number; dist: number } | null = null;
     for (const o of sameTrackOthers) {
       if (o.startSec >= origStart + minDur - 0.001) {
         const otherDur = Math.max(0.05, o.endSec - o.startSec);
         const effBreak = Math.min(detentBreakSec, Math.max(snapThreshSec, otherDur * 0.45));
         if (rawEnd >= o.startSec - snapThreshSec && rawEnd <= o.startSec + effBreak) {
-          const ne = r2(Math.max(origStart + minDur, o.startSec));
-          return {
-            startSec: r2(origStart),
-            endSec: ne,
-            snapLineSec: ne,
-            snapReason: "首尾贴合",
-            isSameTrackDock: true,
-          };
+          const dist = Math.abs(rawEnd - o.startSec);
+          if (!bestDock || dist < bestDock.dist) {
+            bestDock = { endSec: r2(Math.max(origStart + minDur, o.startSec)), dist };
+          }
         }
       }
+    }
+    if (bestDock) {
+      return {
+        startSec: r2(origStart),
+        endSec: bestDock.endSec,
+        snapLineSec: bestDock.endSec,
+        snapReason: "首尾贴合",
+        isSameTrackDock: true,
+      };
     }
   }
 

@@ -155,7 +155,7 @@ def _parse_minimax_native_subtitles(data_obj: dict[str, Any]) -> list[dict[str, 
         # MiniMax returns milliseconds (integers like 1250); normalize to seconds
         tb_f = float(tb)
         te_f = float(te)
-        if tb_f > 200.0 or te_f > 200.0 or "time_begin" in item or "start_ms" in item:
+        if "time_begin" in item or "start_ms" in item:
             tb_f /= 1000.0
             te_f /= 1000.0
         out.append({"word": txt, "text": txt, "start": round(max(0.0, tb_f), 3), "end": round(max(tb_f + 0.05, te_f), 3)})
@@ -211,7 +211,7 @@ def _synthesize_local_preview_wav(draft: ScriptDraft, out_wav: Path) -> dict[str
                 used_edge = False
             if not used_edge and shutil.which("edge-tts"):
                 subprocess.run(
-                    ["edge-tts", "--voice", "zh-CN-YunxiNeural", "--text", full_text, "--write-media", str(tmp_mp3)],
+                    ["edge-tts", "--voice", "zh-CN-YunxiNeural", f"--text={full_text}", "--write-media", str(tmp_mp3)],
                     check=True,
                     timeout=25,
                 )
@@ -372,7 +372,7 @@ def synthesize_draft_voice(
         timestamps = native_ts
         timestamp_source = "minimax_native"
     else:
-        whisper_ts = _try_local_whisper_word_timestamps(out_wav) if draft.audio_provider not in ("local_demo_cadence",) else []
+        whisper_ts = _try_local_whisper_word_timestamps(out_wav) if str(meta.get("provider", "")) not in ("local_demo_cadence", "local_demo", "local_cadence") else []
         if whisper_ts:
             timestamps = whisper_ts
             timestamp_source = "whisper_aligned"

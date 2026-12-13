@@ -14,12 +14,17 @@ from __future__ import annotations
 
 import html
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from .audio_fx import mix_events_audio
 from .schema import MotionScene
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
 
 
 def build_motion_html(scene: MotionScene, low_memory_2d: bool = True) -> str:
@@ -31,21 +36,22 @@ def build_motion_html(scene: MotionScene, low_memory_2d: bool = True) -> str:
         custom = scene.custom_html
         if "__VIDEOLAB_SEEK__" in custom:
             return custom
-        return custom.replace(
-            "</body>",
-            """<script>
+        hook_script = """<script>
 window.__VIDEOLAB_SEEK__ = window.__VIDEOLAB_SEEK__ || function(frame, fps, total){
   document.documentElement.dataset.frame = String(frame);
 };
-</script></body>""",
-        )
+</script>"""
+        if "</body>" in custom:
+            return custom.replace("</body>", f"{hook_script}</body>", 1)
+        return f"{custom}\n{hook_script}"
 
     pal = scene.palette
-    params_json = json.dumps(scene.params or {}, ensure_ascii=False)
+    params_json = _safe_json_for_script(scene.params or {})
     title_esc = html.escape(scene.title or "Vibe Motion Studio")
     sub_esc = html.escape(scene.subtitle or f"{scene.texture.upper()} · {scene.fps}FPS")
     recipe = scene.recipe_id
     texture = "2d_canvas" if (low_memory_2d and recipe in ("kinetic_20_wall", "math_3d_globe_prism", "data_race_chart")) else scene.texture
+    pill_esc = html.escape(f"{texture.upper()} · {recipe}")
 
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -132,7 +138,7 @@ window.__VIDEOLAB_SEEK__ = window.__VIDEOLAB_SEEK__ || function(frame, fps, tota
   <div id="card3d-layer"></div>
   <div id="overlay">
     <div class="hud-top">
-      <span class="pill">{texture.upper()} · {recipe}</span>
+      <span class="pill">{pill_esc}</span>
       <span id="tc">00:00.00 · F000</span>
     </div>
     <div class="title-block" id="titleBlock">
@@ -144,16 +150,16 @@ window.__VIDEOLAB_SEEK__ = window.__VIDEOLAB_SEEK__ || function(frame, fps, tota
 <script>
 const W = {scene.width};
 const H = {scene.height};
-const RECIPE = {json.dumps(recipe)};
-const TEXTURE = {json.dumps(texture)};
+const RECIPE = {_safe_json_for_script(recipe)};
+const TEXTURE = {_safe_json_for_script(texture)};
 const PAL = {{
-  bg: {json.dumps(pal.bg_primary)},
-  bg2: {json.dumps(pal.bg_secondary)},
-  fg: {json.dumps(pal.primary_text)},
-  muted: {json.dumps(pal.muted_text)},
-  accent: {json.dumps(pal.accent)},
-  sec: {json.dumps(pal.secondary_accent)},
-  danger: {json.dumps(pal.danger)}
+  bg: {_safe_json_for_script(pal.bg_primary)},
+  bg2: {_safe_json_for_script(pal.bg_secondary)},
+  fg: {_safe_json_for_script(pal.primary_text)},
+  muted: {_safe_json_for_script(pal.muted_text)},
+  accent: {_safe_json_for_script(pal.accent)},
+  sec: {_safe_json_for_script(pal.secondary_accent)},
+  danger: {_safe_json_for_script(pal.danger)}
 }};
 const PARAMS = {params_json};
 const canvas = document.getElementById('c2d');
@@ -161,6 +167,10 @@ const ctx = canvas.getContext('2d');
 const cardLayer = document.getElementById('card3d-layer');
 const titleBlock = document.getElementById('titleBlock');
 const tcEl = document.getElementById('tc');
+
+function escHtml(s) {{
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}}
 
 function springVal(p) {{
   if (p <= 0) return 0;
@@ -337,14 +347,17 @@ function drawShaderAurora(t, p) {{
 }}
 
 function renderCamera3DCards(t, p) {{
-  const cards = PARAMS.cards || ['0.6s 首屏冲击', '60fps 帧渲染', '自动去坑对齐', '视觉 QA 自检'];
+  const cards = Array.isArray(PARAMS.cards) && PARAMS.cards.length ? PARAMS.cards : ['0.6s 首屏冲击', '60fps 帧渲染', '自动去坑对齐', '视觉 QA 自检'];
   const tiltY = (PARAMS.tilt_y ?? -14) + Math.sin(t * 1.3) * 4;
   const tiltX = (PARAMS.tilt_x ?? 7) + Math.cos(t * 1.1) * 2;
   const s = springVal(Math.min(1, p * 2.2));
+  const isPortrait = H > W;
+  const gridW = isPortrait ? Math.round(W * 0.86) : Math.min(820, Math.round(W * 0.56));
+  const ml = isPortrait ? 0 : Math.round(W * 0.16);
   cardLayer.innerHTML = `
     <div style="
-      display:grid; grid-template-columns: 1fr 1fr; gap: 24px;
-      width: 820px; margin-left: 340px;
+      display:grid; grid-template-columns: 1fr 1fr; gap: 20px;
+      width: ${{gridW}}px; margin-left: ${{ml}}px;
       transform: perspective(1200px) rotateY(${{tiltY}}deg) rotateX(${{tiltX}}deg) scale(${{0.85 + 0.15 * s}});
       opacity: ${{s}};
     ">
@@ -352,10 +365,10 @@ function renderCamera3DCards(t, p) {{
         <div style="
           background: linear-gradient(145deg, rgba(30,41,59,0.92), rgba(15,23,42,0.96));
           border: 2px solid ${{idx === 0 ? PAL.accent : 'rgba(255,255,255,0.16)'}};
-          border-radius: 18px; padding: 28px; box-shadow: 0 24px 60px rgba(0,0,0,0.6);
+          border-radius: 18px; padding: 24px; box-shadow: 0 24px 60px rgba(0,0,0,0.6);
         ">
           <div style="font-family:monospace; color:${{PAL.accent}}; font-size:14px; margin-bottom:10px;">SHOT 0${{idx+1}}</div>
-          <div style="font-size:32px; font-weight:900; color:${{PAL.fg}};">${{c}}</div>
+          <div style="font-size:${{isPortrait ? 26 : 32}}px; font-weight:900; color:${{PAL.fg}};">${{escHtml(c)}}</div>
         </div>
       `).join('')}}
     </div>
@@ -365,9 +378,9 @@ function renderCamera3DCards(t, p) {{
 function drawMagazineCollage(t, p) {{
   const tick = Math.floor(t * (PARAMS.jitter_fps || 6));
   const jitter = ((tick % 3) - 1) * 0.015;
-  const s = springVal(Math.min(1, p * 2.8));
+  const s = springVal(Math.min(1, p * 2.8)) * Math.min(1, (W * 0.86) / 700);
   ctx.save();
-  ctx.translate(W * 0.56, H * 0.48);
+  ctx.translate(W * (H > W ? 0.5 : 0.56), H * 0.48);
   ctx.rotate(-0.035 + jitter);
   ctx.scale(s, s);
   // Shadow & Mustard Paper Card
@@ -408,22 +421,23 @@ function drawMagazineCollage(t, p) {{
 function drawVsSplit(t, p) {{
   const s = springVal(Math.min(1, p * 2.5));
   const off = (1 - s) * 260;
+  const cardScale = Math.min(1, (W * 0.42) / 480);
   // Left dark tilted card
-  ctx.save(); ctx.translate(W * 0.28 - off, H * 0.46); ctx.rotate(-0.04);
+  ctx.save(); ctx.translate(W * 0.28 - off, H * 0.46); ctx.rotate(-0.04); ctx.scale(cardScale, cardScale);
   ctx.fillStyle = '#0F172A'; ctx.fillRect(-240, -180, 480, 360);
   ctx.lineWidth = 5; ctx.strokeStyle = PAL.danger; ctx.strokeRect(-240, -180, 480, 360);
   ctx.fillStyle = PAL.danger; ctx.font = '800 20px monospace'; ctx.fillText('● BEFORE', -200, -120);
   ctx.fillStyle = '#FFFFFF'; ctx.font = '900 42px sans-serif'; ctx.fillText(PARAMS.left_title || '传统手剪 3 小时', -200, -30);
   ctx.restore();
   // Right accent tilted card
-  ctx.save(); ctx.translate(W * 0.72 + off, H * 0.46); ctx.rotate(0.04);
+  ctx.save(); ctx.translate(W * 0.72 + off, H * 0.46); ctx.rotate(0.04); ctx.scale(cardScale, cardScale);
   ctx.fillStyle = PAL.accent; ctx.fillRect(-240, -180, 480, 360);
   ctx.lineWidth = 5; ctx.strokeStyle = '#FFFFFF'; ctx.strokeRect(-240, -180, 480, 360);
   ctx.fillStyle = '#0F172A'; ctx.font = '900 20px monospace'; ctx.fillText('★ AFTER', -200, -120);
   ctx.font = '900 42px sans-serif'; ctx.fillText(PARAMS.right_title || 'AI 导演 19 秒', -200, -30);
   ctx.restore();
   // Center VS Emblem
-  const vsS = springVal(Math.max(0, Math.min(1, (p - 0.15) * 3.2)));
+  const vsS = springVal(Math.max(0, Math.min(1, (p - 0.15) * 3.2))) * cardScale;
   ctx.save(); ctx.translate(W * 0.5, H * 0.46); ctx.scale(vsS, vsS);
   ctx.beginPath(); ctx.arc(0, 0, 74, 0, Math.PI * 2); ctx.fillStyle = PAL.danger; ctx.fill();
   ctx.lineWidth = 6; ctx.strokeStyle = '#FFFFFF'; ctx.stroke();
@@ -454,7 +468,7 @@ function drawChapterImpact(t, p) {{
 
 function drawPromptTerminal(t, p) {{
   const s = springVal(Math.min(1, p * 2.8));
-  const bw = 820, bh = 380, bx = (W - bw) / 2, by = H * 0.2;
+  const bw = Math.min(820, W * 0.86), bh = Math.min(380, H * 0.42), bx = (W - bw) / 2, by = H * 0.24;
   ctx.save(); ctx.globalAlpha = s;
   ctx.fillStyle = '#0B0F19'; ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 16); ctx.fill();
   ctx.lineWidth = 2; ctx.strokeStyle = PAL.accent; ctx.stroke();
@@ -464,21 +478,21 @@ function drawPromptTerminal(t, p) {{
   }});
   const fullCmd = '$ ' + (PARAMS.cmd || 'neon --auto-fix --qa --fps 60');
   const shown = fullCmd.slice(0, Math.floor(fullCmd.length * Math.min(1, p * 2.2)));
-  ctx.fillStyle = PAL.accent; ctx.font = '700 26px monospace'; ctx.textAlign = 'left';
-  ctx.fillText(shown + (Math.floor(t * 8) % 2 ? '█' : ''), bx + 32, by + 115);
+  ctx.fillStyle = PAL.accent; ctx.font = '700 24px monospace'; ctx.textAlign = 'left';
+  ctx.fillText(shown + (Math.floor(t * 8) % 2 ? '█' : ''), bx + 28, by + 115, bw - 56);
   if (p > 0.45) {{
-    ctx.fillStyle = '#94A3B8'; ctx.font = '600 20px monospace';
-    ctx.fillText('✓ 1. Probed real duration & snapped integer frames', bx + 32, by + 178);
-    ctx.fillText('✓ 2. Aligned keyword beats to millisecond timestamps', bx + 32, by + 216);
-    ctx.fillStyle = '#2BD49A'; ctx.font = '800 24px monospace';
-    ctx.fillText('★ STATUS: ' + (PARAMS.status || 'ALL CHECKS PASSED'), bx + 32, by + 286);
+    ctx.fillStyle = '#94A3B8'; ctx.font = '600 19px monospace';
+    ctx.fillText('✓ 1. Probed real duration & snapped integer frames', bx + 28, by + 178, bw - 56);
+    ctx.fillText('✓ 2. Aligned keyword beats to millisecond timestamps', bx + 28, by + 216, bw - 56);
+    ctx.fillStyle = '#2BD49A'; ctx.font = '800 22px monospace';
+    ctx.fillText('★ STATUS: ' + (PARAMS.status || 'ALL CHECKS PASSED'), bx + 28, by + 286, bw - 56);
   }}
   ctx.restore();
 }}
 
 function drawHalftoneSticker(t, p) {{
-  const s = springVal(Math.min(1, p * 3.0));
-  ctx.save(); ctx.translate(W * 0.68, H * 0.48); ctx.rotate(-0.08 + Math.sin(t * 4) * 0.03); ctx.scale(s, s);
+  const s = springVal(Math.min(1, p * 3.0)) * Math.min(1, (Math.min(W, H) * 0.45) / 190);
+  ctx.save(); ctx.translate(W * (H > W ? 0.5 : 0.68), H * 0.48); ctx.rotate(-0.08 + Math.sin(t * 4) * 0.03); ctx.scale(s, s);
   // Starburst
   ctx.fillStyle = PAL.accent;
   ctx.beginPath();
@@ -495,13 +509,14 @@ function drawHalftoneSticker(t, p) {{
 }}
 
 function renderOrbit3DCards(t, p) {{
-  const nodes = PARAMS.nodes || ['素材探测', '毫秒卡点', '动效渲染', '视觉 QA'];
+  const nodes = Array.isArray(PARAMS.nodes) && PARAMS.nodes.length ? PARAMS.nodes : ['素材探测', '毫秒卡点', '动效渲染', '视觉 QA'];
   const active = Math.floor(p * nodes.length) % nodes.length;
+  const isPortrait = H > W;
   cardLayer.innerHTML = `
-    <div style="display:flex;gap:22px;align-items:center;transform:perspective(1100px) rotateX(10deg) rotateY(${{Math.sin(t)*8}}deg);">
+    <div style="display:flex;flex-wrap:${{isPortrait ? 'wrap' : 'nowrap'}};justify-content:center;gap:18px;max-width:${{Math.round(W * 0.9)}}px;align-items:center;transform:perspective(1100px) rotateX(10deg) rotateY(${{Math.sin(t)*8}}deg);">
       ${{nodes.map((n, i) => `
         <div style="
-          width:210px;padding:28px 20px;border-radius:16px;text-align:center;
+          width:${{isPortrait ? 190 : 210}}px;padding:24px 18px;border-radius:16px;text-align:center;
           background:${{i === active ? PAL.accent : 'rgba(20,24,36,0.92)'}};
           color:${{i === active ? '#0F172A' : PAL.fg}};
           border:2px solid ${{i === active ? '#FFFFFF' : 'rgba(255,255,255,0.16)'}};
@@ -509,7 +524,7 @@ function renderOrbit3DCards(t, p) {{
           box-shadow:0 22px 44px rgba(0,0,0,0.55);
         ">
           <div style="font-family:monospace;font-size:14px;opacity:0.75;margin-bottom:8px;">STEP 0${{i+1}}</div>
-          <div style="font-size:26px;font-weight:900;">${{n}}</div>
+          <div style="font-size:24px;font-weight:900;">${{escHtml(n)}}</div>
         </div>
       `).join('')}}
     </div>
@@ -517,7 +532,7 @@ function renderOrbit3DCards(t, p) {{
 }}
 
 function drawAudioRadialSpectrum(t, p) {{
-  const cx = W * 0.62, cy = H * 0.46, R = 148, bars = 64;
+  const cx = W * (H > W ? 0.5 : 0.62), cy = H * 0.46, R = Math.min(148, Math.min(W, H) * 0.18), bars = 64;
   for (let i = 0; i < bars; i++) {{
     const ang = (i / bars) * Math.PI * 2 + t * 0.35;
     const amp = 24 + 92 * Math.abs(Math.sin(t * 5.2 + i * 0.45) * Math.cos(t * 2.1 - i * 0.2));
@@ -530,16 +545,16 @@ function drawAudioRadialSpectrum(t, p) {{
   ctx.beginPath(); ctx.arc(cx, cy, R - 18, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(15,23,42,0.85)'; ctx.fill();
   ctx.lineWidth = 3; ctx.strokeStyle = PAL.accent; ctx.stroke();
-  ctx.fillStyle = PAL.fg; ctx.font = '900 28px monospace'; ctx.textAlign = 'center';
-  ctx.fillText(PARAMS.label || 'AUDIO SPECTRUM', cx, cy + 10);
+  ctx.fillStyle = PAL.fg; ctx.font = '900 24px monospace'; ctx.textAlign = 'center';
+  ctx.fillText(PARAMS.label || 'AUDIO SPECTRUM', cx, cy + 10, (R - 24) * 2);
   ctx.textAlign = 'left';
 }}
 
 function drawNeuralParticleMesh(t, p) {{
   const count = 32, pts = [];
   for (let i = 0; i < count; i++) {{
-    const px = ((i * 197 + 120) % (W - 220)) + 110 + Math.sin(t * 1.3 + i) * 42;
-    const py = ((i * 131 + 90) % (H - 220)) + 90 + Math.cos(t * 1.1 + i * 1.7) * 36;
+    const px = ((i * 197 + 120) % Math.max(100, W - 220)) + 110 + Math.sin(t * 1.3 + i) * 42;
+    const py = ((i * 131 + 90) % Math.max(100, H - 220)) + 90 + Math.cos(t * 1.1 + i * 1.7) * 36;
     pts.push([px, py]);
   }}
   for (let i = 0; i < count; i++) for (let j = i + 1; j < count; j++) {{
@@ -558,23 +573,29 @@ function drawNeuralParticleMesh(t, p) {{
 }}
 
 function drawRadarHexMetrics(t, p) {{
-  const cx = W * 0.62, cy = H * 0.46, R = 195;
-  const axes = PARAMS.axes || ['画质', '卡点', '避坑', '速度', '素材', '审美'];
-  const scores = PARAMS.scores || [94, 98, 100, 96, 92, 95];
+  const cx = W * (H > W ? 0.5 : 0.62), cy = H * 0.46, R = Math.min(195, Math.min(W, H) * 0.24);
+  const rawAxes = Array.isArray(PARAMS.axes) && PARAMS.axes.length ? PARAMS.axes : ['画质', '卡点', '避坑', '速度', '素材', '审美'];
+  const rawScores = Array.isArray(PARAMS.scores) && PARAMS.scores.length ? PARAMS.scores : [94, 98, 100, 96, 92, 95];
+  const n = Math.max(3, rawAxes.length);
+  const axes = Array.from({{ length: n }}, (_, i) => String(rawAxes[i] ?? `维度${{i + 1}}`));
+  const scores = Array.from({{ length: n }}, (_, i) => {{
+    const v = Number(rawScores[i]);
+    return Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 80;
+  }});
   const sp = springVal(Math.min(1, p * 2.6));
   for (let ring = 1; ring <= 4; ring++) {{
     const rr = (R * ring) / 4;
     ctx.beginPath();
-    for (let i = 0; i < 6; i++) {{
-      const a = -Math.PI / 2 + (i * Math.PI * 2) / 6;
+    for (let i = 0; i < n; i++) {{
+      const a = -Math.PI / 2 + (i * Math.PI * 2) / n;
       const x = cx + Math.cos(a) * rr, y = cy + Math.sin(a) * rr;
       i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
     }}
     ctx.closePath(); ctx.strokeStyle = 'rgba(255,255,255,0.16)'; ctx.lineWidth = 1.5; ctx.stroke();
   }}
   ctx.beginPath();
-  for (let i = 0; i < 6; i++) {{
-    const a = -Math.PI / 2 + (i * Math.PI * 2) / 6;
+  for (let i = 0; i < n; i++) {{
+    const a = -Math.PI / 2 + (i * Math.PI * 2) / n;
     const val = (scores[i] / 100) * R * sp;
     const x = cx + Math.cos(a) * val, y = cy + Math.sin(a) * val;
     i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
@@ -582,8 +603,8 @@ function drawRadarHexMetrics(t, p) {{
   ctx.closePath(); ctx.fillStyle = PAL.accent + '44'; ctx.fill();
   ctx.lineWidth = 4; ctx.strokeStyle = PAL.accent; ctx.stroke();
   ctx.font = '800 22px sans-serif'; ctx.textAlign = 'center';
-  for (let i = 0; i < 6; i++) {{
-    const a = -Math.PI / 2 + (i * Math.PI * 2) / 6;
+  for (let i = 0; i < n; i++) {{
+    const a = -Math.PI / 2 + (i * Math.PI * 2) / n;
     const lx = cx + Math.cos(a) * (R + 38), ly = cy + Math.sin(a) * (R + 34) + 8;
     ctx.fillStyle = PAL.fg; ctx.fillText(axes[i] + ' ' + Math.round(scores[i] * sp), lx, ly);
   }}
@@ -591,25 +612,28 @@ function drawRadarHexMetrics(t, p) {{
 }}
 
 function drawChatBubbleCascade(t, p) {{
-  const msgs = PARAMS.messages || ['转场总报帧错位怎么办？', '8G 内存开 3D 直接卡死！', 'VideoLab 9 条守卫一次搞定'];
+  const msgs = Array.isArray(PARAMS.messages) && PARAMS.messages.length ? PARAMS.messages : ['转场总报帧错位怎么办？', '8G 内存开 3D 直接卡死！', 'VideoLab 9 条守卫一次搞定'];
+  const bw = Math.min(620, W * 0.78);
+  const padX = Math.min(140, W * 0.08);
   msgs.forEach((m, i) => {{
     const sp = springVal(Math.max(0, Math.min(1, p * 3.0 - i * 0.25)));
     if (sp <= 0.02) return;
     const isRight = i === msgs.length - 1;
-    const bw = 620, bh = 96, bx = isRight ? W - bw - 140 : 140, by = 145 + i * 136 + (1 - sp) * 32;
+    const bh = 96, bx = isRight ? W - bw - padX : padX, by = H * 0.22 + i * 136 + (1 - sp) * 32;
     ctx.save(); ctx.globalAlpha = sp;
     ctx.fillStyle = isRight ? PAL.accent : '#1E293B';
     ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 22); ctx.fill();
     ctx.lineWidth = 3; ctx.strokeStyle = isRight ? '#FFFFFF' : 'rgba(255,255,255,0.22)'; ctx.stroke();
     ctx.fillStyle = isRight ? '#0F172A' : '#FFFFFF';
-    ctx.font = '800 28px sans-serif'; ctx.fillText(m, bx + 32, by + 58);
+    ctx.font = '800 26px sans-serif'; ctx.fillText(String(m), bx + 28, by + 58, bw - 56);
     ctx.restore();
   }});
 }}
 
 function drawHighlighterQuote(t, p) {{
   const s = springVal(Math.min(1, p * 2.8));
-  ctx.save(); ctx.translate(W / 2, H / 2); ctx.scale(0.92 + 0.08 * s, 0.92 + 0.08 * s);
+  const fit = Math.min(1, (W * 0.88) / 860);
+  ctx.save(); ctx.translate(W / 2, H / 2); ctx.scale((0.92 + 0.08 * s) * fit, (0.92 + 0.08 * s) * fit);
   ctx.fillStyle = '#FAF7F0'; ctx.fillRect(-430, -185, 860, 370);
   ctx.lineWidth = 6; ctx.strokeStyle = '#0F172A'; ctx.strokeRect(-430, -185, 860, 370);
   ctx.fillStyle = PAL.danger; ctx.font = '900 120px Georgia,serif'; ctx.fillText('“', -390, -76);
@@ -624,36 +648,42 @@ function drawHighlighterQuote(t, p) {{
 }}
 
 function drawCodeDiffSplit(t, p) {{
-  const bx = 140, by = 110, bw = 1000, bh = 470;
+  const bw = Math.min(1000, W * 0.88), bh = Math.min(470, H * 0.56);
+  const bx = (W - bw) / 2, by = (H - bh) / 2;
   ctx.fillStyle = '#0B0F19'; ctx.fillRect(bx, by, bw, bh);
   ctx.lineWidth = 3; ctx.strokeStyle = PAL.accent; ctx.strokeRect(bx, by, bw, bh);
   ctx.fillStyle = '#1E293B'; ctx.fillRect(bx, by, bw, 48);
-  ctx.fillStyle = '#CBD5E1'; ctx.font = '700 18px monospace'; ctx.fillText('DIFF // ' + (PARAMS.file || 'director.py'), bx + 24, by + 30);
+  ctx.fillStyle = '#CBD5E1'; ctx.font = '700 18px monospace'; ctx.fillText('DIFF // ' + (PARAMS.file || 'director.py'), bx + 24, by + 30, bw - 48);
   const rW = Math.min(1, p * 2.8), aW = Math.max(0, Math.min(1, (p - 0.25) * 2.8));
   ctx.fillStyle = 'rgba(225,29,72,0.22)'; ctx.fillRect(bx + 24, by + 84, (bw - 48) * rW, 74);
-  ctx.fillStyle = '#FDA4AF'; ctx.font = '700 26px monospace'; ctx.fillText(PARAMS.removed || '- manual_cut(hours=3, errors=12)', bx + 44, by + 130);
+  ctx.fillStyle = '#FDA4AF'; ctx.font = '700 24px monospace'; ctx.fillText(PARAMS.removed || '- manual_cut(hours=3, errors=12)', bx + 40, by + 130, bw - 80);
   if (aW > 0.01) {{
     ctx.fillStyle = 'rgba(16,185,129,0.22)'; ctx.fillRect(bx + 24, by + 186, (bw - 48) * aW, 74);
-    ctx.fillStyle = '#6EE7B7'; ctx.fillText(PARAMS.added || '+ videolab.run(auto_fix=True, qa=True)', bx + 44, by + 232);
+    ctx.fillStyle = '#6EE7B7'; ctx.fillText(PARAMS.added || '+ videolab.run(auto_fix=True, qa=True)', bx + 40, by + 232, bw - 80);
   }}
   if (p > 0.55) {{
-    ctx.fillStyle = PAL.accent; ctx.fillRect(bx + 24, by + 310, 320, 56);
-    ctx.fillStyle = '#0F172A'; ctx.font = '900 24px monospace'; ctx.fillText('✓ 16/16 TESTS PASS', bx + 48, by + 346);
+    ctx.fillStyle = PAL.accent; ctx.fillRect(bx + 24, by + 310, Math.min(320, bw - 48), 56);
+    ctx.fillStyle = '#0F172A'; ctx.font = '900 22px monospace'; ctx.fillText('✓ 16/16 TESTS PASS', bx + 44, by + 346, bw - 88);
   }}
 }}
 
 function drawTornPaper3DGallery(t, p) {{
-  const cards = PARAMS.cards || ['01 对标拆解', '02 毫秒卡点', '03 自动视觉QA'];
-  const active = Math.floor(p * 3) % 3;
+  const cards = Array.isArray(PARAMS.cards) && PARAMS.cards.length ? PARAMS.cards : ['01 对标拆解', '02 毫秒卡点', '03 自动视觉QA'];
+  const n = cards.length;
+  const active = Math.floor(p * n) % n;
+  const isPortrait = H > W;
+  const scale = isPortrait ? Math.min(0.88, (W * 0.28) / 145) : Math.min(1.0, (W * 0.84) / (n * 340));
+  const stepX = isPortrait ? (W * 0.82) / Math.max(1, n) : Math.min(350, (W * 0.82) / Math.max(1, n));
+  const startX = W / 2 - ((n - 1) * stepX) / 2;
   cards.forEach((c, i) => {{
-    const cx = 290 + i * 350, cy = 350 + (i === active ? -26 : 16);
-    ctx.save(); ctx.translate(cx, cy); ctx.rotate((i - 1) * 0.08 + Math.sin(t * 2 + i) * 0.02);
+    const cx = startX + i * stepX, cy = H * 0.48 + (i === active ? -26 : 16);
+    ctx.save(); ctx.translate(cx, cy); ctx.rotate((i - (n - 1) / 2) * 0.08 + Math.sin(t * 2 + i) * 0.02); ctx.scale(scale, scale);
     ctx.fillStyle = i === active ? PAL.accent : '#FAF7F0';
     ctx.fillRect(-145, -180, 290, 360);
     ctx.lineWidth = 5; ctx.strokeStyle = '#0F172A'; ctx.strokeRect(-145, -180, 290, 360);
     ctx.fillStyle = 'rgba(253,230,138,0.92)'; ctx.fillRect(-60, -198, 120, 32);
     ctx.fillStyle = '#0F172A'; ctx.font = '900 28px sans-serif'; ctx.textAlign = 'center';
-    ctx.fillText(c, 0, -10);
+    ctx.fillText(String(c), 0, -10, 250);
     ctx.fillStyle = PAL.danger; ctx.fillRect(-90, 44, 180, 48);
     ctx.fillStyle = '#FFFFFF'; ctx.font = '800 20px monospace'; ctx.fillText(i === active ? 'FOCUSED' : 'QUEUED', 0, 76);
     ctx.restore();
@@ -674,27 +704,34 @@ function drawDepthTunnel(t, p) {{
   const zs = 0.7 + 0.45 * springVal(Math.min(1, p * 2.5));
   ctx.save(); ctx.translate(cx, cy); ctx.scale(zs, zs);
   ctx.fillStyle = '#FFFFFF'; ctx.font = '900 84px sans-serif'; ctx.textAlign = 'center';
-  ctx.fillText(PARAMS.word || '60FPS ULTRA', 0, 28);
+  ctx.fillText(PARAMS.word || '60FPS ULTRA', 0, 28, W * 0.85);
   ctx.restore(); ctx.textAlign = 'left';
 }}
 
 function drawMultiDeviceShowcase(t, p) {{
   const drift = Math.sin(t * 1.8) * 14;
+  const isPortrait = H > W;
+  const lapScale = isPortrait ? Math.min(1, (W * 0.84) / 620) : Math.min(1, (W * 0.52) / 620);
+  const phScale = isPortrait ? Math.min(1, (H * 0.28) / 450) : Math.min(1, (W * 0.22) / 250);
+  const lapX = isPortrait ? W * 0.5 : W * 0.36;
+  const lapY = isPortrait ? H * 0.34 : H * 0.48;
+  const phX = isPortrait ? W * 0.5 : W * 0.74;
+  const phY = isPortrait ? H * 0.67 : H * 0.52;
   // Laptop frame
-  ctx.save(); ctx.translate(460, 340 + drift * 0.5); ctx.transform(1, -0.04, 0, 1, 0, 0);
+  ctx.save(); ctx.translate(lapX, lapY + drift * 0.5); ctx.scale(lapScale, lapScale); ctx.transform(1, -0.04, 0, 1, 0, 0);
   ctx.fillStyle = '#111827'; ctx.fillRect(-310, -195, 620, 390);
   ctx.lineWidth = 4; ctx.strokeStyle = PAL.accent; ctx.strokeRect(-310, -195, 620, 390);
   ctx.fillStyle = PAL.accent; ctx.font = '800 20px monospace'; ctx.fillText('DESKTOP // 16:9 NLE', -276, -140);
-  ctx.fillStyle = '#FFFFFF'; ctx.font = '900 40px sans-serif'; ctx.fillText(PARAMS.desktop || 'OpenReel NLE', -276, -54);
+  ctx.fillStyle = '#FFFFFF'; ctx.font = '900 40px sans-serif'; ctx.fillText(PARAMS.desktop || 'OpenReel NLE', -276, -54, 550);
   ctx.fillStyle = 'rgba(56,189,248,0.3)'; ctx.fillRect(-276, 10, 540, 130);
   ctx.restore();
   // Phone frame
-  ctx.save(); ctx.translate(930, 370 - drift * 0.7); ctx.rotate(0.05);
+  ctx.save(); ctx.translate(phX, phY - drift * 0.7); ctx.scale(phScale, phScale); ctx.rotate(0.05);
   ctx.fillStyle = '#0F172A'; ctx.fillRect(-125, -225, 250, 450);
   ctx.lineWidth = 5; ctx.strokeStyle = PAL.danger; ctx.strokeRect(-125, -225, 250, 450);
   ctx.fillStyle = PAL.accent; ctx.fillRect(-95, -150, 190, 140);
   ctx.fillStyle = '#0F172A'; ctx.font = '900 24px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('9:16 竖屏', 0, -72);
-  ctx.fillStyle = '#FFFFFF'; ctx.font = '800 22px sans-serif'; ctx.fillText(PARAMS.mobile || '一键适配', 0, 74);
+  ctx.fillStyle = '#FFFFFF'; ctx.font = '800 22px sans-serif'; ctx.fillText(PARAMS.mobile || '一键适配', 0, 74, 210);
   ctx.restore(); ctx.textAlign = 'left';
 }}
 
@@ -842,6 +879,8 @@ def render_vibe_motion(
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
     work_dir = Path(work_dir).resolve()
     frames_dir = work_dir / "frames"
+    if frames_dir.exists():
+        shutil.rmtree(frames_dir, ignore_errors=True)
     frames_dir.mkdir(parents=True, exist_ok=True)
 
     html_content = build_motion_html(scene, low_memory_2d=low_memory_2d)
@@ -914,7 +953,7 @@ def render_vibe_motion(
             check=True,
         )
     else:
-        silent_mp4.replace(out_mp4)
+        shutil.move(str(silent_mp4), str(out_mp4))
 
     return {
         "out_mp4": str(out_mp4),

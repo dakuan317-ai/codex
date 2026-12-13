@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import json
+import mimetypes
 import os
 import shutil
 import subprocess
@@ -76,6 +77,24 @@ def _download_binary(url: str, dst: Path, timeout: float = 180.0) -> Path:
     return dst
 
 
+_AV_CTX = threading.local()
+
+
+def _guess_mime(path: str | Path, default: str) -> str:
+    mt, _ = mimetypes.guess_type(str(path))
+    return mt or default
+
+
+def _check_avatar_canceled() -> None:
+    jid = getattr(_AV_CTX, "job_id", "")
+    if not jid:
+        return
+    from .commercial_ops import JobCanceledError, is_job_cancel_requested
+
+    if is_job_cancel_requested(jid, getattr(_AV_CTX, "workspace_dir", None)):
+        raise JobCanceledError("用户已取消数字人任务")
+
+
 def _poll_fal_queue(job: dict[str, Any], headers: dict[str, str], max_wait_sec: float = 240.0) -> dict[str, Any]:
     """Poll a fal.ai queue job until COMPLETED and return final response JSON."""
     if (job.get("video") or {}).get("url") or job.get("video_url"):
@@ -86,6 +105,7 @@ def _poll_fal_queue(job: dict[str, Any], headers: dict[str, str], max_wait_sec: 
         return job
     deadline = time.time() + max_wait_sec
     while time.time() < deadline:
+        _check_avatar_canceled()
         st = httpx.get(status_url, headers=headers, timeout=20.0)
         st.raise_for_status()
         sdata = st.json()
@@ -121,7 +141,7 @@ def _generate_via_fal_avatar(
         vid_in = (
             base_video_url_or_path
             if base_video_url_or_path.startswith("http")
-            else _upload_to_fal_storage(Path(base_video_url_or_path), "video/mp4", fal_key.strip())
+            else _upload_to_fal_storage(Path(base_video_url_or_path), _guess_mime(base_video_url_or_path, "video/mp4"), fal_key.strip())
         )
         payload = {"video_url": vid_in, "audio_url": audio_url, "sync_mode": "cut_off"}
     else:
@@ -131,7 +151,7 @@ def _generate_via_fal_avatar(
         img_in = (
             portrait_image_url_or_path
             if portrait_image_url_or_path.startswith("http")
-            else _upload_to_fal_storage(Path(portrait_image_url_or_path), "image/png", fal_key.strip())
+            else _upload_to_fal_storage(Path(portrait_image_url_or_path), _guess_mime(portrait_image_url_or_path, "image/png"), fal_key.strip())
         )
         payload = {"image_url": img_in, "audio_url": audio_url}
 
@@ -576,6 +596,35 @@ def generate_digital_human_video(
 
     chunks = _plan_audio_chunks(audio_dur, max_chunk_sec=max_chunk_sec)
     jid = job_id or f"avjob_{uuid.uuid4().hex[:8]}"
+    _AV_CTX.job_id = jid
+    _AV_CTX.workspace_dir = workspace_dir
+    try:
+        return _generate_digital_human_core(
+            draft, s, chosen, use_green, out_dir, out_mp4, audio_path, audio_dur, est_usd, chunks, jid,
+            portrait_image, base_video, heygen_avatar_id, max_chunk_sec, workspace_dir,
+        )
+    except Exception as exc:
+        if type(exc).__name__ != "JobCanceledError":
+            try:
+                cur = load_draft(draft_id, workspace_dir=workspace_dir)
+                if cur.status == "avatar_rendering":
+                    cur.status = "tts_ready"
+                    cur.avatar_job = {**(cur.avatar_job or {}), "status": "failed", "error": str(exc), "current_step": f"渲染失败：{exc}"}
+                    save_draft(cur, workspace_dir=workspace_dir)
+            except Exception:
+                pass
+        raise
+    finally:
+        _AV_CTX.job_id = ""
+        _AV_CTX.workspace_dir = None
+
+
+def _generate_digital_human_core(
+    draft, s, chosen, use_green, out_dir, out_mp4, audio_path, audio_dur, est_usd, chunks, jid,
+    portrait_image, base_video, heygen_avatar_id, max_chunk_sec, workspace_dir,
+) -> dict[str, Any]:
+    from .commercial_ops import is_job_cancel_requested, record_cost_entry, update_job
+
 
     draft.status = "avatar_rendering"
     draft.avatar_job = {
@@ -743,7 +792,11 @@ def start_avatar_job_async(
         }
 
     jid = f"avjob_{uuid.uuid4().hex[:8]}"
-    create_job(kind="avatar", target_id=draft_id, step="任务已提交后台队列，正在启动数字人驱动...", workspace_dir=workspace_dir, job_id=jid)
+    try:
+        create_job(kind="avatar", target_id=draft_id, step="任务已提交后台队列，正在启动数字人驱动...", workspace_dir=workspace_dir, job_id=jid)
+    except BaseException:
+        release_avatar_draft_lock(draft_id)
+        raise
 
     draft.status = "avatar_rendering"
     draft.avatar_job = {
@@ -756,7 +809,11 @@ def start_avatar_job_async(
         "current_step": "任务已提交后台队列，正在启动数字人驱动...",
         "started_at": int(time.time()),
     }
-    save_draft(draft, workspace_dir=workspace_dir)
+    try:
+        save_draft(draft, workspace_dir=workspace_dir)
+    except BaseException:
+        release_avatar_draft_lock(draft_id)
+        raise
 
     def _worker() -> None:
         try:
@@ -790,7 +847,11 @@ def start_avatar_job_async(
             release_avatar_draft_lock(draft_id)
 
     t = threading.Thread(target=_worker, name=f"videolab-{jid}", daemon=True)
-    t.start()
+    try:
+        t.start()
+    except BaseException:
+        release_avatar_draft_lock(draft_id)
+        raise
     return {"job_id": jid, "status": "running", "already_running": False, "draft": draft.model_dump()}
 
 
@@ -863,6 +924,13 @@ def rerender_avatar_segment(
     hg_id = heygen_avatar_id or str(draft.avatar_job.get("heygen_avatar_id", ""))
 
     new_chunk_mp4 = out_dir / f"{draft.draft_id}_chunk_{seg_index}_retry_{int(time.time())}.mp4"
+    from .commercial_ops import enforce_budget_guard, record_cost_entry
+
+    seg_dur = float(seg.get("duration_sec", 5.0))
+    seg_est = _estimate_avatar_usd(chosen, seg_dur)
+    cloud = (chosen in ("fal_omnihuman", "fal_lipsync") and bool(s.fal_api_key.strip())) or (chosen == "heygen" and bool(s.heygen_api_key.strip()))
+    if cloud and seg_est > 0:
+        enforce_budget_guard(seg_est, daily_budget_usd=s.daily_budget_usd, max_single_job_usd=s.max_single_job_usd, workspace_dir=workspace_dir)
     meta, fb = _render_single_avatar_chunk(
         chunk_wav,
         new_chunk_mp4,
@@ -876,6 +944,12 @@ def rerender_avatar_segment(
         chunk_dur=float(seg.get("duration_sec", 5.0)),
         chunk_text=str(seg.get("chunk_text", "")),
     )
+    if cloud and seg_est > 0:
+        record_cost_entry(
+            provider=str(meta.get("provider", chosen)), operation="avatar_rerender_segment", est_usd=seg_est,
+            actual_usd=seg_est if str(meta.get("provider", chosen)) != "local_demo" else 0.0,
+            duration_sec=seg_dur, draft_id=draft.draft_id, note=f"segment {seg_index}", workspace_dir=workspace_dir,
+        )
     seg["video_path"] = str(new_chunk_mp4)
     seg["provider"] = str(meta.get("provider", chosen))
     seg["rerendered_at"] = int(time.time())
@@ -1121,6 +1195,11 @@ def bridge_draft_to_videolab_project(
         elif idx % 2 == 1:
             row_data["punch_in"] = True
 
+        spk_shape = (
+            ("cutout" if has_real_alpha else "full")
+            if layout == "fullscreen"
+            else ("cutout" if has_real_alpha else "rounded")
+        )
         rows.append(
             PlanningRow(
                 row_id=idx + 1,
@@ -1131,6 +1210,7 @@ def bridge_draft_to_videolab_project(
                 roll_type=roll_type,  # type: ignore[arg-type]
                 component_type=comp,  # type: ignore[arg-type]
                 speaker_layout=layout,  # type: ignore[arg-type]
+                speaker_shape=spk_shape,  # type: ignore[arg-type]
                 title=row_title,
                 subtitle=seg.text,
                 visual_action=seg.visual_cue or seg.label,
@@ -1177,24 +1257,24 @@ def bridge_draft_to_videolab_project(
         )
         cursor = s1
 
-    # 4. V4: Exact aligned subtitles from word_timestamps
-    subs = draft.word_timestamps or [
-        {"text": r.subtitle, "start": r.start, "end": r.end} for r in rows
-    ]
-    for sub in subs:
+    # 4. V4: Sentence-level aligned subtitles from rows (avoids 0.4s per-word collision drift!)
+    for r in rows:
+        sub_txt = (r.subtitle or "").strip()
+        if not sub_txt:
+            continue
         eng.add_clip(
             proj,
             "V4",
-            name=str(sub.get("text", ""))[:30],
+            name=sub_txt[:30],
             media_type="title",
-            start_sec=float(sub.get("start", 0.0)),
-            duration_sec=max(0.4, float(sub.get("end", 1.0)) - float(sub.get("start", 0.0))),
+            start_sec=float(r.start),
+            duration_sec=max(0.2, float(r.end) - float(r.start)),
             rect={"x": 0.0, "y": 0.30 if is_portrait else 0.38, "width": 0.85, "height": 0.12},
-            metadata={"text": str(sub.get("text", "")), "kind": "subtitle"},
+            metadata={"text": sub_txt, "kind": "subtitle", "row_id": r.row_id},
         )
 
     # 5. A3: Auto-ducked procedural BGM
-    bgm_wav = generate_procedural_bgm("lofi_editorial", Path(proj.workspace_dir) / "bgm_auto.wav", duration_sec=total_dur)
+    bgm_wav = generate_procedural_bgm("lofi_focus", Path(proj.workspace_dir) / "bgm_auto.wav", duration_sec=total_dur)
     eng.add_clip(
         proj,
         "A3",
@@ -1204,6 +1284,8 @@ def bridge_draft_to_videolab_project(
         start_sec=0.0,
         duration_sec=total_dur,
         volume=0.22,
+        allow_loop=True,
+        metadata={"bgm_mood": "lofi_focus", "loop": True},
     )
 
     eng.save_project(proj)
@@ -1215,6 +1297,10 @@ def bridge_draft_to_videolab_project(
         duration_sec=round(total_dur, 2),
         style_preset=style_preset,
         speaker_has_alpha=has_real_alpha,
+        speaker_src=alpha_video_path or str(avatar_mp4),
+        raw_speaker_src=str(avatar_mp4),
+        audio_src=str(audio_wav) if audio_wav else "",
+        bgm_mood="lofi_focus",
         rows=rows,
     )
 

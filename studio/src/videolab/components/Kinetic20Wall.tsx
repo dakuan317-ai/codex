@@ -17,8 +17,10 @@ export const Kinetic20Wall: React.FC<{
   const local = Math.max(0, frame - startFrame);
   const t = local / fps;
 
-  const total = cols * rows;
-  const activeIdx = zoomIndex % total;
+  const safeCols = Math.max(1, Math.floor(cols));
+  const safeRows = Math.max(1, Math.floor(rows));
+  const total = safeCols * safeRows;
+  const activeIdx = ((Math.floor(zoomIndex) % total) + total) % total;
   const pop = spring({ frame: local, fps, config: { damping: 14, stiffness: 140 } });
 
   return (

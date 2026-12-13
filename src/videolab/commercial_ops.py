@@ -19,6 +19,8 @@ from typing import Any, Callable
 _LOCK = threading.RLock()
 _ACTIVE_AVATAR_DRAFTS: set[str] = set()
 _RECOVERED_DB_PATHS: set[str] = set()
+_SCHEMA_READY: set[str] = set()
+_CANCELED_JOB_IDS: set[str] = set()
 
 # Sensitive host paths that must NEVER be accepted as media/asset inputs
 _FORBIDDEN_PATH_PREFIXES = (
@@ -46,6 +48,10 @@ def _connect(workspace_dir: str | Path | None = None) -> sqlite3.Connection:
     db_path = _ops_db_path(workspace_dir)
     conn = sqlite3.connect(str(db_path), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000;")
+    key = str(db_path)
+    if key in _SCHEMA_READY:
+        return conn
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute(
         """
@@ -83,6 +89,7 @@ def _connect(workspace_dir: str | Path | None = None) -> sqlite3.Connection:
         """
     )
     conn.commit()
+    _SCHEMA_READY.add(key)
     return conn
 
 
@@ -98,12 +105,22 @@ def assert_safe_local_path(raw_path: str, workspace_dir: str | Path) -> Path:
         raise ValueError("此处需要本地文件路径，不接受 URL")
     resolved = Path(s).expanduser().resolve()
     res_str = resolved.as_posix()
+    low = res_str.lower().replace("\\", "/")
     for bad in _FORBIDDEN_PATH_PREFIXES:
-        if res_str == bad or res_str.startswith(bad + "/"):
+        if low == bad.lower() or low.startswith(bad.lower() + "/"):
             raise PermissionError(f"禁止访问受保护的系统或密钥目录: {bad}")
-    home_ssh = (Path.home() / ".ssh").resolve().as_posix()
-    if res_str == home_ssh or res_str.startswith(home_ssh + "/"):
-        raise PermissionError("禁止访问 ~/.ssh 目录")
+    for home_sub in (".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config/gh"):
+        hp = (Path.home() / home_sub).resolve().as_posix().lower()
+        if low == hp or low.startswith(hp + "/"):
+            raise PermissionError(f"禁止访问 ~/{home_sub} 目录")
+    # Windows system directories (case-insensitive)
+    if len(low) > 2 and low[1] == ":" and any(
+        low[2:].startswith(w) for w in ("/windows/system32", "/windows/system", "/programdata/ssh")
+    ):
+        raise PermissionError("禁止访问 Windows 系统目录")
+    name_low = resolved.name.lower()
+    if name_low.startswith("videolab_settings") or name_low == "videolab_ops.db" or name_low.endswith((".db", ".sqlite", ".sqlite3", ".pem")) or name_low == ".env" or name_low.startswith(".env."):
+        raise PermissionError("禁止访问设置/数据库/密钥文件")
 
     ws = Path(workspace_dir).resolve()
     strict = os.getenv("VIDEOLAB_STRICT_SANDBOX", "0") == "1"
@@ -301,6 +318,9 @@ def register_job_process(proc: Any) -> None:
         return
     with _PROC_LOCK:
         _ACTIVE_PROCS.setdefault(jid, []).append(proc)
+        already_canceled = jid in _CANCELED_JOB_IDS
+    if already_canceled or is_current_job_canceled():
+        _kill_proc_tree(proc)
 
 
 def unregister_job_process(proc: Any) -> None:
@@ -350,6 +370,8 @@ def terminate_job_processes(job_id: str) -> int:
 
 def request_cancel_job(job_id: str, workspace_dir: str | Path | None = None) -> dict[str, Any] | None:
     now = time.time()
+    with _PROC_LOCK:
+        _CANCELED_JOB_IDS.add(job_id)
     with _LOCK:
         conn = _connect(workspace_dir)
         try:
@@ -446,6 +468,7 @@ def run_background_job(
         finally:
             with _PROC_LOCK:
                 _ACTIVE_PROCS.pop(jid, None)
+                _CANCELED_JOB_IDS.discard(jid)
             _JOB_CTX.job_id = ""
             _JOB_CTX.workspace_dir = None
 
@@ -549,17 +572,26 @@ def enforce_budget_guard(
         raise ValueError(
             f"单次任务预估消耗 ${est:.2f} 超过单任务熔断上限 ${max_single_job_usd:.2f}（可在设置中心调高上限）"
         )
-    summary = get_cost_ledger_summary(
-        daily_budget_usd=daily_budget_usd,
-        max_single_job_usd=max_single_job_usd,
-        limit=1,
-        workspace_dir=workspace_dir,
-    )
-    if daily_budget_usd > 0 and (summary["today_spent_usd"] + est) > daily_budget_usd:
-        raise ValueError(
-            f"今日已消耗 ${summary['today_spent_usd']:.2f} + 本次预估 ${est:.2f} 将超出日预算熔断上限 ${daily_budget_usd:.2f}"
-        )
-    return {"allowed": True, "est_usd": est, "today_spent_usd": summary["today_spent_usd"]}
+    with _LOCK:
+        conn = _connect(workspace_dir)
+        try:
+            conn.isolation_level = None
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(actual_usd), 0.0) AS s FROM cost_ledger WHERE day_utc=? AND status IN ('completed','reserved')",
+                    (_today_utc(),),
+                ).fetchone()
+                spent = round(float(row["s"]), 4) if row else 0.0
+                if daily_budget_usd > 0 and (spent + est) > daily_budget_usd:
+                    raise ValueError(
+                        f"今日已消耗 ${spent:.2f} + 本次预估 ${est:.2f} 将超出日预算熔断上限 ${daily_budget_usd:.2f}"
+                    )
+            finally:
+                conn.execute("COMMIT")
+        finally:
+            conn.close()
+    return {"allowed": True, "est_usd": est, "today_spent_usd": spent}
 
 
 # ---------------- Workspace Disk Usage & TTL Cleanup ----------------
@@ -621,6 +653,12 @@ def cleanup_workspace_storage(
         for item in list(sub.iterdir()):
             try:
                 mtime = item.stat().st_mtime
+                if item.is_dir():
+                    for f in item.rglob("*"):
+                        try:
+                            mtime = max(mtime, f.stat().st_mtime)
+                        except OSError:
+                            continue
                 if mtime > cutoff:
                     continue
                 if item.is_file():

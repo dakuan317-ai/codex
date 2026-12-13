@@ -21,10 +21,10 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .assets_lib import (
     VIDEO_TEMPLATES,
@@ -85,10 +85,25 @@ engine = MultiTrackEngine(VIDEOLAB_ROOT / "projects")
 app = FastAPI(title="VideoLab Pro Workbench API", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+from fastapi.exceptions import RequestValidationError  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_to_403(request, exc: RequestValidationError):
+    msgs = [str(e.get("msg", "")) for e in exc.errors()]
+    if any("禁止访问" in m or "严格沙箱" in m for m in msgs):
+        return JSONResponse(status_code=403, content={"detail": "; ".join(msgs)})
+    from fastapi.encoders import jsonable_encoder
+
+    return JSONResponse(status_code=422, content={"detail": jsonable_encoder(exc.errors(), custom_encoder={Exception: str})})
 
 
 # ---------------- Request Models ----------------
@@ -120,6 +135,11 @@ class AddClipReq(BaseModel):
     label: str = ""
     separate_audio: bool = True
 
+    @field_validator('source_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
+
 
 class TransitionReq(BaseModel):
     track_id: str
@@ -141,6 +161,11 @@ class SplitCompareReq(BaseModel):
     height: int = 1080
     render: bool = True
 
+    @field_validator('left_video', 'right_video', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
+
 
 class VibeMotionReq(BaseModel):
     recipe_id: str = "kinetic_20_wall"
@@ -157,10 +182,20 @@ class VibeMotionReq(BaseModel):
     custom_html: str = ""
     params: dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator('recipe_id', mode="before")
+    @classmethod
+    def _check_ids(cls, v):
+        return _validate_id_field(v)
+
 
 class StyleAnalyzeReq(BaseModel):
     video_path: str
     preset_hint: StylePresetId = "magazine_collage"
+
+    @field_validator('video_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
 
 
 class PlanningBuildReq(BaseModel):
@@ -209,10 +244,20 @@ class StickerReq(BaseModel):
     timestamp_sec: float = 0.5
     alpha_video_path: str = ""
 
+    @field_validator('source_media', 'alpha_video_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
+
 
 class VisualQAReq(BaseModel):
     video_path: str
     fps: int = 30
+
+    @field_validator('video_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
 
 
 # ---------------- Health, UI Index, Presets & Files ----------------
@@ -260,9 +305,37 @@ def seed_demo_media() -> dict[str, Any]:
     return {
         "before_video": str(left_mp4),
         "after_video": str(right_mp4),
-        "before_url": f"/api/videolab/files/{left_mp4.relative_to(VIDEOLAB_ROOT).as_posix()}",
-        "after_url": f"/api/videolab/files/{right_mp4.relative_to(VIDEOLAB_ROOT).as_posix()}",
+        "before_url": _files_url(left_mp4.relative_to(VIDEOLAB_ROOT).as_posix()),
+        "after_url": _files_url(right_mp4.relative_to(VIDEOLAB_ROOT).as_posix()),
     }
+
+
+def _detect_browser() -> str:
+    try:
+        from .render_bridge import _resolve_browser_executable  # type: ignore
+
+        found = _resolve_browser_executable()
+        if found:
+            return str(found)
+    except Exception:
+        pass
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome", "msedge"):
+        w = shutil.which(name)
+        if w:
+            return w
+    cands = []
+    for env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        base = os.environ.get(env)
+        if base:
+            cands += [
+                Path(base) / "Google/Chrome/Application/chrome.exe",
+                Path(base) / "Microsoft/Edge/Application/msedge.exe",
+            ]
+    cands.append(Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+    for c in cands:
+        if c.is_file():
+            return str(c)
+    return ""
 
 
 @app.get("/api/videolab/health")
@@ -275,7 +348,7 @@ def health() -> dict[str, Any]:
         "workspace": str(VIDEOLAB_ROOT),
         "ffmpeg": shutil.which("ffmpeg") or "",
         "ffprobe": shutil.which("ffprobe") or "",
-        "chrome": shutil.which("google-chrome") or shutil.which("chromium") or "",
+        "chrome": _detect_browser(),
         "ui_attached": (UI_DIST_DIR / "index.html").exists(),
         "render_hardware": detect_render_hardware("commercial"),
         "neon_alias_cmd": 'echo "alias neon=\'agy --model gemini-4-neon-high --dangerously-skip-permissions\'" >> ~/.zshrc && source ~/.zshrc',
@@ -308,15 +381,7 @@ async def upload_media(file: UploadFile = File(...)) -> dict[str, Any]:
     up_dir.mkdir(parents=True, exist_ok=True)
     safe_name = f"{uuid.uuid4().hex[:8]}_{raw_name}"
     dest = up_dir / safe_name
-    written = 0
-    with open(dest, "wb") as f:
-        while chunk := await file.read(1024 * 1024):
-            written += len(chunk)
-            if written > _MAX_UPLOAD_BYTES:
-                f.close()
-                dest.unlink(missing_ok=True)
-                raise HTTPException(status_code=413, detail="上传文件超过 500MB 上限")
-            f.write(chunk)
+    written = await _save_upload_chunked(file, dest)
     probed = None
     try:
         info = probe_media_real_duration(dest)
@@ -338,6 +403,63 @@ def _guard_local_path(raw_path: str) -> str:
     return str(assert_safe_local_path(cleaned, VIDEOLAB_ROOT))
 
 
+def _validate_path_field(v):
+    if not isinstance(v, str) or not v.strip():
+        return v
+    try:
+        return _guard_local_path(v)
+    except (PermissionError, ValueError) as exc:
+        raise ValueError(str(exc))
+
+
+def _validate_id_field(v):
+    if v is None or v == "":
+        return v
+    if not isinstance(v, str) or ".." in v or not _ID_RE.match(v):
+        raise ValueError("非法标识符，仅允许字母数字 _ . -")
+    return v
+
+
+def _files_url(rel: str) -> str:
+    from urllib.parse import quote
+
+    return "/api/videolab/files/" + quote(str(rel).replace("\\", "/"), safe="/")
+
+
+async def _save_upload_chunked(file: UploadFile, dest: Path, max_bytes: int = _MAX_UPLOAD_BYTES) -> int:
+    written = 0
+    try:
+        with open(dest, "wb") as f:
+            while chunk := await file.read(1024 * 1024):
+                written += len(chunk)
+                if written > max_bytes:
+                    raise HTTPException(status_code=413, detail=f"上传文件超过 {max_bytes // (1024 * 1024)}MB 上限")
+                f.write(chunk)
+    except BaseException:
+        dest.unlink(missing_ok=True)
+        raise
+    return written
+
+
+_SENSITIVE_SUFFIXES = {".json.bak", ".db", ".sqlite", ".sqlite3", ".db-wal", ".db-shm", ".env", ".pem", ".key"}
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$")
+
+
+def _is_sensitive_file(target: Path) -> bool:
+    name = target.name.lower()
+    if name.startswith(".") or name in {"videolab_settings.json", "videolab_ops.db"}:
+        return True
+    if name.endswith(tuple(_SENSITIVE_SUFFIXES)) or ".env" in name or name.startswith("videolab_settings"):
+        return True
+    return any(part.startswith(".") for part in target.parts if part not in {"", "/", ".", ".."})
+
+
+def _valid_id(value: str, what: str = "id") -> str:
+    if not isinstance(value, str) or ".." in value or not _ID_RE.match(value):
+        raise HTTPException(status_code=400, detail=f"非法 {what}")
+    return value
+
+
 @app.get("/api/videolab/files/{rel_path:path}")
 def serve_workspace_file(rel_path: str) -> FileResponse:
     from .commercial_ops import assert_workspace_subpath
@@ -346,6 +468,8 @@ def serve_workspace_file(rel_path: str) -> FileResponse:
         target = assert_workspace_subpath(rel_path, VIDEOLAB_ROOT)
     except PermissionError:
         raise HTTPException(status_code=403, detail="禁止越界访问工作区以外的文件")
+    if _is_sensitive_file(target):
+        raise HTTPException(status_code=403, detail="禁止访问敏感配置/数据库文件")
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
     return FileResponse(str(target))
@@ -374,7 +498,7 @@ def _path_to_media_url(raw_path: str) -> str:
         root_res = VIDEOLAB_ROOT.resolve()
         try:
             rel = target.relative_to(root_res).as_posix()
-            return f"/api/videolab/files/{rel}"
+            return _files_url(rel)
         except ValueError:
             if target.suffix.lower() in _STREAMABLE_MEDIA_EXTS:
                 return f"/api/videolab/media/stream?path={quote(str(target))}"
@@ -433,6 +557,7 @@ def create_project(req: CreateProjectReq) -> dict[str, Any]:
 
 @app.get("/api/videolab/projects/{project_id}")
 def get_project(project_id: str) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
     try:
         return engine.load_project(project_id).model_dump()
     except FileNotFoundError as exc:
@@ -441,6 +566,7 @@ def get_project(project_id: str) -> dict[str, Any]:
 
 @app.post("/api/videolab/projects/{project_id}/clips")
 def add_project_clip(project_id: str, req: AddClipReq) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
     try:
         proj = engine.load_project(project_id)
         clip = engine.add_clip(
@@ -465,6 +591,7 @@ def add_project_clip(project_id: str, req: AddClipReq) -> dict[str, Any]:
 
 @app.post("/api/videolab/projects/{project_id}/transition")
 def apply_project_transition(project_id: str, req: TransitionReq) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
     try:
         proj = engine.load_project(project_id)
         res = engine.apply_transition(
@@ -482,6 +609,7 @@ def apply_project_transition(project_id: str, req: TransitionReq) -> dict[str, A
 
 @app.post("/api/videolab/projects/{project_id}/preflight")
 def preflight_multitrack(project_id: str, auto_fix: bool = True) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
     try:
         proj = engine.load_project(project_id)
         report = preflight_project(proj, auto_fix=auto_fix)
@@ -494,13 +622,14 @@ def preflight_multitrack(project_id: str, auto_fix: bool = True) -> dict[str, An
 
 @app.post("/api/videolab/projects/{project_id}/export")
 def export_multitrack(project_id: str) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
     try:
         proj = engine.load_project(project_id)
         preflight_project(proj, auto_fix=True)
         out_mp4 = Path(proj.workspace_dir) / "multitrack_export.mp4"
         render_multitrack_ffmpeg(proj, out_mp4)
         rel = out_mp4.relative_to(VIDEOLAB_ROOT).as_posix()
-        return {"out_mp4": str(out_mp4), "download_url": f"/api/videolab/files/{rel}"}
+        return {"out_mp4": str(out_mp4), "download_url": _files_url(rel)}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -525,7 +654,7 @@ def create_comparison(req: SplitCompareReq) -> dict[str, Any]:
             out_path = Path(proj.workspace_dir) / "comparison.mp4"
             render_multitrack_ffmpeg(proj, out_path)
             out_mp4 = str(out_path)
-            download_url = f"/api/videolab/files/{out_path.relative_to(VIDEOLAB_ROOT).as_posix()}"
+            download_url = _files_url(out_path.relative_to(VIDEOLAB_ROOT).as_posix())
         return {"project": proj.model_dump(), "out_mp4": out_mp4, "download_url": download_url}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -582,7 +711,7 @@ def render_motion_endpoint(req: VibeMotionReq) -> dict[str, Any]:
         with_sfx=req.with_sfx,
     )
     rel = out_mp4.relative_to(VIDEOLAB_ROOT).as_posix()
-    res["download_url"] = f"/api/videolab/files/{rel}"
+    res["download_url"] = _files_url(rel)
     return res
 
 
@@ -633,7 +762,7 @@ def generate_sticker_endpoint(req: StickerReq) -> dict[str, Any]:
             alpha_media=safe_alpha or None,
         )
         rel = out_png.relative_to(VIDEOLAB_ROOT).as_posix()
-        return {"sticker_png": str(out_png), "preview_url": f"/api/videolab/files/{rel}"}
+        return {"sticker_png": str(out_png), "preview_url": _files_url(rel)}
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except Exception as exc:
@@ -669,7 +798,7 @@ def render_from_planning(req: PlanningRenderReq) -> dict[str, Any]:
             run_visual_qa=req.run_visual_qa,
         )
         rel = out_mp4.relative_to(VIDEOLAB_ROOT).as_posix()
-        res["download_url"] = f"/api/videolab/files/{rel}"
+        res["download_url"] = _files_url(rel)
         res["preflight"] = preflight_rep.model_dump()
         return res
     except PermissionError as exc:
@@ -691,7 +820,7 @@ def run_visual_qa(req: VisualQAReq) -> dict[str, Any]:
         for a in data["audits"]:
             p = Path(a["image_path"])
             if str(p).startswith(str(VIDEOLAB_ROOT)):
-                a["preview_url"] = f"/api/videolab/files/{p.relative_to(VIDEOLAB_ROOT).as_posix()}"
+                a["preview_url"] = _files_url(p.relative_to(VIDEOLAB_ROOT).as_posix())
         return data
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -704,6 +833,7 @@ class ClipUpdateReq(BaseModel):
     track_id: str | None = None
     start_sec: float | None = None
     duration_sec: float | None = None
+    trim_in_sec: float | None = None
     x: float | None = None
     y: float | None = None
     width: float | None = None
@@ -728,6 +858,8 @@ class ClipSplitReq(BaseModel):
 
 @app.patch("/api/videolab/projects/{project_id}/clips/{clip_id}")
 def patch_project_clip(project_id: str, clip_id: str, req: ClipUpdateReq) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
+    _valid_id(clip_id, "clip_id")
     try:
         proj = engine.load_project(project_id)
         clip = engine.update_clip(proj, clip_id, req.model_dump(exclude_none=True))
@@ -738,6 +870,8 @@ def patch_project_clip(project_id: str, clip_id: str, req: ClipUpdateReq) -> dic
 
 @app.patch("/api/videolab/projects/{project_id}/tracks/{track_id}")
 def patch_project_track(project_id: str, track_id: str, req: TrackUpdateReq) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
+    _valid_id(track_id, "track_id")
     try:
         proj = engine.load_project(project_id)
         tr = engine.update_track(proj, track_id, muted=req.muted, locked=req.locked)
@@ -748,6 +882,8 @@ def patch_project_track(project_id: str, track_id: str, req: TrackUpdateReq) -> 
 
 @app.post("/api/videolab/projects/{project_id}/clips/{clip_id}/split")
 def split_project_clip(project_id: str, clip_id: str, req: ClipSplitReq) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
+    _valid_id(clip_id, "clip_id")
     try:
         proj = engine.load_project(project_id)
         left_c, right_c = engine.split_clip(proj, clip_id, req.split_sec)
@@ -758,6 +894,8 @@ def split_project_clip(project_id: str, clip_id: str, req: ClipSplitReq) -> dict
 
 @app.delete("/api/videolab/projects/{project_id}/clips/{clip_id}")
 def delete_project_clip(project_id: str, clip_id: str, ripple: bool = False) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
+    _valid_id(clip_id, "clip_id")
     try:
         proj = engine.load_project(project_id)
         ok = engine.delete_clip(proj, clip_id, ripple=ripple)
@@ -766,8 +904,34 @@ def delete_project_clip(project_id: str, clip_id: str, ripple: bool = False) -> 
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+class ProjectSettingsUpdateRequest(BaseModel):
+    name: str | None = None
+    width: int | None = Field(default=None, ge=64, le=7680)
+    height: int | None = Field(default=None, ge=64, le=7680)
+    fps: int | None = Field(default=None, ge=1, le=120)
+
+
+@app.patch("/api/videolab/projects/{project_id}")
+def patch_project_settings(project_id: str, req: ProjectSettingsUpdateRequest) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
+    try:
+        from .timeline import update_project_settings
+    except ImportError:
+        raise HTTPException(status_code=501, detail="update_project_settings 尚未实现")
+    try:
+        proj = update_project_settings(
+            engine, project_id, name=req.name, width=req.width, height=req.height, fps=req.fps
+        )
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="工程不存在")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"project": proj.model_dump() if hasattr(proj, "model_dump") else dict(proj)}
+
+
 @app.post("/api/videolab/projects/{project_id}/undo")
 def undo_project(project_id: str) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
     try:
         proj = engine.load_project(project_id)
         restored = engine.undo(proj)
@@ -778,6 +942,7 @@ def undo_project(project_id: str) -> dict[str, Any]:
 
 @app.post("/api/videolab/projects/{project_id}/redo")
 def redo_project(project_id: str) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
     try:
         proj = engine.load_project(project_id)
         restored = engine.redo(proj)
@@ -802,6 +967,16 @@ class VideoToPlanningReq(BaseModel):
     detect_face: bool = True
     matte_portrait: bool = False
     matting_quality: str = "fast"
+
+    @field_validator('video_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
+
+    @field_validator('bgm_mood', mode="before")
+    @classmethod
+    def _check_ids(cls, v):
+        return _validate_id_field(v)
 
 
 @app.post("/api/videolab/planning/from-video")
@@ -880,8 +1055,13 @@ def get_assets_catalog() -> dict[str, Any]:
 
 @app.get("/api/videolab/assets/sfx/{sfx_id}")
 def audition_sfx(sfx_id: str) -> FileResponse:
-    bank = generate_pro_sfx_bank(VIDEOLAB_ROOT / "assets_cache" / "sfx")
-    target = bank.get(sfx_id)
+    _valid_id(sfx_id, "sfx_id")
+    cached = VIDEOLAB_ROOT / "assets_cache" / "sfx" / f"{sfx_id}.wav"
+    if cached.is_file():
+        target = cached
+    else:
+        bank = generate_pro_sfx_bank(VIDEOLAB_ROOT / "assets_cache" / "sfx")
+        target = bank.get(sfx_id)
     if not target or not target.exists():
         raise HTTPException(status_code=404, detail=f"未知音效 ID: {sfx_id}")
     return FileResponse(str(target), media_type="audio/wav", filename=f"{sfx_id}.wav")
@@ -889,6 +1069,7 @@ def audition_sfx(sfx_id: str) -> FileResponse:
 
 @app.get("/api/videolab/assets/bgm/{mood}")
 def audition_bgm(mood: str, duration_sec: float = 12.0) -> FileResponse:
+    _valid_id(mood, "mood")
     out_wav = VIDEOLAB_ROOT / "assets_cache" / "bgm" / f"{mood}_{int(duration_sec)}s.wav"
     if not out_wav.exists():
         generate_procedural_bgm(mood, out_wav, duration_sec=duration_sec)
@@ -897,10 +1078,11 @@ def audition_bgm(mood: str, duration_sec: float = 12.0) -> FileResponse:
 
 @app.post("/api/videolab/assets/stickers/{sticker_id}/export")
 def export_vector_sticker(sticker_id: str) -> dict[str, str]:
+    _valid_id(sticker_id, "sticker_id")
     try:
         out = export_sticker_svg(sticker_id, VIDEOLAB_ROOT / "assets_cache" / "stickers")
         rel = out.relative_to(VIDEOLAB_ROOT).as_posix()
-        return {"path": str(out), "url": f"/api/videolab/files/{rel}"}
+        return {"path": str(out), "url": _files_url(rel)}
     except Exception as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
@@ -918,6 +1100,11 @@ class ProceduralBrollReq(BaseModel):
     height: int = 720
     fps: int = 30
 
+    @field_validator('theme', mode="before")
+    @classmethod
+    def _check_ids(cls, v):
+        return _validate_id_field(v)
+
 
 @app.post("/api/videolab/assets/broll/generate")
 def generate_broll_endpoint(req: ProceduralBrollReq) -> dict[str, str]:
@@ -925,11 +1112,12 @@ def generate_broll_endpoint(req: ProceduralBrollReq) -> dict[str, str]:
     out_mp4 = VIDEOLAB_ROOT / "assets_cache" / "broll" / f"broll_{req.theme}_{run_id}.mp4"
     generate_procedural_broll(req.theme, out_mp4, duration_sec=req.duration_sec, width=req.width, height=req.height, fps=req.fps)
     rel = out_mp4.relative_to(VIDEOLAB_ROOT).as_posix()
-    return {"path": str(out_mp4), "download_url": f"/api/videolab/files/{rel}"}
+    return {"path": str(out_mp4), "download_url": _files_url(rel)}
 
 
 @app.post("/api/videolab/templates/{template_id}/apply")
 def apply_video_template(template_id: str) -> dict[str, Any]:
+    _valid_id(template_id, "template_id")
     tpl = next((t for t in VIDEO_TEMPLATES if t["id"] == template_id), None)
     if not tpl:
         raise HTTPException(status_code=404, detail=f"未找到整片模板: {template_id}")
@@ -969,8 +1157,8 @@ def update_videolab_settings(patch: dict[str, Any]) -> dict[str, Any]:
 
 
 @app.post("/api/videolab/settings/test")
-def test_videolab_settings() -> dict[str, Any]:
-    return {"results": test_settings_connections(VIDEOLAB_ROOT)}
+def test_videolab_settings(overrides: dict[str, Any] | None = Body(default=None)) -> dict[str, Any]:
+    return {"results": test_settings_connections(VIDEOLAB_ROOT, overrides=overrides)}
 
 
 class AutoBrollReq(BaseModel):
@@ -996,6 +1184,11 @@ def ai_auto_broll_endpoint(req: AutoBrollReq) -> dict[str, Any]:
 
 class UserAssetAnalyzeReq(BaseModel):
     file_path: str
+
+    @field_validator('file_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
 
 
 @app.post("/api/videolab/assets/user/analyze")
@@ -1024,10 +1217,10 @@ async def upload_and_analyze_user_asset(file: UploadFile = File(...)) -> dict[st
         up_dir.mkdir(parents=True, exist_ok=True)
         safe_stem = re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", Path(file.filename or "asset").stem).strip("_")[:40] or "asset"
         dst = up_dir / f"{safe_stem}_{uuid.uuid4().hex[:6]}{ext}"
-        data = await file.read()
-        if len(data) < 32:
+        size = await _save_upload_chunked(file, dst)
+        if size < 32:
+            dst.unlink(missing_ok=True)
             raise HTTPException(status_code=400, detail="上传文件内容为空")
-        dst.write_bytes(data)
         settings = load_settings(VIDEOLAB_ROOT)
         return analyze_user_media_asset(dst, workspace_dir=VIDEOLAB_ROOT, settings=settings)
     except HTTPException:
@@ -1072,6 +1265,11 @@ class PlanningToNleReq(BaseModel):
     speaker_src: str = ""
     audio_src: str = ""
     bgm_path: str = ""
+
+    @field_validator('speaker_src', 'audio_src', 'bgm_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
 
 
 @app.post("/api/videolab/planning/to-nle")
@@ -1150,6 +1348,20 @@ class PortraitMattingReq(BaseModel):
     bg_color_hex: str = "0x00FF00"
     max_duration_sec: float = 0.0
 
+    @field_validator('video_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
+
+    @field_validator("bg_color_hex", mode="before")
+    @classmethod
+    def _check_hex(cls, v):
+        if v in (None, ""):
+            return v
+        if not isinstance(v, str) or not re.fullmatch(r"(?:0[xX]|#)?[0-9A-Fa-f]{6}", v.strip()):
+            raise ValueError("bg_color_hex 必须是 6 位十六进制颜色")
+        return v.strip()
+
 
 @app.post("/api/videolab/matting/portrait")
 def matte_portrait_endpoint(req: PortraitMattingReq) -> dict[str, Any]:
@@ -1172,7 +1384,7 @@ def matte_portrait_endpoint(req: PortraitMattingReq) -> dict[str, Any]:
             max_duration_sec=req.max_duration_sec,
         )
         rel = out_webm.relative_to(VIDEOLAB_ROOT).as_posix()
-        res["download_url"] = f"/api/videolab/files/{rel}"
+        res["download_url"] = _files_url(rel)
         return res
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -1183,6 +1395,11 @@ def matte_portrait_endpoint(req: PortraitMattingReq) -> dict[str, Any]:
 class WaveformReq(BaseModel):
     media_path: str
     bars: int = 120
+
+    @field_validator('media_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
 
 
 @app.post("/api/videolab/media/waveform")
@@ -1200,6 +1417,11 @@ def media_waveform_endpoint(req: WaveformReq) -> dict[str, Any]:
 
 class MediaPathReq(BaseModel):
     video_path: str
+
+    @field_validator('video_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
 
 
 @app.post("/api/videolab/face/detect")
@@ -1219,6 +1441,11 @@ class VoiceEnhanceReq(BaseModel):
     denoise_nf: float = -25.0
     target_lufs: float = -16.0
 
+    @field_validator('media_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
+
 
 @app.post("/api/videolab/audio/enhance-voice")
 def enhance_voice_endpoint(req: VoiceEnhanceReq) -> dict[str, Any]:
@@ -1235,7 +1462,7 @@ def enhance_voice_endpoint(req: VoiceEnhanceReq) -> dict[str, Any]:
             target_lufs=req.target_lufs,
         )
         rel = p.relative_to(VIDEOLAB_ROOT).as_posix()
-        return {"enhanced_wav": str(p), "download_url": f"/api/videolab/files/{rel}", "target_lufs": req.target_lufs}
+        return {"enhanced_wav": str(p), "download_url": _files_url(rel), "target_lufs": req.target_lufs}
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except Exception as exc:
@@ -1281,7 +1508,7 @@ def generate_script_endpoint(req: ScriptGenerateReq) -> dict[str, Any]:
             workspace_dir=VIDEOLAB_ROOT,
         )
         s = load_settings(VIDEOLAB_ROOT)
-        cost = estimate_production_cost(draft, tts_provider=s.tts_provider, avatar_provider=s.avatar_provider)
+        cost = estimate_production_cost(draft, tts_provider=s.tts_provider, avatar_provider=s.avatar_provider, workspace_dir=VIDEOLAB_ROOT)
         return {"draft": draft.model_dump(), "cost_estimate": cost}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1294,6 +1521,7 @@ class ScriptSegmentsUpdateReq(BaseModel):
 
 @app.put("/api/videolab/script/{draft_id}/segments")
 def update_script_segments_endpoint(draft_id: str, req: ScriptSegmentsUpdateReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .script_studio import estimate_production_cost, update_script_segments
 
@@ -1301,7 +1529,7 @@ def update_script_segments_endpoint(draft_id: str, req: ScriptSegmentsUpdateReq)
         s = load_settings(VIDEOLAB_ROOT)
         return {
             "draft": draft.model_dump(),
-            "cost_estimate": estimate_production_cost(draft, tts_provider=s.tts_provider, avatar_provider=s.avatar_provider),
+            "cost_estimate": estimate_production_cost(draft, tts_provider=s.tts_provider, avatar_provider=s.avatar_provider, workspace_dir=VIDEOLAB_ROOT),
         }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1314,6 +1542,7 @@ class ScriptPolishReq(BaseModel):
 
 @app.post("/api/videolab/script/{draft_id}/polish")
 def polish_script_segment_endpoint(draft_id: str, req: ScriptPolishReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .script_studio import polish_script_segment
 
@@ -1325,6 +1554,7 @@ def polish_script_segment_endpoint(draft_id: str, req: ScriptPolishReq) -> dict[
 
 @app.post("/api/videolab/script/{draft_id}/proofread")
 def proofread_script_endpoint(draft_id: str) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .script_studio import proofread_script_draft
 
@@ -1340,6 +1570,7 @@ class ScriptApproveReq(BaseModel):
 
 @app.post("/api/videolab/script/{draft_id}/approve")
 def approve_script_endpoint(draft_id: str, req: ScriptApproveReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .script_studio import approve_script_draft, estimate_production_cost
 
@@ -1347,7 +1578,7 @@ def approve_script_endpoint(draft_id: str, req: ScriptApproveReq) -> dict[str, A
         s = load_settings(VIDEOLAB_ROOT)
         return {
             "draft": draft.model_dump(),
-            "cost_estimate": estimate_production_cost(draft, tts_provider=s.tts_provider, avatar_provider=s.avatar_provider),
+            "cost_estimate": estimate_production_cost(draft, tts_provider=s.tts_provider, avatar_provider=s.avatar_provider, workspace_dir=VIDEOLAB_ROOT),
         }
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1360,11 +1591,12 @@ class ScriptCostReq(BaseModel):
 
 @app.post("/api/videolab/script/{draft_id}/estimate-cost")
 def estimate_script_cost_endpoint(draft_id: str, req: ScriptCostReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .script_studio import estimate_production_cost, load_draft
 
         draft = load_draft(draft_id, workspace_dir=VIDEOLAB_ROOT)
-        return estimate_production_cost(draft, tts_provider=req.tts_provider, avatar_provider=req.avatar_provider)
+        return estimate_production_cost(draft, tts_provider=req.tts_provider, avatar_provider=req.avatar_provider, workspace_dir=VIDEOLAB_ROOT)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1378,6 +1610,7 @@ class VoiceSynthesizeReq(BaseModel):
 
 @app.post("/api/videolab/script/{draft_id}/synthesize-voice")
 def synthesize_voice_endpoint(draft_id: str, req: VoiceSynthesizeReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .voice_studio import synthesize_draft_voice
 
@@ -1398,6 +1631,11 @@ def synthesize_voice_endpoint(draft_id: str, req: VoiceSynthesizeReq) -> dict[st
 class VoiceCloneReq(BaseModel):
     sample_audio_path: str
     voice_id: str = ""
+
+    @field_validator('sample_audio_path', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
 
 
 @app.post("/api/videolab/voice/clone")
@@ -1422,6 +1660,7 @@ class SyncPlanningReq(BaseModel):
 
 @app.post("/api/videolab/projects/{project_id}/sync-planning")
 def sync_project_planning_endpoint(project_id: str, req: SyncPlanningReq | None = None) -> dict[str, Any]:
+    _valid_id(project_id, "project_id")
     try:
         from .timeline import sync_project_to_planning_table
 
@@ -1444,6 +1683,11 @@ class AvatarGenerateReq(BaseModel):
     green_screen: bool | None = None
     max_chunk_sec: float = 25.0
 
+    @field_validator('portrait_image', 'base_video', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
+
 
 @app.get("/api/videolab/avatars/profiles")
 def list_avatar_profiles_endpoint() -> dict[str, Any]:
@@ -1462,6 +1706,7 @@ def save_avatar_profile_endpoint(profile: dict[str, Any]) -> dict[str, Any]:
 
 @app.delete("/api/videolab/avatars/profiles/{profile_id}")
 def delete_avatar_profile_endpoint(profile_id: str) -> dict[str, Any]:
+    _valid_id(profile_id, "profile_id")
     from .avatar_studio import delete_avatar_profile, list_avatar_profiles
 
     ok = delete_avatar_profile(profile_id, VIDEOLAB_ROOT)
@@ -1470,27 +1715,37 @@ def delete_avatar_profile_endpoint(profile_id: str) -> dict[str, Any]:
 
 @app.post("/api/videolab/script/{draft_id}/generate-avatar")
 def generate_avatar_endpoint(draft_id: str, req: AvatarGenerateReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .avatar_studio import generate_digital_human_video
+        from .commercial_ops import acquire_avatar_draft_lock, release_avatar_draft_lock
 
-        res = generate_digital_human_video(
-            draft_id,
-            provider=req.provider,
-            portrait_image=req.portrait_image,
-            base_video=req.base_video,
-            heygen_avatar_id=req.heygen_avatar_id,
-            green_screen=req.green_screen,
-            max_chunk_sec=req.max_chunk_sec,
-            workspace_dir=VIDEOLAB_ROOT,
-        )
+        if not acquire_avatar_draft_lock(draft_id):
+            raise HTTPException(status_code=409, detail="该草稿已有数字人任务正在运行，已拦截重复提交防止双倍扣费")
+        try:
+            res = generate_digital_human_video(
+                draft_id,
+                provider=req.provider,
+                portrait_image=req.portrait_image,
+                base_video=req.base_video,
+                heygen_avatar_id=req.heygen_avatar_id,
+                green_screen=req.green_screen,
+                max_chunk_sec=req.max_chunk_sec,
+                workspace_dir=VIDEOLAB_ROOT,
+            )
+        finally:
+            release_avatar_draft_lock(draft_id)
         res["avatar_url"] = f"/api/videolab/script/{draft_id}/media/avatar"
         return res
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/videolab/script/{draft_id}/generate-avatar-async")
 def generate_avatar_async_endpoint(draft_id: str, req: AvatarGenerateReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .avatar_studio import start_avatar_job_async
 
@@ -1510,6 +1765,7 @@ def generate_avatar_async_endpoint(draft_id: str, req: AvatarGenerateReq) -> dic
 
 @app.get("/api/videolab/script/{draft_id}/avatar-status")
 def avatar_job_status_endpoint(draft_id: str) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .avatar_studio import get_avatar_job_status
 
@@ -1520,25 +1776,35 @@ def avatar_job_status_endpoint(draft_id: str) -> dict[str, Any]:
 
 @app.post("/api/videolab/script/{draft_id}/avatar-segments/{seg_index}/rerender")
 def rerender_avatar_segment_endpoint(draft_id: str, seg_index: int, req: AvatarGenerateReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .avatar_studio import rerender_avatar_segment
+        from .commercial_ops import acquire_avatar_draft_lock, release_avatar_draft_lock
 
-        return rerender_avatar_segment(
-            draft_id,
-            seg_index,
-            provider=req.provider,
-            portrait_image=req.portrait_image,
-            base_video=req.base_video,
-            heygen_avatar_id=req.heygen_avatar_id,
-            green_screen=req.green_screen,
-            workspace_dir=VIDEOLAB_ROOT,
-        )
+        if not acquire_avatar_draft_lock(draft_id):
+            raise HTTPException(status_code=409, detail="该草稿已有数字人任务正在运行，请稍后再重渲单段")
+        try:
+            return rerender_avatar_segment(
+                draft_id,
+                seg_index,
+                provider=req.provider,
+                portrait_image=req.portrait_image,
+                base_video=req.base_video,
+                heygen_avatar_id=req.heygen_avatar_id,
+                green_screen=req.green_screen,
+                workspace_dir=VIDEOLAB_ROOT,
+            )
+        finally:
+            release_avatar_draft_lock(draft_id)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
 
 @app.post("/api/videolab/script/{draft_id}/avatar-cancel")
 def cancel_avatar_job_endpoint(draft_id: str) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .avatar_studio import cancel_avatar_job
 
@@ -1554,6 +1820,7 @@ class BridgeNleReq(BaseModel):
 
 @app.post("/api/videolab/script/{draft_id}/bridge-nle")
 def bridge_nle_endpoint(draft_id: str, req: BridgeNleReq) -> dict[str, Any]:
+    _valid_id(draft_id, "draft_id")
     try:
         from .avatar_studio import bridge_draft_to_videolab_project
 
@@ -1570,6 +1837,7 @@ def bridge_nle_endpoint(draft_id: str, req: BridgeNleReq) -> dict[str, Any]:
 
 @app.get("/api/videolab/script/{draft_id}/media/{kind}")
 def stream_draft_media(draft_id: str, kind: str) -> FileResponse:
+    _valid_id(draft_id, "draft_id")
     from .script_studio import load_draft
 
     try:
@@ -1624,7 +1892,7 @@ def render_from_planning_async(req: PlanningRenderReq) -> dict[str, Any]:
             on_progress=on_prog,
         )
         rel = out_mp4.relative_to(VIDEOLAB_ROOT).as_posix()
-        res["download_url"] = f"/api/videolab/files/{rel}"
+        res["download_url"] = _files_url(rel)
         res["preflight"] = preflight_rep.model_dump()
         return res
 
@@ -1675,7 +1943,7 @@ def preview_planning_frame(req: PreviewFrameReq) -> dict[str, Any]:
         out_png = work_dir / f"row_{req.row_id}.png"
         res = render_videolab_still(sb, out_png=out_png, frame_index=frame_idx, work_dir=work_dir)
         rel = out_png.relative_to(VIDEOLAB_ROOT).as_posix()
-        res["preview_url"] = f"/api/videolab/files/{rel}"
+        res["preview_url"] = _files_url(rel)
         res["row_id"] = req.row_id
         return res
     except PermissionError as exc:
@@ -1692,6 +1960,11 @@ class CoverGenerateReq(BaseModel):
     badge_text: str = "干货实测"
     style_preset: StylePresetId = "magazine_collage"
     author_tag: str = ""
+
+    @field_validator('portrait_media', mode="before")
+    @classmethod
+    def _check_paths(cls, v):
+        return _validate_path_field(v)
 
 
 @app.post("/api/videolab/cover/generate")
@@ -1715,8 +1988,8 @@ def generate_cover_endpoint(req: CoverGenerateReq) -> dict[str, Any]:
             author_tag=req.author_tag or cfg.brand_author_tag,
         )
         rel = out_png.relative_to(VIDEOLAB_ROOT).as_posix()
-        res["download_url"] = f"/api/videolab/files/{rel}"
-        res["preview_url"] = f"/api/videolab/files/{rel}"
+        res["download_url"] = _files_url(rel)
+        res["preview_url"] = _files_url(rel)
         return res
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -1775,7 +2048,7 @@ def render_dual_aspect_async(req: PlanningRenderReq) -> dict[str, Any]:
             run_visual_qa=req.run_visual_qa,
             on_progress=lambda pct, msg: on_prog(min(49, int(pct * 0.48)), f"[9:16 竖屏] {msg}"),
         )
-        res_p["download_url"] = f"/api/videolab/files/{out_p.relative_to(VIDEOLAB_ROOT).as_posix()}"
+        res_p["download_url"] = _files_url(out_p.relative_to(VIDEOLAB_ROOT).as_posix())
         outputs["portrait"] = res_p
 
         # 2. Landscape 16:9 (50% -> 100%)
@@ -1804,7 +2077,7 @@ def render_dual_aspect_async(req: PlanningRenderReq) -> dict[str, Any]:
             run_visual_qa=req.run_visual_qa,
             on_progress=lambda pct, msg: on_prog(min(99, 50 + int(pct * 0.49)), f"[16:9 横屏] {msg}"),
         )
-        res_l["download_url"] = f"/api/videolab/files/{out_l.relative_to(VIDEOLAB_ROOT).as_posix()}"
+        res_l["download_url"] = _files_url(out_l.relative_to(VIDEOLAB_ROOT).as_posix())
         outputs["landscape"] = res_l
 
         on_prog(100, "9:16 竖屏 + 16:9 横屏双版商业成片均已渲染完成！")
@@ -1842,7 +2115,7 @@ def list_bgm_library() -> dict[str, Any]:
                 "id": p.stem,
                 "name": p.name,
                 "path": str(p),
-                "url": f"/api/videolab/files/{rel}",
+                "url": _files_url(rel),
                 "size_kb": round(p.stat().st_size / 1024.0, 1),
                 "source": "custom",
             }
@@ -1860,10 +2133,10 @@ async def upload_bgm_track(file: UploadFile = File(...)) -> dict[str, Any]:
     bgm_dir.mkdir(parents=True, exist_ok=True)
     safe_stem = re.sub(r"[^\w\u4e00-\u9fff\-]+", "_", Path(file.filename or "bgm").stem).strip("_")[:40] or "bgm"
     out_file = bgm_dir / f"{safe_stem}_{uuid.uuid4().hex[:6]}{ext}"
-    data = await file.read()
-    if len(data) < 64:
+    size_bytes = await _save_upload_chunked(file, out_file, 200 * 1024 * 1024)
+    if size_bytes < 64:
+        out_file.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="上传的音频文件内容为空")
-    out_file.write_bytes(data)
     dur = 0.0
     try:
         dur = round(probe_media_real_duration(out_file).duration, 2)
@@ -1874,9 +2147,9 @@ async def upload_bgm_track(file: UploadFile = File(...)) -> dict[str, Any]:
         "id": out_file.stem,
         "name": out_file.name,
         "path": str(out_file),
-        "url": f"/api/videolab/files/{rel}",
+        "url": _files_url(rel),
         "duration_sec": dur,
-        "size_kb": round(len(data) / 1024.0, 1),
+        "size_kb": round(size_bytes / 1024.0, 1),
         "source": "custom",
     }
 
@@ -1884,6 +2157,7 @@ async def upload_bgm_track(file: UploadFile = File(...)) -> dict[str, Any]:
 @app.delete("/api/videolab/bgm/{bgm_id}")
 def delete_bgm_track(bgm_id: str) -> dict[str, Any]:
     """Remove a single user-uploaded BGM track from the persistent library (explicit user action only)."""
+    _valid_id(bgm_id, "bgm_id")
     if not bgm_id or "/" in bgm_id or "\\" in bgm_id or ".." in bgm_id:
         raise HTTPException(status_code=400, detail="非法的 BGM 标识")
     bgm_dir = (VIDEOLAB_ROOT / "bgm_library").resolve()
@@ -1925,7 +2199,7 @@ def matte_portrait_async(req: PortraitMattingReq) -> dict[str, Any]:
         from .matting import _probe_has_alpha
 
         rel = out_webm.relative_to(VIDEOLAB_ROOT).as_posix()
-        res["download_url"] = f"/api/videolab/files/{rel}"
+        res["download_url"] = _files_url(rel)
         res["has_real_alpha"] = bool(out_webm.exists() and _probe_has_alpha(out_webm))
         preview_png = VIDEOLAB_ROOT / "matting" / f"portrait_{run_id}_preview.png"
         try:
@@ -1940,7 +2214,7 @@ def matte_portrait_async(req: PortraitMattingReq) -> dict[str, Any]:
                 creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0),
             )
             if preview_png.exists() and preview_png.stat().st_size > 200:
-                res["preview_url"] = f"/api/videolab/files/{preview_png.relative_to(VIDEOLAB_ROOT).as_posix()}"
+                res["preview_url"] = _files_url(preview_png.relative_to(VIDEOLAB_ROOT).as_posix())
         except Exception:
             pass
         on_prog(100, "人像透明抠像完成")
@@ -1958,6 +2232,7 @@ def matte_portrait_async(req: PortraitMattingReq) -> dict[str, Any]:
 @app.post("/api/videolab/projects/{project_id}/export-async")
 def export_multitrack_async(project_id: str) -> dict[str, Any]:
     """Run multi-track FFmpeg WYSIWYG export asynchronously with progress tracking."""
+    _valid_id(project_id, "project_id")
     from .commercial_ops import run_background_job
 
     def _task(on_prog: Any) -> dict[str, Any]:
@@ -1969,7 +2244,7 @@ def export_multitrack_async(project_id: str) -> dict[str, Any]:
         render_multitrack_ffmpeg(proj, out_mp4)
         rel = out_mp4.relative_to(VIDEOLAB_ROOT).as_posix()
         on_prog(100, "多轨成片导出完成")
-        return {"out_mp4": str(out_mp4), "download_url": f"/api/videolab/files/{rel}"}
+        return {"out_mp4": str(out_mp4), "download_url": _files_url(rel)}
 
     return run_background_job(
         "multitrack_export",
@@ -1989,6 +2264,7 @@ def list_background_jobs(limit: int = 25) -> dict[str, Any]:
 
 @app.get("/api/videolab/jobs/{job_id}")
 def get_background_job(job_id: str) -> dict[str, Any]:
+    _valid_id(job_id, "job_id")
     from .commercial_ops import get_job
 
     job = get_job(job_id, workspace_dir=VIDEOLAB_ROOT)
@@ -1999,6 +2275,7 @@ def get_background_job(job_id: str) -> dict[str, Any]:
 
 @app.post("/api/videolab/jobs/{job_id}/cancel")
 def cancel_background_job(job_id: str) -> dict[str, Any]:
+    _valid_id(job_id, "job_id")
     from .commercial_ops import request_cancel_job
 
     job = request_cancel_job(job_id, workspace_dir=VIDEOLAB_ROOT)

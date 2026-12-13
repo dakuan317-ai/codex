@@ -9,6 +9,7 @@ import type {
   FaceSafeZone,
   HealthInfo,
   MattingResult,
+  MultiTrackProject,
   PackagingResult,
   PreflightReport,
   ScriptDraft,
@@ -34,6 +35,10 @@ const isLocalHttpBackend =
     window.location.hostname === "localhost" ||
     Boolean((window as unknown as { videolabDesktop?: unknown }).videolabDesktop));
 let standaloneMode = isFilePreview;
+
+export function isStandaloneMode(): boolean {
+  return isFilePreview || standaloneMode;
+}
 
 const FALLBACK_PRESETS: StylePreset[] = [
   {
@@ -141,14 +146,32 @@ const FALLBACK_RECIPES: ShotcraftRecipe[] = [
   { id: "film_burn_leak_transition", name: "暖色胶片烧灼漏光转场", category: "电影叙事 / 情绪转场", texture: "shader_fx", default_duration_sec: 2.6, recommended_fps: 60, low_memory_safe: true, description: "35mm 橙红胶片光学漏光漫延 + 胶片齿孔边框。", default_params: {} },
 ];
 
+function escapeHtml(raw: string): string {
+  return String(raw)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function safeJsonForScript(val: unknown): string {
+  return JSON.stringify(val)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
 function buildStandaloneMotionHtml(body: Record<string, unknown>): string {
   const preset = FALLBACK_PRESETS.find((p) => p.id === body.style_preset) || FALLBACK_PRESETS[0];
   const pal = preset.palette;
   const recipe = String(body.recipe_id || "kinetic_20_wall");
   const title = String(body.title || "20 格动效墙 · 2D 数学引擎");
   const subtitle = String(body.subtitle || "交互式预览画布 · 60fps");
-  const fps = Number(body.fps || 60);
-  const total = Math.max(1, Math.round(Number(body.duration_sec || 3) * fps));
+  const fps = Math.max(1, Math.min(120, Math.round(Number(body.fps || 60)) || 60));
+  const total = Math.max(1, Math.round(Math.max(1, Math.min(60, Number(body.duration_sec || 3) || 3)) * fps));
   const hideHudTitle = [
     "magazine_collage_slam",
     "vs_diagonal_split",
@@ -164,9 +187,9 @@ function buildStandaloneMotionHtml(body: Record<string, unknown>): string {
     "spotlight_sweep_focus",
     "crt_retro_monitor",
   ].includes(recipe);
-  return `<!DOCTYPE html><html><head><meta charset="utf-8"/><style>*{box-sizing:border-box;margin:0;padding:0}html,body{width:1280px;height:720px;overflow:hidden;background:${pal.bg_primary};color:${pal.primary_text};font-family:system-ui,-apple-system,sans-serif}canvas{position:absolute;inset:0;width:1280px;height:720px}.hud{position:absolute;inset:0;padding:36px 52px;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none}.top{display:flex;justify-content:space-between;font-family:monospace;font-size:15px;color:${pal.muted_text}}.pill{border:1px solid ${pal.accent}88;color:${pal.accent};padding:4px 12px;border-radius:999px;background:rgba(15,23,42,0.55)}h1{font-size:56px;font-weight:900;line-height:1.1;text-shadow:0 8px 28px rgba(0,0,0,.7)}p{margin-top:10px;font-size:24px;font-weight:700;color:${pal.accent}}</style></head><body><canvas id="c" width="1280" height="720"></canvas><div class="hud"><div class="top"><span class="pill">${recipe}</span><span id="tc">0.00s · F0000</span></div>${hideHudTitle ? "<div></div>" : `<div><h1>${title.replace(/</g, "&lt;")}</h1><p>${subtitle.replace(/</g, "&lt;")}</p></div>`}</div><script>
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"/><style>*{box-sizing:border-box;margin:0;padding:0}html,body{width:1280px;height:720px;overflow:hidden;background:${pal.bg_primary};color:${pal.primary_text};font-family:system-ui,-apple-system,sans-serif}canvas{position:absolute;inset:0;width:1280px;height:720px}.hud{position:absolute;inset:0;padding:36px 52px;display:flex;flex-direction:column;justify-content:space-between;pointer-events:none}.top{display:flex;justify-content:space-between;font-family:monospace;font-size:15px;color:${pal.muted_text}}.pill{border:1px solid ${pal.accent}88;color:${pal.accent};padding:4px 12px;border-radius:999px;background:rgba(15,23,42,0.55)}h1{font-size:56px;font-weight:900;line-height:1.1;text-shadow:0 8px 28px rgba(0,0,0,.7)}p{margin-top:10px;font-size:24px;font-weight:700;color:${pal.accent}}</style></head><body><canvas id="c" width="1280" height="720"></canvas><div class="hud"><div class="top"><span class="pill">${escapeHtml(recipe)}</span><span id="tc">0.00s · F0000</span></div>${hideHudTitle ? "<div></div>" : `<div><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></div>`}</div><script>
 const ctx=document.getElementById('c').getContext('2d'),tc=document.getElementById('tc');
-const PAL=${JSON.stringify(pal)},REC=${JSON.stringify(recipe)},TITLE=${JSON.stringify(title)},SUB=${JSON.stringify(subtitle)};
+const PAL=${safeJsonForScript(pal)},REC=${safeJsonForScript(recipe)},TITLE=${safeJsonForScript(title)},SUB=${safeJsonForScript(subtitle)};
 function spring(x){if(x<=0)return 0;if(x>=1)return 1;return 1-Math.exp(-7*x)*Math.cos(10*x);}
 window.__VIDEOLAB_SEEK__=function(f,fps,tot){
   const t=f/Math.max(1,fps),p=Math.min(1,f/Math.max(1,tot-1)),W=1280,H=720;
@@ -298,6 +321,55 @@ window.__VIDEOLAB_SEEK__(Math.min(45,${total}-1),${fps},${total});
 
 let mockProject: TimelineProject | null = null;
 
+function createDefaultMockTracks(): TimelineProject["tracks"] {
+  return [
+    { id: "V1", kind: "video", role: "主口播", muted: false, locked: false, clips: [] },
+    { id: "V2", kind: "video", role: "B-roll/动效", muted: false, locked: false, clips: [] },
+    { id: "V3", kind: "video", role: "贴纸/红章", muted: false, locked: false, clips: [] },
+    { id: "V4", kind: "video", role: "双语字幕", muted: false, locked: false, clips: [] },
+    { id: "A1", kind: "audio", role: "纯净分离人声", muted: false, locked: false, clips: [] },
+    { id: "A2", kind: "audio", role: "卡点音效", muted: false, locked: false, clips: [] },
+    { id: "A3", kind: "audio", role: "BGM 自动避让", muted: false, locked: false, clips: [] },
+  ];
+}
+
+function ensureMockProject(seed?: Partial<TimelineProject>): TimelineProject {
+  if (!mockProject) {
+    mockProject = {
+      project_id: seed?.project_id || "preview_proj",
+      name: seed?.name || "VideoLab 多轨工程",
+      workspace_dir: seed?.workspace_dir || "preview",
+      width: seed?.width || 1920,
+      height: seed?.height || 1080,
+      fps: seed?.fps || 30,
+      duration_sec: seed?.duration_sec || 0,
+      style_preset: seed?.style_preset || "magazine_collage",
+      low_memory_2d_mode: seed?.low_memory_2d_mode ?? true,
+      tracks: seed?.tracks?.length ? seed.tracks : createDefaultMockTracks(),
+    };
+  }
+  return mockProject;
+}
+
+async function readErrorDetail(res: Response): Promise<string> {
+  let detail = `HTTP ${res.status}`;
+  try {
+    const text = await res.text();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { detail?: unknown; error?: unknown; message?: unknown };
+        const d = parsed.detail ?? parsed.error ?? parsed.message;
+        detail = typeof d === "string" ? d : JSON.stringify(d || text);
+      } catch {
+        detail = text.slice(0, 240);
+      }
+    }
+  } catch {
+    // ignore body read error
+  }
+  return detail;
+}
+
 async function tryFetchJson<T>(url: string, init: RequestInit | undefined, fallback: () => T): Promise<T> {
   if (isFilePreview || standaloneMode) return fallback();
   let res: Response;
@@ -311,22 +383,7 @@ async function tryFetchJson<T>(url: string, init: RequestInit | undefined, fallb
     throw new Error(`本地后端连接失败（请确认 VideoLab 后台服务运行中）：${String(netErr)}`);
   }
   if (!res.ok) {
-    let detail = `HTTP ${res.status}`;
-    try {
-      const text = await res.text();
-      if (text) {
-        try {
-          const parsed = JSON.parse(text) as { detail?: unknown; error?: unknown; message?: unknown };
-          const d = parsed.detail ?? parsed.error ?? parsed.message;
-          detail = typeof d === "string" ? d : JSON.stringify(d || text);
-        } catch {
-          detail = text.slice(0, 240);
-        }
-      }
-    } catch {
-      // ignore body read error
-    }
-    throw new Error(detail);
+    throw new Error(await readErrorDetail(res));
   }
   return (await res.json()) as T;
 }
@@ -397,29 +454,42 @@ export const videolabApi = {
           duration_sec: 0,
           style_preset: (body.style_preset as StylePresetId) || "magazine_collage",
           low_memory_2d_mode: true,
-          tracks: [
-            { id: "V1", kind: "video", role: "主口播", muted: false, locked: false, clips: [] },
-            { id: "V2", kind: "video", role: "B-roll/动效", muted: false, locked: false, clips: [] },
-            { id: "V3", kind: "video", role: "贴纸/红章", muted: false, locked: false, clips: [] },
-            { id: "V4", kind: "video", role: "双语字幕", muted: false, locked: false, clips: [] },
-            { id: "A1", kind: "audio", role: "纯净分离人声", muted: false, locked: false, clips: [] },
-            { id: "A2", kind: "audio", role: "卡点音效", muted: false, locked: false, clips: [] },
-            { id: "A3", kind: "audio", role: "BGM 自动避让", muted: false, locked: false, clips: [] },
-          ],
+          tracks: createDefaultMockTracks(),
         };
         return mockProject;
       }
     ),
 
   getProject: (projectId: string) =>
-    tryFetchJson<TimelineProject>(`/api/videolab/projects/${projectId}`, undefined, () => mockProject!),
+    tryFetchJson<TimelineProject>(
+      `/api/videolab/projects/${encodeURIComponent(projectId)}`,
+      undefined,
+      () => ensureMockProject({ project_id: projectId })
+    ),
+
+  updateProjectSettings: (
+    projectId: string,
+    body: { width?: number; height?: number; fps?: number; name?: string }
+  ): Promise<{ project: MultiTrackProject }> =>
+    tryFetchJson<{ project: MultiTrackProject }>(
+      `/api/videolab/projects/${encodeURIComponent(projectId)}`,
+      { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+      () => {
+        const proj = ensureMockProject({ project_id: projectId });
+        if (typeof body.width === "number" && body.width > 0) proj.width = Math.round(body.width);
+        if (typeof body.height === "number" && body.height > 0) proj.height = Math.round(body.height);
+        if (typeof body.fps === "number" && body.fps > 0) proj.fps = Math.round(body.fps);
+        if (typeof body.name === "string" && body.name.trim()) proj.name = body.name.trim();
+        return { project: { ...proj, tracks: proj.tracks.map((t) => ({ ...t, clips: [...t.clips] })) } };
+      }
+    ),
 
   addClip: (projectId: string, body: Record<string, unknown>) =>
     tryFetchJson<{ clip: unknown; project: TimelineProject }>(
-      `/api/videolab/projects/${projectId}/clips`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/clips`,
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
       () => {
-        const proj = mockProject!;
+        const proj = ensureMockProject({ project_id: projectId });
         const tr = proj.tracks.find((t) => t.id === body.track_id) || proj.tracks[0];
         const s = Number(body.start_sec || 0);
         const d = Number(body.duration_sec || 3.0);
@@ -427,10 +497,10 @@ export const videolabApi = {
           id: `clip_${Math.random().toString(16).slice(2, 8)}`,
           track_id: tr.id,
           name: String(body.name || "Clip"),
-          media_type: "video" as const,
+          media_type: (body.media_type as TimelineProject["tracks"][number]["clips"][number]["media_type"]) || "video",
           source_path: String(body.source_path || ""),
           source_duration_sec: d,
-          trim_in_sec: 0,
+          trim_in_sec: Number(body.trim_in_sec || 0),
           start_sec: s,
           end_sec: s + d,
           start_frame: Math.round(s * proj.fps),
@@ -461,17 +531,17 @@ export const videolabApi = {
 
   preflightProject: (projectId: string, autoFix = true) =>
     tryFetchJson<{ preflight: PreflightReport; project: TimelineProject }>(
-      `/api/videolab/projects/${projectId}/preflight?auto_fix=${autoFix}`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/preflight?auto_fix=${autoFix}`,
       { method: "POST" },
       () => ({
         preflight: { passed: true, score: 100, fixed_count: 2, error_count: 0, warning_count: 0, issues: [{ rule_id: "FRAME_ALIGN", severity: "info", message: "所有轨道片段已吸附整数帧", target_id: "V1", auto_fixable: true, fixed: true }] },
-        project: mockProject!,
+        project: ensureMockProject({ project_id: projectId }),
       })
     ),
 
   exportProject: (projectId: string) =>
     tryFetchJson<{ out_mp4: string; download_url: string }>(
-      `/api/videolab/projects/${projectId}/export`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/export`,
       { method: "POST" },
       () => {
         throw new Error("当前为静态离线预览模式，实际 FFmpeg 导出请在本地运行 `videolab serve`");
@@ -489,20 +559,24 @@ export const videolabApi = {
 
   previewMotionHtml: async (body: Record<string, unknown>): Promise<string> => {
     if (isFilePreview || standaloneMode) return buildStandaloneMotionHtml(body);
+    let res: Response;
     try {
-      const res = await fetch("/api/videolab/motion/preview", {
+      res = await fetch("/api/videolab/motion/preview", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return await res.text();
-    } catch {
+    } catch (netErr) {
       if (!isLocalHttpBackend) {
         standaloneMode = true;
+        return buildStandaloneMotionHtml(body);
       }
-      return buildStandaloneMotionHtml(body);
+      throw new Error(`预览请求失败（请确认后端运行中）：${String(netErr)}`);
     }
+    if (!res.ok) {
+      throw new Error(await readErrorDetail(res));
+    }
+    return await res.text();
   },
 
   renderMotion: (body: Record<string, unknown>) =>
@@ -650,10 +724,10 @@ export const videolabApi = {
 
   updateClip: (projectId: string, clipId: string, body: Record<string, unknown>) =>
     tryFetchJson<{ clip: unknown; project: TimelineProject }>(
-      `/api/videolab/projects/${projectId}/clips/${clipId}`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}`,
       { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
       () => {
-        const proj = mockProject!;
+        const proj = ensureMockProject({ project_id: projectId });
         let foundClip: (typeof proj.tracks)[number]["clips"][number] | null = null;
         let srcTrack: (typeof proj.tracks)[number] | null = null;
         for (const tr of proj.tracks) {
@@ -676,10 +750,27 @@ export const videolabApi = {
           foundClip.end_frame = foundClip.start_frame + Math.max(1, Math.round(dur * fps));
           foundClip.start_sec = foundClip.start_frame / fps;
           foundClip.end_sec = foundClip.end_frame / fps;
+          if (typeof body.trim_in_sec === "number") foundClip.trim_in_sec = Math.max(0, body.trim_in_sec);
           if (typeof body.x === "number") foundClip.rect.x = Math.max(-0.5, Math.min(0.5, body.x));
           if (typeof body.y === "number") foundClip.rect.y = Math.max(-0.5, Math.min(0.5, body.y));
           if (typeof body.width === "number") foundClip.rect.width = Math.max(0.05, Math.min(1, body.width));
           if (typeof body.height === "number") foundClip.rect.height = Math.max(0.05, Math.min(1, body.height));
+          if (typeof body.muted === "boolean") foundClip.muted = body.muted;
+          if (typeof body.volume === "number") foundClip.volume = Math.max(0, Math.min(2, body.volume));
+          if (typeof body.name === "string") foundClip.name = body.name;
+          if (typeof body.label === "string") foundClip.label = body.label;
+          if (typeof body.text === "string") {
+            foundClip.name = body.text;
+            foundClip.label = body.text;
+            foundClip.metadata = { ...(foundClip.metadata || {}), text: body.text };
+          }
+          if (typeof body.title === "string") {
+            foundClip.name = body.title;
+            foundClip.metadata = { ...(foundClip.metadata || {}), title: body.title };
+          }
+          if (body.metadata && typeof body.metadata === "object") {
+            foundClip.metadata = { ...(foundClip.metadata || {}), ...(body.metadata as Record<string, unknown>) };
+          }
           if (typeof body.track_id === "string" && body.track_id !== srcTrack.id) {
             const dst = proj.tracks.find((t) => t.id === body.track_id && t.kind === srcTrack!.kind);
             if (dst) {
@@ -702,10 +793,10 @@ export const videolabApi = {
 
   updateTrack: (projectId: string, trackId: string, patch: { muted?: boolean; locked?: boolean }) =>
     tryFetchJson<{ track: unknown; project: TimelineProject }>(
-      `/api/videolab/projects/${projectId}/tracks/${trackId}`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/tracks/${encodeURIComponent(trackId)}`,
       { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) },
       () => {
-        const proj = mockProject!;
+        const proj = ensureMockProject({ project_id: projectId });
         const tr = proj.tracks.find((t) => t.id === trackId);
         if (tr) {
           if (typeof patch.muted === "boolean") tr.muted = patch.muted;
@@ -717,10 +808,10 @@ export const videolabApi = {
 
   splitClip: (projectId: string, clipId: string, split_sec: number) =>
     tryFetchJson<{ project: TimelineProject }>(
-      `/api/videolab/projects/${projectId}/clips/${clipId}/split`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}/split`,
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ split_sec }) },
       () => {
-        const proj = mockProject!;
+        const proj = ensureMockProject({ project_id: projectId });
         const fps = proj.fps || 30;
         for (const tr of proj.tracks) {
           const idx = tr.clips.findIndex((c) => c.id === clipId);
@@ -752,10 +843,10 @@ export const videolabApi = {
 
   deleteClip: (projectId: string, clipId: string, ripple = false) =>
     tryFetchJson<{ deleted: boolean; ripple?: boolean; project: TimelineProject }>(
-      `/api/videolab/projects/${projectId}/clips/${clipId}?ripple=${ripple ? "true" : "false"}`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/clips/${encodeURIComponent(clipId)}?ripple=${ripple ? "true" : "false"}`,
       { method: "DELETE" },
       () => {
-        const proj = mockProject!;
+        const proj = ensureMockProject({ project_id: projectId });
         const fps = proj.fps || 30;
         for (const tr of proj.tracks) {
           const rem = tr.clips.find((c) => c.id === clipId);
@@ -785,16 +876,16 @@ export const videolabApi = {
 
   undoProject: (projectId: string) =>
     tryFetchJson<{ project: TimelineProject }>(
-      `/api/videolab/projects/${projectId}/undo`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/undo`,
       { method: "POST" },
-      () => ({ project: mockProject! })
+      () => ({ project: ensureMockProject({ project_id: projectId }) })
     ),
 
   redoProject: (projectId: string) =>
     tryFetchJson<{ project: TimelineProject }>(
-      `/api/videolab/projects/${projectId}/redo`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/redo`,
       { method: "POST" },
-      () => ({ project: mockProject! })
+      () => ({ project: ensureMockProject({ project_id: projectId }) })
     ),
 
   videoToPlanning: (body: Record<string, unknown>) =>
@@ -828,7 +919,7 @@ export const videolabApi = {
 
   applyTemplate: (templateId: string) =>
     tryFetchJson<{ template: string; planning_table: VisualPlanningTable; preflight: PreflightReport }>(
-      `/api/videolab/templates/${templateId}/apply`,
+      `/api/videolab/templates/${encodeURIComponent(templateId)}/apply`,
       { method: "POST" },
       () => {
         throw new Error("模板套用需连接后端");
@@ -853,7 +944,7 @@ export const videolabApi = {
 
   exportSticker: (stickerId: string) =>
     tryFetchJson<{ path: string; url: string }>(
-      `/api/videolab/assets/stickers/${stickerId}/export`,
+      `/api/videolab/assets/stickers/${encodeURIComponent(stickerId)}/export`,
       { method: "POST" },
       () => ({ path: `${stickerId}.svg`, url: "" })
     ),
@@ -870,7 +961,20 @@ export const videolabApi = {
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) },
       () => {
         const cur = readLocalSettings();
-        const next = { ...cur, ...patch };
+        const next: Record<string, unknown> = { ...cur };
+        if (Array.isArray(patch.clear_fields)) {
+          for (const field of patch.clear_fields) {
+            if (typeof field === "string") next[field] = "";
+          }
+        }
+        for (const [k, v] of Object.entries(patch)) {
+          if (k === "clear_fields") continue;
+          if (k.startsWith("clear_") && v === true) {
+            next[k.slice("clear_".length)] = "";
+            continue;
+          }
+          next[k] = v;
+        }
         try {
           window.localStorage.setItem("videolab_settings_v1", JSON.stringify(next));
         } catch {
@@ -880,12 +984,14 @@ export const videolabApi = {
       }
     ),
 
-  testSettings: () =>
+  testSettings: (overrides?: Record<string, unknown>) =>
     tryFetchJson<{ results: Record<string, { ok: boolean; message: string }> }>(
       "/api/videolab/settings/test",
-      { method: "POST" },
+      overrides
+        ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(overrides) }
+        : { method: "POST" },
       () => {
-        const cur = readLocalSettings();
+        const cur = { ...readLocalSettings(), ...(overrides || {}) };
         return {
           results: {
             pexels: {
@@ -1389,14 +1495,14 @@ export const videolabApi = {
       speaker_has_alpha: boolean;
       synced_clips: { v1: number; v2: number; v3: number; v4: number };
     }>(
-      `/api/videolab/projects/${projectId}/sync-planning`,
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/sync-planning`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ existing_table: existing_table || null }),
       },
       () => {
-        const proj = mockProject!;
+        const proj = ensureMockProject({ project_id: projectId });
         const v2 = proj.tracks.find((t) => t.id === "V2")?.clips || [];
         const v4 = proj.tracks.find((t) => t.id === "V4")?.clips || [];
         const rows = v2.map((mc, idx) => ({
@@ -1445,7 +1551,7 @@ export const videolabApi = {
 
   cancelAvatarJob: (draftId: string) =>
     tryFetchJson<{ draft_id: string; job_id: string; cancel_requested: boolean; draft: ScriptDraft }>(
-      `/api/videolab/script/${draftId}/avatar-cancel`,
+      `/api/videolab/script/${encodeURIComponent(draftId)}/avatar-cancel`,
       { method: "POST" },
       () => {
         const cur = offlineDraftStore.get(draftId);
@@ -1548,24 +1654,19 @@ export const videolabApi = {
     return `/api/videolab/media/stream?path=${encodeURIComponent(trimmed)}`;
   },
 
-  deleteBgmTrack: async (bgmId: string) => {
-    const res = await fetch(`/api/videolab/bgm/${encodeURIComponent(bgmId)}`, { method: "DELETE" });
-    if (!res.ok) {
-      const txt = await res.text().catch(() => res.statusText);
-      throw new Error(txt || `HTTP ${res.status}`);
-    }
-    return (await res.json()) as { deleted: boolean; id: string; name: string };
-  },
+  deleteBgmTrack: (bgmId: string) =>
+    tryFetchJson<{ deleted: boolean; id: string; name: string }>(
+      `/api/videolab/bgm/${encodeURIComponent(bgmId)}`,
+      { method: "DELETE" },
+      () => {
+        throw new Error("当前为离线预览模式，删除永久 BGM 需连接本地后端运行");
+      }
+    ),
 
-  uploadBgmTrack: async (file: File) => {
+  uploadBgmTrack: (file: File) => {
     const fd = new FormData();
     fd.append("file", file);
-    const res = await fetch("/api/videolab/bgm/upload", { method: "POST", body: fd });
-    if (!res.ok) {
-      const txt = await res.text().catch(() => res.statusText);
-      throw new Error(txt || `HTTP ${res.status}`);
-    }
-    return (await res.json()) as {
+    return tryFetchJson<{
       id: string;
       name: string;
       path: string;
@@ -1573,11 +1674,13 @@ export const videolabApi = {
       duration_sec: number;
       size_kb: number;
       source: string;
-    };
+    }>("/api/videolab/bgm/upload", { method: "POST", body: fd }, () => {
+      throw new Error("当前为离线预览模式，上传商用 BGM 需连接本地后端运行");
+    });
   },
 
   getBackgroundJob: (jobId: string) =>
-    tryFetchJson<BackgroundJobInfo>(`/api/videolab/jobs/${jobId}`, undefined, () => ({
+    tryFetchJson<BackgroundJobInfo>(`/api/videolab/jobs/${encodeURIComponent(jobId)}`, undefined, () => ({
       job_id: jobId,
       kind: "offline",
       target_id: "",
@@ -1592,7 +1695,7 @@ export const videolabApi = {
     })),
 
   cancelBackgroundJob: (jobId: string) =>
-    tryFetchJson<BackgroundJobInfo>(`/api/videolab/jobs/${jobId}/cancel`, { method: "POST" }, () => ({
+    tryFetchJson<BackgroundJobInfo>(`/api/videolab/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST" }, () => ({
       job_id: jobId,
       kind: "offline",
       target_id: "",
@@ -1642,12 +1745,12 @@ export const videolabApi = {
 
   bridgeDraftToNle: (draftId: string, style_preset: StylePresetId = "magazine_collage", aspect = "") =>
     tryFetchJson<{ project: TimelineProject; planning_table: VisualPlanningTable; draft: ScriptDraft; bridged_media?: BridgedMedia }>(
-      `/api/videolab/script/${draftId}/bridge-nle`,
+      `/api/videolab/script/${encodeURIComponent(draftId)}/bridge-nle`,
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ style_preset, aspect }) },
       () => {
         const cur = offlineDraftStore.get(draftId);
         if (!cur) throw new Error(`离线草稿不存在: ${draftId}`);
-        const proj = mockProject!;
+        const proj = ensureMockProject();
         const dur = Math.max(6, cur.audio_duration_sec || 12);
         const effAspect = aspect || cur.aspect || "9:16";
         const [pw, ph] = effAspect === "9:16" ? [1080, 1920] : [1920, 1080];

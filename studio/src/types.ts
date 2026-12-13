@@ -52,6 +52,8 @@ export interface SceneBlock {
   subtitle: string;
   badge: string;
   sfx: string;
+  backdrop_word?: string;
+  sticker_text?: string;
   data: Record<string, any>;
 }
 

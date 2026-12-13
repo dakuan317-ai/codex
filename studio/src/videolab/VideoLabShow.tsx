@@ -1,5 +1,5 @@
 import React from "react";
-import { AbsoluteFill, Audio, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, Audio, useCurrentFrame, useVideoConfig } from "remotion";
 import { BehindHeadTitle } from "../components/BehindHeadTitle";
 import { BilingualSubtitle } from "../components/BilingualSubtitle";
 import { BrollStage } from "../components/BrollStage";
@@ -12,6 +12,7 @@ import { PromptCard } from "../components/PromptCard";
 import { SpeakerCamera, SpeakerLayer } from "../components/SpeakerLayer";
 import { StatCounter } from "../components/StatCounter";
 import { TimelineCard } from "../components/TimelineCard";
+import { findActiveSceneIndex, normalizeSpeakerShape, resolveMediaSrc } from "../utils/media";
 import { ChapterImpact } from "./components/ChapterImpact";
 import { ChartReveal } from "./components/ChartReveal";
 import { ChatBubbleFlow } from "./components/ChatBubbleFlow";
@@ -37,6 +38,7 @@ const VideoLabStage: React.FC<{
   const { width, height, fps } = useVideoConfig();
   const isPortrait = height > width;
   const d = scene.data || {};
+  const stickerText = String(scene.sticker_text || d.sticker_text || "").trim();
 
   if (scene.type === "clean_talk") {
     return (
@@ -57,7 +59,7 @@ const VideoLabStage: React.FC<{
         title={scene.title}
         subtitle={scene.subtitle}
         cards={d.cards || []}
-        sticker={d.sticker}
+        sticker={stickerText || d.sticker}
         theme={props.theme}
         startFrame={startFrame}
       />
@@ -65,13 +67,16 @@ const VideoLabStage: React.FC<{
   }
 
   if (scene.type === "behind_head") {
+    const bigText =
+      String(d.backdrop_word || d.big_text || scene.backdrop_word || scene.trigger_word || scene.title || "").trim() ||
+      "KEY INSIGHT";
     return (
       <BehindHeadTitle
-        bigText={d.big_text || scene.trigger_word || scene.title}
+        bigText={bigText}
         kicker={d.kicker || scene.badge}
         theme={props.theme}
         startFrame={startFrame}
-        hasAlpha={props.speaker_has_alpha}
+        hasAlpha={Boolean(props.speaker_has_alpha)}
       />
     );
   }
@@ -92,7 +97,7 @@ const VideoLabStage: React.FC<{
     return (
       <HalftoneStickerOverlay
         stickerSrc={props.sticker_src}
-        label={d.sticker_label || scene.trigger_word || scene.title}
+        label={stickerText || d.sticker_label || scene.trigger_word || scene.title}
         callout={d.callout || scene.subtitle}
         anchor={d.anchor || "chest_right"}
         startFrame={startFrame}
@@ -116,6 +121,23 @@ const VideoLabStage: React.FC<{
     "typewriter_board",
   ]);
   const portraitSplitScale = isPortrait && isSplitLayout && TALL_PORTRAIT_CARDS.has(scene.type) ? 0.8 : 1;
+
+  // P0-6: In 16:9 non-split scenes with a visible floating/cutout speaker, dynamically offset card opposite speaker_x!
+  const realAlpha = Boolean(props.speaker_has_alpha);
+  const sceneLayout = scene.speaker_layout || "fullscreen";
+  const sceneShape = normalizeSpeakerShape(sceneLayout, scene.speaker_shape, realAlpha);
+  const isSpeakerBehindCard =
+    sceneLayout === "hidden" || (!realAlpha && sceneLayout === "fullscreen" && sceneShape === "full");
+  const effSpeakerX =
+    typeof scene.speaker_x === "number"
+      ? scene.speaker_x <= 1
+        ? scene.speaker_x * 100
+        : scene.speaker_x
+      : sceneLayout === "pip_bottom_left"
+        ? 15
+        : 50;
+  const landscapeLeft = isSpeakerBehindCard ? 96 : effSpeakerX < 50 ? 440 : 64;
+  const landscapeRight = isSpeakerBehindCard ? 96 : effSpeakerX < 50 ? 64 : 440;
 
   const stageStyle: React.CSSProperties = isPortrait
     ? isSplitLayout
@@ -158,8 +180,8 @@ const VideoLabStage: React.FC<{
           position: "absolute",
           top: 105,
           bottom: 165,
-          left: scene.speaker_layout === "hidden" ? 80 : 410,
-          right: 72,
+          left: landscapeLeft,
+          right: landscapeRight,
           overflow: "hidden",
           display: "flex",
           alignItems: "center",
@@ -185,7 +207,7 @@ const VideoLabStage: React.FC<{
         <MagazineCollage
           headline={d.headline || scene.title}
           body={d.body || scene.subtitle}
-          stamp={d.stamp || scene.trigger_word}
+          stamp={stickerText || d.stamp || scene.trigger_word}
           issueLabel={d.issue_label}
           badgeLabel={d.badge_label}
           paperTilt={d.paper_tilt ?? -2.2}
@@ -238,6 +260,7 @@ const VideoLabStage: React.FC<{
           title={scene.title}
           tracks={d.tracks || []}
           callout={d.callout}
+          durationSec={Math.max(1, Number(d.duration_sec) || scene.end - scene.start)}
           theme={props.theme}
           startFrame={startFrame}
         />
@@ -379,6 +402,7 @@ const VideoLabStage: React.FC<{
       <div
         style={{
           width: `${Math.round(100 / portraitSplitScale)}%`,
+          flexShrink: 0,
           display: "flex",
           alignItems: "center",
           justifyContent: "center",
@@ -408,18 +432,15 @@ const VideoLabStage: React.FC<{
 const sceneToCamera = (sc: VideoLabScene | null, hasAlpha: boolean): SpeakerCamera | null => {
   if (!sc) return null;
   const layout = sc.speaker_layout || "fullscreen";
-  const shape =
-    sc.speaker_shape ||
-    (hasAlpha && layout !== "split"
-      ? "cutout"
-      : layout === "fullscreen"
-        ? "full"
-        : layout === "pip_bottom_left" || layout === "pip_bottom_center"
-          ? "rounded"
-          : "full");
+  const shape = normalizeSpeakerShape(layout, sc.speaker_shape, Boolean(hasAlpha));
   return {
     x: typeof sc.speaker_x === "number" ? sc.speaker_x : layout === "pip_bottom_left" ? 24 : 50,
-    y: typeof sc.speaker_y === "number" ? sc.speaker_y : layout === "pip_bottom_left" || layout === "pip_bottom_center" ? 75 : 50,
+    y:
+      typeof sc.speaker_y === "number"
+        ? sc.speaker_y
+        : layout === "pip_bottom_left" || layout === "pip_bottom_center"
+          ? 75
+          : 50,
     scale: typeof sc.speaker_scale === "number" ? sc.speaker_scale : layout === "fullscreen" ? 1.0 : 0.38,
     shape,
     layout,
@@ -431,24 +452,31 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
   const { fps } = useVideoConfig();
   const t = frame / fps;
 
-  const activeIdx = props.scenes.findIndex((s) => t >= s.start && t < s.end);
-  const resolvedIdx = activeIdx >= 0 ? activeIdx : Math.max(0, props.scenes.length - 1);
-  const activeScene = props.scenes[resolvedIdx];
+  // P0-9: Never jump to scenes[length - 1] (outro_cta) at frame 0 or in 1-frame gaps.
+  const resolvedIdx = findActiveSceneIndex(props.scenes, t);
+  const activeScene = resolvedIdx >= 0 ? props.scenes[resolvedIdx] : undefined;
   const prevScene = resolvedIdx > 0 ? props.scenes[resolvedIdx - 1] : null;
 
   const activeStartFrame = activeScene ? Math.round(activeScene.start * fps) : 0;
   const prevStartFrame = prevScene ? Math.round(prevScene.start * fps) : 0;
   const localSceneFrames = Math.max(0, frame - activeStartFrame);
 
+  const realAlpha = Boolean(props.speaker_has_alpha);
   const isFullChapter = activeScene?.type === "chapter_impact";
   const isCleanTalk = activeScene?.type === "clean_talk";
+  // P1-23: Foreground overlays (CleanTalkOverlay / HalftoneStickerOverlay) MUST always sit ABOVE the speaker.
+  const isForegroundOverlayScene =
+    activeScene?.type === "clean_talk" || activeScene?.type === "halftone_sticker";
+
   const resolvedLayout = activeScene?.speaker_layout || "fullscreen";
-  const resolvedShape = activeScene?.speaker_shape || (props.speaker_has_alpha && resolvedLayout !== "split" ? "cutout" : resolvedLayout === "fullscreen" ? "full" : "rounded");
-  const isCutoutForeground = Boolean(props.speaker_has_alpha || resolvedShape === "cutout") && resolvedLayout !== "hidden";
-  const isFullscreenOpaqueSpeaker = !isCutoutForeground && resolvedLayout === "fullscreen" && resolvedShape === "full";
+  const resolvedShape = normalizeSpeakerShape(resolvedLayout, activeScene?.speaker_shape, realAlpha);
+  // P0-4: Strictly require realAlpha === true AND cutout shape for Layer 4 foreground cutout!
+  const isCutoutForeground = realAlpha && resolvedShape === "cutout" && resolvedLayout !== "hidden";
+  const isFullscreenOpaqueSpeaker =
+    !isCutoutForeground && resolvedLayout === "fullscreen" && resolvedShape === "full";
   const punchInBeat = Boolean(activeScene?.data?.punch_in || activeScene?.data?.seam_cover);
 
-  const prevCamera = sceneToCamera(prevScene, props.speaker_has_alpha);
+  const prevCamera = sceneToCamera(prevScene, realAlpha);
 
   // Clean 6-frame cross-overlap transition (skipped on clean_talk hard cuts for crisp editorial rhythm)
   const overlapFrames = 6;
@@ -458,8 +486,10 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
     transKind !== "cut" &&
     !isFullChapter &&
     !isCleanTalk &&
+    !isForegroundOverlayScene &&
     prevScene?.type !== "chapter_impact" &&
     prevScene?.type !== "clean_talk" &&
+    prevScene?.type !== "halftone_sticker" &&
     localSceneFrames >= 0 &&
     localSceneFrames < overlapFrames;
   const prevOutProgress = showCrossOverlap ? localSceneFrames / overlapFrames : 1;
@@ -491,27 +521,40 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
   const shakeX = inBeatShake ? (beatDelta % 2 === 0 ? 1 : -1) * 2.2 * shakeDecay : 0;
   const shakeY = inBeatShake ? (beatDelta % 2 === 0 ? -1.2 : 1.2) * shakeDecay : 0;
 
-  const speakerNode = !isFullChapter && resolvedLayout !== "hidden" ? (
-    <SpeakerLayer
-      src={props.speaker_src}
-      layout={resolvedLayout}
-      hasAlpha={props.speaker_has_alpha}
-      theme={props.theme}
-      sceneStartFrame={activeStartFrame}
-      punchIn={punchInBeat}
-      triggerTime={activeScene?.trigger_time}
-      speakerX={activeScene?.speaker_x}
-      speakerY={activeScene?.speaker_y}
-      speakerScale={activeScene?.speaker_scale}
-      speakerShape={resolvedShape}
-      speakerOutline={Boolean(activeScene?.speaker_outline)}
-      prevCamera={prevCamera}
-    />
-  ) : null;
+  // P1-25: Render PlanningRow.sticker_text cleanly when forwarded on scenes that don't consume it internally
+  const extraStickerText =
+    activeScene &&
+    activeScene.type !== "halftone_sticker" &&
+    activeScene.type !== "magazine_collage" &&
+    activeScene.type !== "opener_wall" &&
+    !isFullChapter
+      ? String(activeScene.sticker_text || activeScene.data?.sticker_text || "").trim()
+      : "";
+
+  const audioUrl = resolveMediaSrc(props.audio_src);
+
+  const speakerNode =
+    !isFullChapter && resolvedLayout !== "hidden" ? (
+      <SpeakerLayer
+        src={props.speaker_src}
+        layout={resolvedLayout}
+        hasAlpha={realAlpha}
+        theme={props.theme}
+        sceneStartFrame={activeStartFrame}
+        punchIn={punchInBeat}
+        triggerTime={activeScene?.trigger_time}
+        speakerX={activeScene?.speaker_x}
+        speakerY={activeScene?.speaker_y}
+        speakerScale={activeScene?.speaker_scale}
+        speakerShape={resolvedShape}
+        speakerOutline={Boolean(activeScene?.speaker_outline)}
+        prevCamera={prevCamera}
+      />
+    ) : null;
 
   return (
     <AbsoluteFill style={{ backgroundColor: props.theme.bg_primary }}>
-      {props.audio_src && <Audio src={staticFile(props.audio_src)} />}
+      {audioUrl && <Audio src={audioUrl} />}
 
       <AbsoluteFill
         style={{
@@ -521,7 +564,7 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
         {/* Layer 1: Adaptive Style Backdrop */}
         <ShaderBackdrop theme={props.theme} />
 
-        {/* Layer 2: Opaque Fullscreen Speaker sits BEHIND clean_talk / halftone / behind_head overlays */}
+        {/* Layer 2: Opaque Fullscreen Speaker sits BEHIND clean_talk / halftone / behind_head / motion cards */}
         {isFullscreenOpaqueSpeaker && speakerNode}
 
         {/* Layer 3a: Outgoing previous scene during 6-frame cross-overlap window */}
@@ -537,13 +580,26 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
           </AbsoluteFill>
         )}
 
-        {/* Layer 3b: Active Scene Stage (motion cards, typewriter board, B-roll, behind-head typography, clean_talk keyword) */}
-        {activeScene && (
+        {/* Layer 3b: Active Scene Stage (motion cards, typewriter board, B-roll, behind-head typography) */}
+        {activeScene && !isForegroundOverlayScene && (
           <VideoLabStage scene={activeScene} startFrame={activeStartFrame} props={props} />
         )}
 
-        {/* Layer 4: Floating Presenter (rounded / circle / split) OR Global Transparent Cutout Portrait IN FRONT OF ANY STAGE */}
+        {/* Layer 4: Floating Presenter (rounded / circle / split) OR True-Alpha Cutout Portrait IN FRONT OF Layer 3b */}
         {!isFullscreenOpaqueSpeaker && speakerNode}
+
+        {/* Layer 4a: Foreground Overlays (CleanTalkOverlay, HalftoneStickerOverlay, forwarded sticker_text) ALWAYS ABOVE Speaker */}
+        {activeScene && isForegroundOverlayScene && (
+          <VideoLabStage scene={activeScene} startFrame={activeStartFrame} props={props} />
+        )}
+        {extraStickerText && (
+          <HalftoneStickerOverlay
+            label={extraStickerText}
+            anchor="chest_right"
+            startFrame={activeStartFrame}
+            theme={props.theme}
+          />
+        )}
 
         {/* Layer 4b: Subtle organic exposure ease on major visual beats */}
         {exposureOpacity > 0.004 && (
@@ -560,8 +616,8 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
         {/* Layer 5: HUD & Chapter Progress */}
         {!isFullChapter && <CutDeskHud theme={props.theme} chapters={props.chapters} />}
 
-        {/* Layer 6: Short Phrase-Chunked Subtitles (Safe-Zone Aware) */}
-        {!isFullChapter && <BilingualSubtitle subtitles={props.subtitles} theme={props.theme} />}
+        {/* Layer 6: Short Phrase-Chunked Subtitles (Always active when speech cues exist, even during chapter_impact) */}
+        <BilingualSubtitle subtitles={props.subtitles} theme={props.theme} />
       </AbsoluteFill>
     </AbsoluteFill>
   );

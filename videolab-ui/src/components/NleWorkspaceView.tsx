@@ -53,6 +53,7 @@ interface Props {
   isActive?: boolean;
   project: TimelineProject | null;
   onProjectChange: (p: TimelineProject) => void;
+  onCanvasSizeChange?: (width: number, height: number) => void;
   recipes: ShotcraftRecipe[];
   presets: StylePreset[];
   assets: AssetAmmunition | null;
@@ -92,6 +93,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
   isActive = true,
   project,
   onProjectChange,
+  onCanvasSizeChange,
   recipes,
   presets,
   assets,
@@ -313,34 +315,70 @@ export const NleWorkspaceView: React.FC<Props> = ({
     })();
   };
 
-  // Transport playback clock (30fps smooth advance)
+  const playheadFloatRef = useRef<number>(playheadSec);
+  const compareVideoRef = useRef<HTMLVideoElement | null>(null);
+
   useEffect(() => {
-    if (!isPlaying) return;
+    playheadFloatRef.current = playheadSec;
+  }, [playheadSec]);
+
+  useEffect(() => {
+    return () => {
+      if (localVideoUrl && localVideoUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(localVideoUrl);
+      }
+    };
+  }, [localVideoUrl]);
+
+  // Pause compare video & stop audition audio immediately when leaving NLE tab
+  useEffect(() => {
+    if (!isActive) {
+      setIsPlaying(false);
+      stopSynthBgm();
+      setPlayingBgmId(null);
+      try {
+        compareVideoRef.current?.pause();
+        audioRef.current?.pause();
+      } catch {
+        // ignore
+      }
+    }
+  }, [isActive]);
+
+  // Transport playback clock (exact floating-point delta — zero 1.2x-1.44x rounding drift!)
+  useEffect(() => {
+    if (!isPlaying || !isActive) return;
     let rafId = 0;
     let lastTs = performance.now();
+    playheadFloatRef.current = playheadSec;
     const tick = (now: number) => {
-      const dt = Math.min(0.1, (now - lastTs) / 1000);
+      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
-      setPlayheadSec((prev) => {
-        const nxt = prev + dt;
-        return nxt >= totalSec ? 0 : Number(nxt.toFixed(2));
-      });
+      let nxt = playheadFloatRef.current + dt;
+      if (nxt >= totalSec) nxt = 0;
+      playheadFloatRef.current = nxt;
+      setPlayheadSec(nxt);
       rafId = requestAnimationFrame(tick);
     };
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, totalSec]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, isActive, totalSec]);
 
   const bridgedAudioRef = useRef<HTMLAudioElement | null>(null);
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
   const v2VideoRef = useRef<HTMLVideoElement | null>(null);
 
-  // Sync Inspector text editor draft whenever selected clip changes
+  // Sync Inspector text editor draft AND canvas coordinates whenever selected clip changes
   useEffect(() => {
     if (!selectedClip) {
       setClipTextDraft("");
       return;
     }
+    setCoordX(selectedClip.rect.x);
+    setCoordY(selectedClip.rect.y);
+    setCoordW(selectedClip.rect.width);
+    setCoordH(selectedClip.rect.height);
     const meta = (selectedClip.metadata || {}) as Record<string, unknown>;
     if (selectedClip.track_id === "V4" || selectedClip.track_id === "V3") {
       setClipTextDraft(String(meta.text || selectedClip.label || selectedClip.name || ""));
@@ -584,6 +622,12 @@ export const NleWorkspaceView: React.FC<Props> = ({
     mode: "move" | "resize-l" | "resize-r"
   ) => {
     if (!project || e.button !== 0) return;
+    const origTrack = project.tracks.find((t) => t.id === cl.track_id);
+    if (origTrack?.locked) {
+      e.stopPropagation();
+      onToast(`🔒 轨道 ${origTrack.id} 已锁定，请先解锁后再拖拽或裁剪`);
+      return;
+    }
     e.stopPropagation();
     e.preventDefault();
     setSelectedClipId(cl.id);
@@ -599,7 +643,6 @@ export const NleWorkspaceView: React.FC<Props> = ({
     const origStart = cl.start_sec;
     const origEnd = cl.end_sec;
     const origDur = Math.max(0.2, origEnd - origStart);
-    const origTrack = project.tracks.find((t) => t.id === cl.track_id);
     const sameKindTracks = project.tracks.filter((t) => t.kind === origTrack?.kind);
     const otherSpans = allClips
       .filter((c) => c.id !== cl.id)
@@ -684,12 +727,17 @@ export const NleWorkspaceView: React.FC<Props> = ({
       cleanup();
       if (!didMove) return;
       const dur = Math.max(0.2, Number((latest.endSec - latest.startSec).toFixed(2)));
+      const patch: Record<string, unknown> = {
+        track_id: latest.trackId,
+        start_sec: latest.startSec,
+        duration_sec: dur,
+      };
+      if (mode === "resize-l") {
+        const deltaIn = latest.startSec - origStart;
+        patch.trim_in_sec = Math.max(0, Number(((cl.trim_in_sec || 0) + deltaIn).toFixed(3)));
+      }
       try {
-        const res = await videolabApi.updateClip(project.project_id, cl.id, {
-          track_id: latest.trackId,
-          start_sec: latest.startSec,
-          duration_sec: dur,
-        });
+        const res = await videolabApi.updateClip(project.project_id, cl.id, patch);
         onProjectChange(res.project);
         onToast(
           `已调整 [${latest.trackId}] ${cl.name} → ${latest.startSec.toFixed(2)}s–${latest.endSec.toFixed(2)}s${lastSnapReason ? `（🧲 ${lastSnapReason}）` : ""}`
@@ -709,7 +757,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
     e.stopPropagation();
     e.preventDefault();
     const box = monitorBoxRef.current?.getBoundingClientRect();
-    if (!box) return;
+    if (!box || box.width <= 1 || box.height <= 1) return;
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = coordX;
@@ -737,9 +785,19 @@ export const NleWorkspaceView: React.FC<Props> = ({
       }
     };
 
-    const onUp = async () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("blur", onCancel);
+    };
+
+    const onCancel = () => {
+      cleanup();
+    };
+
+    const onUp = async () => {
+      cleanup();
       if (project && selectedClip) {
         try {
           const res = await videolabApi.updateClip(project.project_id, selectedClip.id, {
@@ -749,8 +807,8 @@ export const NleWorkspaceView: React.FC<Props> = ({
             height: curH,
           });
           onProjectChange(res.project);
-        } catch {
-          // ignore
+        } catch (err) {
+          onToast(`保存画布坐标失败：${String(err)}`);
         }
       }
       onToast(`画布坐标已更新：(${curX.toFixed(2)}, ${curY.toFixed(2)}) · ${Math.round(curW * 100)}%`);
@@ -758,15 +816,17 @@ export const NleWorkspaceView: React.FC<Props> = ({
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("blur", onCancel);
   };
 
   const ensureProject = async (): Promise<TimelineProject> => {
     if (project) return project;
     const p = await videolabApi.createProject({
-      name: "VideoLab 多轨工程",
-      width: 1920,
-      height: 1080,
-      fps: 30,
+      name: table.title || "VideoLab 多轨工程",
+      width: table.width || 1920,
+      height: table.height || 1080,
+      fps: table.fps || 30,
       style_preset: stylePreset,
       low_memory_2d_mode: true,
     });
@@ -775,18 +835,56 @@ export const NleWorkspaceView: React.FC<Props> = ({
   };
 
   const playAudition = (url: string, label: string, kind: "sfx" | "bgm", id: string) => {
+    // Stop any existing HTML audio audition cleanly before toggling
+    try {
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.currentTime = 0;
+      }
+    } catch {
+      // ignore
+    }
+
     if (kind === "sfx") {
-      playSynthSfx(id);
+      if (url && !url.startsWith("mock://")) {
+        setAuditionUrl(url);
+        window.setTimeout(() => {
+          audioRef.current?.play().catch(() => {
+            playSynthSfx(id);
+          });
+        }, 40);
+      } else {
+        playSynthSfx(id);
+      }
       onToast(`🔊 正在试听音效：${label}`);
+      return;
+    }
+
+    // BGM toggle: if clicking the currently playing BGM, stop cleanly without restarting!
+    if (playingBgmId === id) {
+      stopSynthBgm();
+      setPlayingBgmId(null);
+      setAuditionUrl("");
+      onToast("⏹ 已停止 BGM 试听");
+      return;
+    }
+
+    stopSynthBgm();
+    if (url && !url.startsWith("mock://")) {
+      setPlayingBgmId(id);
+      setAuditionUrl(url);
+      window.setTimeout(() => {
+        audioRef.current?.play().catch(() => {
+          const started = toggleSynthBgm(id);
+          setPlayingBgmId(started ? id : null);
+        });
+      }, 40);
+      onToast(`🎵 正在试听 BGM：${label}`);
     } else {
       const started = toggleSynthBgm(id);
       setPlayingBgmId(started ? id : null);
-      onToast(started ? `🎵 正在试听 BGM：${label}` : `⏹ 已停止 BGM 试听`);
+      onToast(started ? `🎵 正在试听 BGM：${label}` : "⏹ 已停止 BGM 试听");
     }
-    setAuditionUrl(url);
-    window.setTimeout(() => {
-      void audioRef.current?.play().catch(() => {});
-    }, 60);
   };
 
   const handleInsertAudioClip = async (trackId: "A2" | "A3", id: string, label: string, dur: number) => {
@@ -988,42 +1086,96 @@ export const NleWorkspaceView: React.FC<Props> = ({
 
   const handleUndo = async () => {
     if (!project) return;
-    const res = await videolabApi.undoProject(project.project_id);
-    onProjectChange(res.project);
-    onToast("已撤销上一步时间轴操作");
+    try {
+      const res = await videolabApi.undoProject(project.project_id);
+      onProjectChange(res.project);
+      onToast("已撤销上一步时间轴操作");
+    } catch (e) {
+      onToast(`撤销失败：${String(e)}`);
+    }
   };
 
   const handleRedo = async () => {
     if (!project) return;
-    const res = await videolabApi.redoProject(project.project_id);
-    onProjectChange(res.project);
-    onToast("已重做时间轴操作");
+    try {
+      const res = await videolabApi.redoProject(project.project_id);
+      onProjectChange(res.project);
+      onToast("已重做时间轴操作");
+    } catch (e) {
+      onToast(`重做失败：${String(e)}`);
+    }
   };
 
-  // CapCut / Premiere NLE Keyboard Shortcuts (disabled when focused in text fields)
+  const handleToggleCanvasOrientation = async (target: "16:9" | "9:16") => {
+    const nextW = target === "9:16" ? 1080 : 1920;
+    const nextH = target === "9:16" ? 1920 : 1080;
+    onCanvasSizeChange?.(nextW, nextH);
+    if (!project) {
+      onToast(`已切换监视器画幅为 ${target} (${nextW}×${nextH})`);
+      return;
+    }
+    setBusy("canvas_size");
+    try {
+      const res = await videolabApi.updateProjectSettings(project.project_id, {
+        width: nextW,
+        height: nextH,
+      });
+      const updated = (res && "project" in res && res.project ? res.project : (res as unknown as TimelineProject));
+      onProjectChange(updated);
+      onToast(`✅ 监视器与多轨工程已切换为 ${target} (${nextW}×${nextH})，预览/同步编排表/导出均已对齐`);
+    } catch (e) {
+      onToast(`切换横竖屏失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const shortcutCtxRef = useRef({
+    selectedClip,
+    totalSec,
+    handleUndo,
+    handleRedo,
+    handleSplitAtPlayhead,
+    handleDeleteSelected,
+    onToast,
+  });
+  shortcutCtxRef.current = {
+    selectedClip,
+    totalSec,
+    handleUndo,
+    handleRedo,
+    handleSplitAtPlayhead,
+    handleDeleteSelected,
+    onToast,
+  };
+
+  // CapCut / Premiere NLE Keyboard Shortcuts — strictly active ONLY when NLE tab is visible & no modal/input focused!
   useEffect(() => {
+    if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName || "";
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target as HTMLElement | null)?.isContentEditable) {
+      const el = e.target as HTMLElement | null;
+      const tag = el?.tagName || "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) {
         return;
       }
+      const ctx = shortcutCtxRef.current;
       const mod = e.metaKey || e.ctrlKey;
       if (e.code === "Space") {
         e.preventDefault();
         setIsPlaying((p) => !p);
       } else if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
         e.preventDefault();
-        void handleUndo();
+        void ctx.handleUndo();
       } else if ((mod && e.key.toLowerCase() === "z" && e.shiftKey) || (mod && e.key.toLowerCase() === "y")) {
         e.preventDefault();
-        void handleRedo();
+        void ctx.handleRedo();
       } else if (!mod && (e.key.toLowerCase() === "b" || e.key.toLowerCase() === "s")) {
         e.preventDefault();
-        void handleSplitAtPlayhead();
+        void ctx.handleSplitAtPlayhead();
       } else if (e.key === "Delete" || e.key === "Backspace") {
-        if (selectedClip) {
+        if (ctx.selectedClip) {
           e.preventDefault();
-          void handleDeleteSelected(e.shiftKey);
+          void ctx.handleDeleteSelected(e.shiftKey);
         }
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
@@ -1032,12 +1184,12 @@ export const NleWorkspaceView: React.FC<Props> = ({
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         const step = e.shiftKey ? 1.0 : 0.1;
-        setPlayheadSec((p) => Number(Math.min(totalSec, p + step).toFixed(2)));
+        setPlayheadSec((p) => Number(Math.min(ctx.totalSec, p + step).toFixed(2)));
       } else if (!mod && e.key.toLowerCase() === "m") {
         e.preventDefault();
         setMagnetSnap((m) => {
           const nxt = !m;
-          onToast(nxt ? "🧲 磁吸对齐已开启" : "磁吸对齐已关闭");
+          ctx.onToast(nxt ? "🧲 磁吸对齐已开启" : "磁吸对齐已关闭");
           return nxt;
         });
       } else if (!mod && (e.key === "=" || e.key === "+")) {
@@ -1050,7 +1202,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [isActive]);
 
   const handleSplitCompareExport = async () => {
     setBusy("compare");
@@ -1154,10 +1306,14 @@ export const NleWorkspaceView: React.FC<Props> = ({
 
   const handlePreflightProject = async () => {
     if (!project) return;
-    const res = await videolabApi.preflightProject(project.project_id, true);
-    onProjectChange(res.project);
-    onPreflightChange(res.preflight);
-    onToast(`多轨避坑体检完成：${res.preflight.score}/100，已修复 ${res.preflight.fixed_count} 项`);
+    try {
+      const res = await videolabApi.preflightProject(project.project_id, true);
+      onProjectChange(res.project);
+      onPreflightChange(res.preflight);
+      onToast(`多轨避坑体检完成：${res.preflight.score}/100，已修复 ${res.preflight.fixed_count} 项`);
+    } catch (e) {
+      onToast(`多轨体检失败：${String(e)}`);
+    }
   };
 
   return (
@@ -1500,9 +1656,39 @@ export const NleWorkspaceView: React.FC<Props> = ({
             <div className="flex items-center gap-2 text-xs text-fg-2 min-w-0">
               <Layers className="h-3.5 w-3.5 text-accent shrink-0" />
               <span className="truncate">
-                监视器 ({project?.width || 1920}×{project?.height || 1080})
+                监视器 ({project?.width || table.width || 1920}×{project?.height || table.height || 1080})
                 {localVideoName ? ` · 本机试看: ${localVideoName}` : ""}
               </span>
+              {/* 16:9 <-> 9:16 Instant Canvas Orientation Toggle */}
+              <div
+                className="inline-flex items-center rounded border border-border bg-bg-2 p-0.5 shrink-0"
+                title="一键切换监视器与工程画幅（横屏 16:9 / 竖屏 9:16），同步更新编排表与导出尺寸"
+              >
+                <button
+                  type="button"
+                  disabled={busy === "canvas_size"}
+                  onClick={() => void handleToggleCanvasOrientation("16:9")}
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-mono transition-colors ${
+                    !isPortraitCanvas
+                      ? "bg-accent text-accent-fg font-bold"
+                      : "text-fg-3 hover:text-fg"
+                  }`}
+                >
+                  16:9 横
+                </button>
+                <button
+                  type="button"
+                  disabled={busy === "canvas_size"}
+                  onClick={() => void handleToggleCanvasOrientation("9:16")}
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-mono transition-colors ${
+                    isPortraitCanvas
+                      ? "bg-accent text-accent-fg font-bold"
+                      : "text-fg-3 hover:text-fg"
+                  }`}
+                >
+                  9:16 竖
+                </button>
+              </div>
             </div>
             <div className="flex items-center gap-2 text-[11px] text-fg-3 shrink-0">
               <input
@@ -1512,6 +1698,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
+                  e.target.value = "";
                   if (!f) return;
                   if (localVideoUrl) URL.revokeObjectURL(localVideoUrl);
                   const objUrl = URL.createObjectURL(f);
@@ -1547,15 +1734,35 @@ export const NleWorkspaceView: React.FC<Props> = ({
 
           <div className="flex-1 min-h-0 flex items-center justify-center p-4 overflow-hidden">
             {compareUrl ? (
-              <div className="relative w-full max-w-[780px] aspect-video rounded-md overflow-hidden border border-border bg-black shadow-lg">
-                <video src={compareUrl} controls autoPlay loop className="w-full h-full object-contain" />
-                <a
-                  href={compareUrl}
-                  download
-                  className="absolute top-2 right-2 rounded bg-black/75 border border-white/20 px-2 py-1 text-[11px] text-white flex items-center gap-1"
-                >
-                  <Download className="h-3 w-3" /> 下载
-                </a>
+              <div
+                className={`relative rounded-md overflow-hidden border border-border bg-black shadow-lg ${
+                  isPortraitCanvas ? "h-full max-h-[420px] aspect-[9/16]" : "w-full max-w-[780px] aspect-video"
+                }`}
+              >
+                <video ref={compareVideoRef} src={compareUrl} controls autoPlay loop className="w-full h-full object-contain" />
+                <div className="absolute top-2 right-2 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      try {
+                        compareVideoRef.current?.pause();
+                      } catch {
+                        // ignore
+                      }
+                      setCompareUrl("");
+                    }}
+                    className="rounded bg-rose-600/90 hover:bg-rose-500 border border-white/25 px-2.5 py-1 text-[11px] font-semibold text-white shadow"
+                  >
+                    ✕ 返回多轨监视器
+                  </button>
+                  <a
+                    href={compareUrl}
+                    download
+                    className="rounded bg-black/75 border border-white/20 px-2 py-1 text-[11px] text-white flex items-center gap-1"
+                  >
+                    <Download className="h-3 w-3" /> 下载
+                  </a>
+                </div>
               </div>
             ) : (
               <div

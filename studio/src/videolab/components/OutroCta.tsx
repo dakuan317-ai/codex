@@ -65,24 +65,29 @@ export const OutroCta: React.FC<{
       >
         {ctaMain}
       </div>
-      <div style={{ marginTop: 28, display: "flex", justifyContent: "center", flexWrap: "wrap", gap: 12 }}>
-        {tags.map((tg, i) => (
-          <span
-            key={i}
-            style={{
-              fontFamily: MONO_STACK,
-              fontSize: 18,
-              color: "#E2E8F0",
-              background: "rgba(255,255,255,0.08)",
-              border: "1px solid rgba(255,255,255,0.18)",
-              borderRadius: 999,
-              padding: "6px 18px",
-            }}
-          >
-            #{tg}
-          </span>
-        ))}
-      </div>
+      {tags && tags.filter((tg) => String(tg || "").trim()).length > 0 && (
+        <div style={{ marginTop: 28, display: "flex", justifyContent: "center", flexWrap: "wrap", gap: 12 }}>
+          {tags
+            .map((tg) => String(tg || "").trim().replace(/^#+/, ""))
+            .filter(Boolean)
+            .map((tg, i) => (
+              <span
+                key={i}
+                style={{
+                  fontFamily: MONO_STACK,
+                  fontSize: 18,
+                  color: "#E2E8F0",
+                  background: "rgba(255,255,255,0.08)",
+                  border: "1px solid rgba(255,255,255,0.18)",
+                  borderRadius: 999,
+                  padding: "6px 18px",
+                }}
+              >
+                #{tg}
+              </span>
+            ))}
+        </div>
+      )}
     </div>
   );
 };

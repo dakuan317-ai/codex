@@ -18,8 +18,10 @@ export const DEFAULT_THEME: ThemeSpec = {
 export const FONT_STACK =
   '"Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif';
 
+export const SANS_STACK = FONT_STACK;
+
 export const SERIF_STACK =
-  '"Noto Serif CJK SC", "Songti SC", "STSong", Georgia, serif';
+  '"Noto Serif CJK SC", "Songti SC", "STSong", "SimSun", "NSimSun", "Microsoft YaHei", Georgia, serif';
 
 export const MONO_STACK =
   '"JetBrains Mono", "DejaVu Sans Mono", ui-monospace, SFMono-Regular, monospace';

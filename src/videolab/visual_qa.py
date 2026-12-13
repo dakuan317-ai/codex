@@ -93,23 +93,35 @@ def _analyze_frame_image(
     mean_luma = float(np.mean(luma))
     luma_std = float(np.std(luma))
 
-    # Check outer 4% border bands for unintended black borders ("露黑边")
+    # Check each outer 4% border band independently for unintended letterbox/pillarbox black bars ("露黑边")
+    # Uniformity (low std) distinguishes real solid black bars from soft dark cinema vignettes.
     h, w = luma.shape
     bh = max(2, int(h * 0.04))
     bw = max(2, int(w * 0.04))
-    borders = np.concatenate(
-        [
-            luma[:bh, :].ravel(),
-            luma[-bh:, :].ravel(),
-            luma[:, :bw].ravel(),
-            luma[:, -bw:].ravel(),
-        ]
-    )
-    black_border_ratio = float(np.mean(borders < 6.0))
+    edge_bands = {
+        "上边": luma[:bh, :],
+        "下边": luma[-bh:, :],
+        "左边": luma[:, :bw],
+        "右边": luma[:, -bw:],
+    }
+    center_luma = float(np.mean(luma[bh : max(bh + 1, h - bh), bw : max(bw + 1, w - bw)]))
+    borders = np.concatenate([band.ravel() for band in edge_bands.values()])
+    overall_black_ratio = float(np.mean(borders < 6.0))
+
+    bar_edges: list[str] = []
+    max_bar_ratio = 0.0
+    for edge_name, band in edge_bands.items():
+        edge_black = float(np.mean(band < 6.0))
+        edge_std = float(np.std(band))
+        if edge_black > 0.92 and edge_std < 3.5 and center_luma > 35.0:
+            bar_edges.append(edge_name)
+            max_bar_ratio = max(max_bar_ratio, edge_black)
+
+    black_border_ratio = max_bar_ratio if bar_edges else overall_black_ratio
 
     issues: list[str] = []
     is_blank = luma_std < 4.5
-    has_black_borders = False
+    has_black_borders = bool(bar_edges)
 
     if is_blank:
         issues.append("检测到纯色/空白帧 (luma_std < 4.5)")
@@ -117,11 +129,8 @@ def _analyze_frame_image(
         issues.append(f"画面过暗/疑似黑屏 (mean_luma={mean_luma:.1f})")
     elif mean_luma > 246.0:
         issues.append(f"画面过曝 (mean_luma={mean_luma:.1f})")
-    # Only flag black borders when borders are starkly black while center content is bright
-    center_luma = float(np.mean(luma[bh:-bh, bw:-bw]))
-    if black_border_ratio > 0.85 and center_luma > 35.0:
-        has_black_borders = True
-        issues.append("检测到四周疑似露黑边 (black_border_ratio > 85%)")
+    if has_black_borders:
+        issues.append(f"检测到{'/'.join(bar_edges)}疑似露黑边 (black_border_ratio={black_border_ratio:.0%})")
 
     return KeyframeAudit(
         scene_id=scene_id,
@@ -136,6 +145,16 @@ def _analyze_frame_image(
         has_black_borders=has_black_borders,
         issues=issues,
     )
+
+
+def _safe_float(raw: str | None, default: float) -> float:
+    try:
+        val = float((raw or "").strip())
+        if val != val or val == float("inf") or val == float("-inf"):
+            return default
+        return val
+    except (TypeError, ValueError):
+        return default
 
 
 def audit_video_keyframes(
@@ -153,7 +172,7 @@ def audit_video_keyframes(
     out_dir = Path(out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Probe duration
+    # Probe duration (prefer video stream duration if shorter than AAC-padded container duration)
     res = subprocess.run(
         [
             "ffprobe",
@@ -169,17 +188,39 @@ def audit_video_keyframes(
         text=True,
         check=True,
     )
-    dur = max(0.5, float((res.stdout or "3.0").strip()))
+    fmt_dur = max(0.5, _safe_float(res.stdout, 3.0))
+    vres = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(vid),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    vid_dur = _safe_float(vres.stdout, fmt_dur)
+    sample_dur = min(fmt_dur, vid_dur) if vid_dur >= 0.2 else fmt_dur
+    dur = fmt_dur
 
     if not timestamps:
         # Default probes: 0.6s opener title check + evenly spaced scene checkpoints
-        pts = sorted({min(0.6, dur * 0.2), dur * 0.35, dur * 0.65, max(0.1, dur - 0.3)})
+        pts = sorted({min(0.6, sample_dur * 0.2), sample_dur * 0.35, sample_dur * 0.65, max(0.05, sample_dur - 0.3)})
         timestamps = [(f"kp_{i+1:02d}", f"关键点 {t:.2f}s", t) for i, t in enumerate(pts)]
 
+    max_sample_ts = max(0.05, sample_dur - 0.15)
     audits: list[KeyframeAudit] = []
     for idx, (sid, label, ts) in enumerate(timestamps):
-        safe_ts = max(0.0, min(dur - 0.04, float(ts)))
+        safe_ts = max(0.0, min(max_sample_ts, float(ts)))
         png = out_dir / f"qa_{idx+1:02d}_{sid}.png"
+        png.unlink(missing_ok=True)
         subprocess.run(
             [
                 "ffmpeg",
@@ -194,8 +235,45 @@ def audit_video_keyframes(
                 "1",
                 str(png),
             ],
-            check=True,
+            check=False,
         )
+        # Fallback if AAC-padded tail or keyframe seek produced no frame at safe_ts
+        if not png.exists():
+            retry_ts = max(0.0, min(safe_ts * 0.85, max(0.0, sample_dur - 0.35)))
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-ss",
+                    f"{retry_ts:.3f}",
+                    "-i",
+                    str(vid),
+                    "-frames:v",
+                    "1",
+                    str(png),
+                ],
+                check=False,
+            )
+            if png.exists():
+                safe_ts = retry_ts
+        if not png.exists():
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-i",
+                    str(vid),
+                    "-frames:v",
+                    "1",
+                    str(png),
+                ],
+                check=True,
+            )
+            safe_ts = 0.0
         audits.append(
             _analyze_frame_image(
                 png,
@@ -243,7 +321,27 @@ def audit_video_keyframes(
         report, _ = multimodal_review_visual_qa(report)
     except Exception:
         pass
+    # Keep failed_frames / passed consistent even if Vision AI appended issues
+    report.failed_frames = sum(1 for a in report.audits if a.issues)
+    if report.failed_frames > 0 or report.audio_issues:
+        report.passed = False
     return report
+
+
+def _sample_evenly(items: list[tuple[str, str, float]], max_count: int = 16) -> list[tuple[str, str, float]]:
+    if len(items) <= max_count:
+        return items
+    if max_count <= 1:
+        return [items[0]]
+    n = len(items)
+    picked: list[tuple[str, str, float]] = []
+    seen: set[int] = set()
+    for i in range(max_count):
+        idx = int(round(i * (n - 1) / (max_count - 1)))
+        if idx not in seen:
+            seen.add(idx)
+            picked.append(items[idx])
+    return picked
 
 
 def audit_storyboard_video(
@@ -251,20 +349,21 @@ def audit_storyboard_video(
     storyboard: VideoLabStoryboard,
     out_dir: str | Path,
 ) -> VisualQAReport:
-    """Audit a rendered VideoLabStoryboard MP4 at 0.6s opener + every scene's trigger_time & midpoint + audio integrity."""
+    """Audit a rendered VideoLabStoryboard MP4 at 0.6s opener + evenly sampled scene checkpoints across the entire video + audio integrity."""
     targets: list[tuple[str, str, float]] = [
-        ("opener_06", "0.6s 首屏大标题检查", min(0.6, storyboard.duration_sec * 0.5))
+        ("opener_06", "0.6s 首屏大标题检查", min(0.6, max(0.05, storyboard.duration_sec * 0.5)))
     ]
     for sc in storyboard.scenes:
         mid = (sc.start + sc.end) / 2.0
         targets.append((sc.id, f"{sc.type} 中点", mid))
         if sc.trigger_time > sc.start and sc.trigger_time < sc.end:
-            targets.append((f"{sc.id}_beat", f"卡点「{sc.trigger_word}」", sc.trigger_time + 0.08))
-    # Cap at 16 checkpoints for speed
+            targets.append((f"{sc.id}_beat", f"卡点「{sc.trigger_word}」", min(sc.end - 0.05, sc.trigger_time + 0.08)))
+    # Sample evenly across the ENTIRE video (cap at 16 checkpoints for speed without skipping the second half)
+    sampled = _sample_evenly(targets, max_count=16)
     return audit_video_keyframes(
         video_path,
         out_dir,
-        timestamps=targets[:16],
+        timestamps=sampled,
         fps=storyboard.fps,
         expected_duration_sec=storyboard.duration_sec,
         require_audio=True,

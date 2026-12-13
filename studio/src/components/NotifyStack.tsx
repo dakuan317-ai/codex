@@ -53,21 +53,25 @@ export const NotifyStack: React.FC<{
           >
             <div
               style={{
-                width: 54,
+                minWidth: 54,
                 height: 54,
+                padding: "0 14px",
+                flexShrink: 0,
                 borderRadius: 14,
                 backgroundColor: it.active ? theme.accent : "rgba(255,255,255,0.1)",
                 color: it.active ? "#090A0D" : theme.text_primary,
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "center",
-                fontSize: 24,
+                fontSize: String(it.badge || "").length > 2 ? 16 : 24,
                 fontWeight: 900,
+                letterSpacing: 0.5,
+                whiteSpace: "nowrap",
               }}
             >
               {it.badge}
             </div>
-            <div style={{ flex: 1 }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
               <div style={{ fontSize: isPortrait ? 28 : 26, fontWeight: 800, color: theme.text_primary }}>
                 {it.title}
               </div>
@@ -75,7 +79,7 @@ export const NotifyStack: React.FC<{
                 {it.desc}
               </div>
             </div>
-            <div style={{ fontSize: 15, color: theme.text_muted }}>现在</div>
+            <div style={{ fontSize: 15, color: theme.text_muted, flexShrink: 0 }}>现在</div>
           </div>
         );
       })}

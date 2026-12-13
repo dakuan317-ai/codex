@@ -322,7 +322,7 @@ def generate_planning_table(
             roll = "B-roll"
             comp = "outro_cta"
             layout = "custom"
-            spk_x, spk_y, spk_scale, spk_shape = (50.0, 74.0, 0.42, "circle") if is_portrait else (20.0, 54.0, 0.46, "circle")
+            spk_x, spk_y, spk_scale, spk_shape = (50.0, 64.0, 0.38, "circle") if is_portrait else (20.0, 54.0, 0.44, "circle")
             sfx = "chime"
             trans = "crossfade"
             recent_visuals.append(comp)
@@ -344,16 +344,16 @@ def generate_planning_table(
             cam_slot = idx % 3
             if is_portrait:
                 if cam_slot == 0:
-                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 77.0, 64.0, 0.36, "circle"
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 74.0, 64.0, 0.34, "circle"
                 elif cam_slot == 1:
-                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 24.0, 64.0, 0.38, "rounded"
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 26.0, 64.0, 0.36, "rounded"
                 else:
                     layout, spk_x, spk_y, spk_scale, spk_shape = "hidden", 50.0, 50.0, 1.0, "full"
             else:
                 if cam_slot == 0:
-                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 18.0, 68.0, 0.42, "rounded"
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 18.0, 68.0, 0.40, "rounded"
                 elif cam_slot == 1:
-                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 82.0, 68.0, 0.40, "circle"
+                    layout, spk_x, spk_y, spk_scale, spk_shape = "custom", 80.0, 68.0, 0.38, "circle"
                 else:
                     layout, spk_x, spk_y, spk_scale, spk_shape = "hidden", 50.0, 50.0, 1.0, "full"
 
@@ -821,10 +821,27 @@ def planning_table_to_storyboard(
         subtitle_style=table.subtitle_style,
     )
 
+    effective_alpha = bool(speaker_has_alpha or table.speaker_has_alpha)
+    _MEDIA_LAYOUT_KEYS = frozenset({
+        "media_src", "media_duration_sec", "display_style", "broll_query", "aspect",
+        "accent", "theme", "badge", "callout", "caption", "camera_motion", "zoom_target",
+        "overlay_mode", "words", "role", "synced_from_nle", "clip_id",
+        "bars", "items", "nodes", "messages", "steps", "left", "right",
+        "left_title", "right_title", "left_desc", "right_desc", "left_items", "right_items",
+        "metric_value", "metric_label", "unit", "before_lines", "after_lines",
+        "code_lines", "notifications", "tags", "cta_text", "sticker_text",
+    })
+
     scenes: list[VideoLabScene] = []
     for idx, row in enumerate(table.rows):
         s_t = snap_time_to_frame(row.start, table.fps)
         e_t = snap_time_to_frame(row.end, table.fps)
+        if idx == 0 and s_t > 0.0:
+            s_t = 0.0
+        elif idx > 0 and scenes:
+            prev_end = scenes[-1].end
+            if 0.0 < abs(s_t - prev_end) <= 0.25 or s_t < prev_end:
+                s_t = prev_end
         if e_t <= s_t:
             e_t = snap_time_to_frame(s_t + 1.0, table.fps)
         trig_t = max(s_t, min(e_t, snap_time_to_frame(row.trigger_time, table.fps)))
@@ -835,14 +852,33 @@ def planning_table_to_storyboard(
         eff_scale = row.speaker_scale
         eff_shape = row.speaker_shape
 
+        # Guard 0: Normalize PiP shape, default fullscreen coords, & degrade cutout whenever speaker has no real alpha channel
+        is_portrait_tbl = table.height > table.width
+        if eff_layout in ("pip_bottom_left", "pip_bottom_center"):
+            if eff_shape == "full":
+                eff_shape = "cutout" if effective_alpha else "rounded"
+            if abs(eff_x - 50.0) < 1e-3 and abs(eff_y - 50.0) < 1e-3 and eff_scale >= 0.85:
+                if is_portrait_tbl:
+                    eff_x = 50.0 if (eff_layout == "pip_bottom_center" or effective_alpha) else 24.0
+                    eff_y = 68.0
+                    eff_scale = 0.62 if effective_alpha else 0.34
+                else:
+                    eff_x = 15.0 if eff_layout == "pip_bottom_left" else 50.0
+                    eff_y = 76.0 if eff_layout == "pip_bottom_left" else 78.0
+                    eff_scale = 0.32
+        if not effective_alpha and eff_shape == "cutout":
+            eff_shape = "full" if eff_layout == "fullscreen" else "rounded"
+        if eff_layout in ("pip_bottom_left", "pip_bottom_center") and eff_shape in ("circle", "rounded"):
+            eff_scale = min(eff_scale, 0.46)
+
         # Guard 1: NEVER render an empty black "B-ROLL" placeholder box when no real media_src file exists!
         if eff_comp == "broll_stage":
             m_src = str((row.data or {}).get("media_src") or "").strip()
-            if not (m_src and Path(m_src).exists()):
+            if not (m_src and (Path(m_src).exists() or m_src.lower().startswith(("http://", "https://")))):
                 eff_comp = "clean_talk"
                 eff_layout = "fullscreen"
                 eff_x, eff_y, eff_scale = 50.0, 50.0, 1.06
-                eff_shape = "cutout" if speaker_has_alpha else "full"
+                eff_shape = "cutout" if effective_alpha else "full"
 
         # Ensure structured data is always populated (never falls back to generic boilerplate!)
         enriched_data = build_structured_scene_data(
@@ -852,25 +888,30 @@ def planning_table_to_storyboard(
             row.trigger_word,
             idx,
             topic_title=table.title,
-            role=str(row.data.get("role", "")),
+            role=str((row.data or {}).get("role", "")),
             visual_cue=row.visual_action,
-            words=row.data.get("words") if isinstance(row.data.get("words"), list) else None,
+            words=(row.data or {}).get("words") if isinstance((row.data or {}).get("words"), list) else None,
         )
-        merged_data = {**enriched_data, **(row.data or {})}
+        # Preserve whitelisted media/layout/structured keys without letting stale headline/lines overwrite edited row text
+        raw_row_data = dict(row.data or {})
+        merged_data = dict(enriched_data)
+        for rk, rv in raw_row_data.items():
+            if rk in _MEDIA_LAYOUT_KEYS:
+                merged_data[rk] = rv
+            elif rk not in merged_data:
+                merged_data[rk] = rv
+        if (row.sticker_text or "").strip():
+            merged_data["sticker_text"] = row.sticker_text.strip()
 
         # Guard 2: Never render sparse 1-bubble chat or 1-step diagram floating in black void
         if eff_comp == "chat_bubble_flow" and len(merged_data.get("messages") or []) < 2:
             eff_comp = "typewriter_board"
-            merged_data = {
-                **build_structured_scene_data("typewriter_board", row.subtitle or row.title, row.title or table.title, row.trigger_word, idx, topic_title=table.title),
-                **(row.data or {}),
-            }
+            tb_data = build_structured_scene_data("typewriter_board", row.subtitle or row.title, row.title or table.title, row.trigger_word, idx, topic_title=table.title)
+            merged_data = {**tb_data, **{k: v for k, v in raw_row_data.items() if k in _MEDIA_LAYOUT_KEYS and k not in ("messages", "nodes")}}
         elif eff_comp == "diagram_flow" and len(merged_data.get("nodes") or []) < 2:
             eff_comp = "typewriter_board"
-            merged_data = {
-                **build_structured_scene_data("typewriter_board", row.subtitle or row.title, row.title or table.title, row.trigger_word, idx, topic_title=table.title),
-                **(row.data or {}),
-            }
+            tb_data = build_structured_scene_data("typewriter_board", row.subtitle or row.title, row.title or table.title, row.trigger_word, idx, topic_title=table.title)
+            merged_data = {**tb_data, **{k: v for k, v in raw_row_data.items() if k in _MEDIA_LAYOUT_KEYS and k not in ("messages", "nodes")}}
 
         scenes.append(
             VideoLabScene(
@@ -898,49 +939,69 @@ def planning_table_to_storyboard(
 
     total = snap_time_to_frame(max(table.duration_sec, scenes[-1].end if scenes else 3.0), table.fps)
     if table.chapters and len(table.chapters) >= 2:
-        # Use authentic AI-authored chapter structure instead of heuristic guesses!
+        # Use authentic AI-authored chapter structure; guard monotonic timestamps even on very short videos!
         n_ch = min(6, len(table.chapters))
-        ch_dur = max(0.5, total / n_ch)
-        chapters = [
-            VideoLabChapter(
-                id=f"{ci + 1:02d}",
-                title=str(ch_lbl).strip()[:10] or f"第{ci + 1}节",
-                start=snap_time_to_frame(ci * ch_dur, table.fps),
-                end=total if ci == n_ch - 1 else snap_time_to_frame((ci + 1) * ch_dur, table.fps),
+        ch_dur = total / max(1, n_ch)
+        chapters = []
+        for ci, ch_lbl in enumerate(table.chapters[:n_ch]):
+            c_start = snap_time_to_frame(ci * ch_dur, table.fps)
+            c_end = total if ci == n_ch - 1 else snap_time_to_frame((ci + 1) * ch_dur, table.fps)
+            if c_end <= c_start:
+                c_end = min(total, snap_time_to_frame(c_start + 1.0 / max(1, table.fps), table.fps))
+            chapters.append(
+                VideoLabChapter(
+                    id=f"{ci + 1:02d}",
+                    title=str(ch_lbl).strip()[:10] or f"第{ci + 1}节",
+                    start=min(c_start, c_end),
+                    end=max(c_start, c_end),
+                )
             )
-            for ci, ch_lbl in enumerate(table.chapters[:n_ch])
-        ]
     else:
         chapters = _derive_dynamic_chapters(scenes, total, table.fps)
 
+    def _is_mid_ascii_word(s: str, pos: int) -> bool:
+        return 0 < pos < len(s) and s[pos - 1].isascii() and s[pos - 1].isalnum() and s[pos].isascii() and s[pos].isalnum()
+
     def _split_long_clause_cleanly(part: str, max_chars: int) -> list[str]:
-        """Split a long unpunctuated Chinese clause at natural word boundaries instead of bisecting 2-char nouns."""
+        """Split a long unpunctuated Chinese/English clause at natural word boundaries without slicing words."""
         if len(part) <= max_chars + 2:
             return [part]
         out: list[str] = []
         rem = part
-        natural_after = set("的了着过吧呢啊吗呀就也还都把给让和与跟")
+        natural_after = set("的了着过吧呢啊吗呀就也还都把给让和与跟 ")
         protected_pairs = ("视频", "高清", "工作台", "时间线", "编排表", "关键词", "数字人", "多轨", "竖屏", "横屏", "字幕", "音效", "抠像", "渲染", "模板", "动效", "空镜", "AI", "或者", "还是", "然后", "因为", "所以", "但是", "如果", "自动", "视觉", "素材", "口播", "文稿", "原声", "一键", "成片", "封面", "配音", "分镜", "导出", "瞬间", "气口", "毫秒")
         while len(rem) > max_chars + 2:
             target = min(max_chars, max(6, len(rem) // 2))
-            best = target
-            # Prefer breaking right after natural Chinese function particles within [target-3, target+2]
-            for offset in (0, -1, 1, -2, 2, -3):
+            best: int | None = None
+            # Prefer breaking right after natural Chinese particles or ASCII spaces
+            for offset in (0, -1, 1, -2, 2, -3, 3, -4, 4):
                 pos = target + offset
-                if 4 <= pos <= len(rem) - 3:
-                    # Never break in the middle of a protected multi-char term or ASCII token
-                    pair = rem[pos - 1 : pos + 1]
+                if 3 <= pos <= len(rem) - 2:
                     if any(w in rem[max(0, pos - 3) : min(len(rem), pos + 3)] and pos > rem.find(w, max(0, pos - 3)) and pos < rem.find(w, max(0, pos - 3)) + len(w) for w in protected_pairs):
                         continue
-                    if pair[0].isascii() and pair[0].isalnum() and pair[1].isascii() and pair[1].isalnum():
+                    if _is_mid_ascii_word(rem, pos):
                         continue
                     if rem[pos - 1] in natural_after:
                         best = pos
                         break
-                    if offset == 0:
+                    if best is None:
                         best = pos
-            out.append(rem[:best].strip())
-            rem = rem[best:].strip()
+            if best is None:
+                # Scan outward to avoid slicing an English word in half
+                pos = target
+                while pos < len(rem) - 1 and _is_mid_ascii_word(rem, pos):
+                    pos += 1
+                if pos >= len(rem) - 1:
+                    pos = target
+                    while pos > 1 and _is_mid_ascii_word(rem, pos):
+                        pos -= 1
+                best = pos if 1 <= pos < len(rem) else target
+            left_p = rem[:best].strip()
+            right_p = rem[best:].strip()
+            if not left_p or not right_p:
+                break
+            out.append(left_p)
+            rem = right_p
         if rem:
             out.append(rem)
         return [x for x in out if x]
@@ -955,10 +1016,11 @@ def planning_table_to_storyboard(
         clean = text.strip()
         if not clean:
             return []
+        e_t = max(s_t + 0.15, e_t)
         # Strictly split by hard sentence terminators FIRST so next-sentence words NEVER leak onto previous sentence!
         sentences = [s.strip() for s in re.split(r"[。！？!?]+", clean) if s.strip()]
         if not sentences:
-            return [(s_t, max(s_t + 0.25, e_t), clean, words)]
+            return [(s_t, e_t, clean, words)]
         chunks: list[str] = []
         for sent in sentences:
             if len(sent) <= max_chars + 2:
@@ -974,38 +1036,63 @@ def planning_table_to_storyboard(
                         sent_chunks.append(part)
                 else:
                     sent_chunks.extend(_split_long_clause_cleanly(part, max_chars))
+            # Only merge 1-2 char dangling fragment INSIDE the same sentence; NEVER drop words!
+            while len(sent_chunks) > 1 and len(sent_chunks[-1]) <= 2 and len(sent_chunks[-2]) + len(sent_chunks[-1]) <= max_chars + 3:
+                tail = sent_chunks.pop()
+                sent_chunks[-1] = f"{sent_chunks[-1]}{tail}"
             chunks.extend(sent_chunks)
-        # Drop isolated 1-2 char dangling orphan fragments at the tail when multi-chunk
-        while len(chunks) > 1 and len(chunks[-1]) <= 2:
-            tail = chunks.pop()
-            if len(chunks[-1]) + len(tail) <= max_chars + 3 and "。" not in clean:
-                chunks[-1] = f"{chunks[-1]}{tail}"
         if not chunks:
-            return [(s_t, max(s_t + 0.25, e_t), clean, words)]
+            return [(s_t, e_t, clean, words)]
 
         total_len = sum(max(1, len(c)) for c in chunks) or 1
+        span = max(0.15, e_t - s_t)
         out_chunks: list[tuple[float, float, str, list[dict[str, Any]]]] = []
         cur_t = s_t
         for ci, ch in enumerate(chunks):
-            dur = (e_t - s_t) * (max(1, len(ch)) / total_len)
-            nxt_t = e_t if ci == len(chunks) - 1 else snap_time_to_frame(min(e_t, cur_t + dur), table.fps)
-            nxt_t = max(cur_t + 0.22, nxt_t)
+            if ci == len(chunks) - 1:
+                nxt_t = e_t
+            else:
+                dur = span * (max(1, len(ch)) / total_len)
+                remaining_min = 0.08 * (len(chunks) - 1 - ci)
+                nxt_t = snap_time_to_frame(min(e_t - remaining_min, cur_t + dur), table.fps)
+                nxt_t = max(cur_t + 0.08, min(e_t, nxt_t))
             ch_words = [w for w in words if cur_t - 0.04 <= float(w.get("start", cur_t)) <= nxt_t + 0.04]
             # Drop stale Whisper word tokens whenever `ch` was typo-corrected or manually edited!
-            # Otherwise BilingualSubtitle renders raw `words` and reverts the user's / AI's typo fixes.
             if ch_words:
                 norm_ch = re.sub(r"[\s，。！？、；：,.!?;:·\'\"“”‘’]+", "", ch).lower()
                 norm_w = re.sub(r"[\s，。！？、；：,.!?;:·\'\"“”‘’]+", "", "".join(str(w.get("word", "")) for w in ch_words)).lower()
                 if norm_w != norm_ch:
                     ch_words = []
-            out_chunks.append((cur_t, nxt_t, ch, ch_words))
+            out_chunks.append((round(cur_t, 4), round(max(cur_t + 0.05, nxt_t), 4), ch, ch_words))
             cur_t = nxt_t
         return out_chunks
+
+    def _norm_sub_text(s: str) -> str:
+        return re.sub(r"[\s，。！？、；：,.!?;:·\'\"“”‘’]+", "", s or "").lower()
+
+    # Check if planning table rows carry user/AI-edited subtitles of the SAME transcript as `segments`
+    rows_have_subs = any(bool((r.subtitle or "").strip()) for r in table.rows)
+    use_segments = False
+    if segments:
+        if not rows_have_subs:
+            use_segments = True
+        else:
+            seg_joined = _norm_sub_text("".join(clean_asr_typos(str(s.get("text", ""))) for s in segments))
+            row_joined = _norm_sub_text("".join(clean_asr_typos(r.subtitle or "") for r in table.rows))
+            if not seg_joined or seg_joined == row_joined:
+                use_segments = True
+            else:
+                # High character-set overlap => same speech edited in planning rows -> prefer edited rows!
+                # Low overlap => caller passed explicit new segments overriding placeholder rows -> use segments!
+                seg_chars = set(seg_joined)
+                row_chars = set(row_joined)
+                overlap = len(seg_chars & row_chars) / max(1, min(len(seg_chars), len(row_chars)))
+                use_segments = overlap < 0.45
 
     subtitles: list[VideoLabSubtitle] = []
     sub_id = 1
     max_sub_chars = 12 if table.height > table.width else 18
-    if segments:
+    if use_segments and segments:
         for seg in segments:
             s_t = snap_time_to_frame(float(seg.get("out_start", seg.get("start", 0.0))), table.fps)
             e_t = snap_time_to_frame(float(seg.get("out_end", seg.get("end", s_t + 1.0))), table.fps)
@@ -1025,8 +1112,15 @@ def planning_table_to_storyboard(
                 )
                 sub_id += 1
     else:
+        all_seg_words: list[dict[str, Any]] = []
+        if segments:
+            for seg in segments:
+                if isinstance(seg.get("words"), list):
+                    all_seg_words.extend(seg["words"])
         for row in table.rows:
-            row_words = row.data.get("words") if isinstance(row.data.get("words"), list) else []
+            row_words = row.data.get("words") if isinstance(row.data.get("words"), list) else [
+                w for w in all_seg_words if row.start - 0.05 <= float(w.get("start", -1.0)) <= row.end + 0.05
+            ]
             txt = clean_asr_typos(row.subtitle or row.title)
             for cs, ce, ctxt, cwords in _chunk_short_caption(txt, row.start, row.end, row_words, max_chars=max_sub_chars):
                 hl = [row.trigger_word] if (row.trigger_word and row.trigger_word in ctxt) else _extract_salient_keywords(ctxt)[:1]
@@ -1055,7 +1149,7 @@ def planning_table_to_storyboard(
         duration_sec=total,
         speaker_src=eff_speaker_src,
         raw_speaker_src=eff_raw_speaker_src,
-        speaker_has_alpha=speaker_has_alpha or bool(table.speaker_has_alpha),
+        speaker_has_alpha=effective_alpha,
         sticker_src=sticker_src,
         audio_src=eff_audio_src,
         bgm_mood=table.bgm_mood,
@@ -1385,11 +1479,19 @@ def generate_viral_cover_png(
         draw.text((pad_x, cur_y), ln, font=f_title, fill=color)
         cur_y += int((104 if aspect == "16:9" else 108) * 1.18)
 
-    # Subtitle strip inside crisp high-contrast banner
-    clean_sub = (subtitle or "").strip()[:26]
+    # Subtitle strip inside crisp high-contrast banner (auto-shrink font so text never overflows box)
+    clean_sub = (subtitle or "").strip()[:30]
     if clean_sub:
-        f_sub = _load_cjk_font(40 if aspect == "16:9" else 38)
+        sub_font_sz = 40 if aspect == "16:9" else 38
+        f_sub = _load_cjk_font(sub_font_sz)
         s_box = draw.textbbox((0, 0), clean_sub, font=f_sub)
+        while (s_box[2] - s_box[0]) + 44 > max_text_w and sub_font_sz > 24:
+            sub_font_sz -= 2
+            f_sub = _load_cjk_font(sub_font_sz)
+            s_box = draw.textbbox((0, 0), clean_sub, font=f_sub)
+        while (s_box[2] - s_box[0]) + 44 > max_text_w and len(clean_sub) > 6:
+            clean_sub = clean_sub[:-2] + "…"
+            s_box = draw.textbbox((0, 0), clean_sub, font=f_sub)
         sw = min(max_text_w, (s_box[2] - s_box[0]) + 44)
         sh = (s_box[3] - s_box[1]) + 28
         draw.rounded_rectangle([pad_x, cur_y + 18, pad_x + sw, cur_y + 18 + sh], radius=12, fill=(*ac_rgb, 255), outline=(15, 23, 42, 255), width=4)

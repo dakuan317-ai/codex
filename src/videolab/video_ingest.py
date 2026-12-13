@@ -36,7 +36,13 @@ def enrich_planning_with_llm(table: VisualPlanningTable, segments: list[dict[str
         if parsed and isinstance(parsed.get("rows"), list):
             if parsed.get("title"):
                 table.title = str(parsed["title"])[:24]
-            by_id = {int(x["row_id"]): x for x in parsed["rows"] if "row_id" in x}
+            by_id: dict[int, dict[str, Any]] = {}
+            for x in parsed["rows"]:
+                if isinstance(x, dict) and "row_id" in x:
+                    try:
+                        by_id[int(x["row_id"])] = x
+                    except (TypeError, ValueError):
+                        continue
             for r in table.rows:
                 upd = by_id.get(r.row_id)
                 if upd:
@@ -57,6 +63,26 @@ def enrich_planning_with_llm(table: VisualPlanningTable, segments: list[dict[str
         return table, {"stage": "VideoLab 导演编排优化", "provider": "rules_fallback", "status": "fallback", "error": str(exc)}
 
 
+def _extract_stereo_48k_wav(src_video: str | Path, out_wav: Path) -> str:
+    import os
+    import subprocess
+
+    kw: dict[str, Any] = {"stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(src_video),
+            "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+            str(out_wav),
+        ],
+        check=True,
+        **kw,
+    )
+    return str(out_wav)
+
+
 def ingest_video_to_planning_table(
     video_path: str | Path,
     work_dir: str | Path,
@@ -75,8 +101,8 @@ def ingest_video_to_planning_table(
     on_progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Fast local talking-head ingest:
-    Raw MP4/MOV -> preprocess -> faster-whisper word-level ASR -> optional rough cut ->
-    broadcast vocal chain (-16 LUFS) -> face safe-zone -> initial beat-sync《视觉编排表》.
+    Raw MP4/MOV -> preprocess -> faster-whisper word-level ASR -> optional LLM semantic NG filter ->
+    optional rough cut -> broadcast vocal chain (-16 LUFS) -> face safe-zone -> initial beat-sync《视觉编排表》.
     Heavy AI stages (subtitle polish, AI director, B-roll fetch) are decoupled by default (`use_llm=False`)
     so users can inspect raw ASR subtitles first and trigger each AI tool explicitly.
     """
@@ -101,11 +127,13 @@ def ingest_video_to_planning_table(
     segments_dicts: list[dict[str, Any]] = []
     asr_mode = "faster_whisper"
     duration_out = info.duration
+    llm_traces: list[dict[str, Any]] = []
+    packaging: dict[str, Any] = {}
 
     try:
         from autocut.config import load_config
         from autocut.preprocess import preprocess_media
-        from autocut.rough_cut import apply_edl_cut, build_edl
+        from autocut.rough_cut import apply_edl_cut, build_edl, recompute_edl_timeline
         from autocut.transcribe import transcribe_media
 
         cfg = load_config()
@@ -121,9 +149,9 @@ def ingest_video_to_planning_table(
         _prog(12, "1/5 正在标准化音视频并提取 16kHz 语音轨（4K 自动优化至 1080p）...")
         prep = preprocess_media(vid, wdir / "prep", cfg)
         _prog(28, "2/5 正在执行 faster-whisper 词级语音识别...")
-        transcript = transcribe_media(prep["audio_16k"], cfg)
+        transcript = transcribe_media(prep["audio_16k"], cfg) if prep.get("audio_16k") else []
         if transcript:
-            _prog(56, f"3/5 识别完成 ({len(transcript)} 句)，正在切气口/停顿并合并粗剪视频...")
+            _prog(50, f"3/5 识别完成 ({len(transcript)} 句)，正在构建粗剪时间表...")
             edl = build_edl(
                 source_video=prep["video"],
                 transcript=transcript,
@@ -136,13 +164,50 @@ def ingest_video_to_planning_table(
                 alpha_video=prep["alpha_video"],
             )
 
+            # P1-3: Run LLM semantic NG filtering BEFORE apply_edl_cut so video, audio, and subtitles stay 100% aligned!
+            if use_llm and rough_cut:
+                try:
+                    from .ai_pipeline import semantic_rough_cut_segments
+                    from .settings import load_settings
+
+                    vl_settings = load_settings()
+                    kept_candidates = [
+                        {
+                            "id": s.id,
+                            "out_start": s.out_start,
+                            "out_end": s.out_end,
+                            "text": s.text,
+                            "words": [w.model_dump() for w in s.words],
+                        }
+                        for s in edl.segments
+                        if s.keep
+                    ]
+                    if len(kept_candidates) > 1:
+                        _prog(54, "3/5 AI 语义去 NG 粗剪筛选中（切视频前对齐）...")
+                        kept_after_llm, t1 = semantic_rough_cut_segments(kept_candidates, vl_settings)
+                        llm_traces.append(t1)
+                        kept_ids = {int(x["id"]) for x in kept_after_llm if "id" in x}
+                        if kept_ids:
+                            for s in edl.segments:
+                                if s.keep and s.id not in kept_ids:
+                                    s.keep = False
+                                    s.reason = "AI 语义去NG"
+                            edl = recompute_edl_timeline(edl, cfg)
+                except Exception:
+                    pass
+
             def _cut_prog(done: int, total: int) -> None:
-                pct = 56 + int(round((done / max(1, total)) * 15))
+                pct = 58 + int(round((done / max(1, total)) * 13))
                 _prog(min(71, pct), f"3/5 正在切气口并合并粗剪 ({done}/{total} 段)...")
+
+            if rough_cut:
+                _prog(58, "3/5 正在切气口/停顿并合并粗剪视频...")
+            else:
+                _prog(58, "3/5 已关闭粗剪，直通原片与原始时间戳...")
 
             edl = apply_edl_cut(edl, wdir / "cuts", cfg, on_progress=_cut_prog)
             clean_video = edl.clean_video or prep["video"]
-            clean_audio = edl.clean_audio or prep["audio_16k"]
+            clean_audio = edl.clean_audio or ""
             duration_out = max(1.0, edl.duration_out)
             segments_dicts = [
                 {
@@ -157,7 +222,12 @@ def ingest_video_to_planning_table(
             ]
         else:
             clean_video = prep["video"]
-            clean_audio = prep["audio_16k"]
+            # P2-12: Empty ASR fallback extracts full-quality 48kHz stereo WAV instead of 16kHz mono ASR wav
+            if prep["info"].has_audio:
+                clean_audio = _extract_stereo_48k_wav(prep["video"], wdir / "clean_audio_48k.wav")
+            else:
+                clean_audio = ""
+            duration_out = max(1.0, prep["info"].duration or info.duration)
     except Exception as exc:
         asr_mode = f"fallback ({exc.__class__.__name__})"
 
@@ -223,23 +293,12 @@ def ingest_video_to_planning_table(
             for i, txt in enumerate(lines)
         ]
 
-    llm_traces: list[dict[str, Any]] = []
-    packaging: dict[str, Any] = {}
-
     if use_llm:
-        from .ai_pipeline import (
-            ai_director_and_auto_broll,
-            polish_subtitles_and_packaging,
-            semantic_rough_cut_segments,
-        )
+        from .ai_pipeline import polish_subtitles_and_packaging
         from .settings import load_settings
 
         vl_settings = load_settings()
-        _prog(86, "AI 语义粗剪中...")
-        segments_dicts, t1 = semantic_rough_cut_segments(segments_dicts, vl_settings)
-        llm_traces.append(t1)
-
-        _prog(90, "AI 字幕精校与封面文案生成中...")
+        _prog(89, "AI 字幕精校与封面文案生成中...")
         pkg = polish_subtitles_and_packaging(segments_dicts, topic_hint=vid.stem, settings=vl_settings)
         segments_dicts = pkg["segments"]
         packaging = {
@@ -249,7 +308,7 @@ def ingest_video_to_planning_table(
         }
         llm_traces.append(pkg["trace"])
 
-    _prog(90, "5/5 正在生成毫秒卡点初版《视觉编排表》...")
+    _prog(91, "5/5 正在生成毫秒卡点初版《视觉编排表》...")
     table = generate_planning_table(
         segments=segments_dicts,
         duration_sec=duration_out,
