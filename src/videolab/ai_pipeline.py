@@ -31,7 +31,7 @@ from .settings import VideoLabSettings, load_settings
 
 
 def _extract_json(text: str) -> dict[str, Any]:
-    raw = text.strip()
+    raw = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.S | re.I).strip()
     if raw.startswith("```"):
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
     m = re.search(r"\{.*\}", raw, re.S)
@@ -112,6 +112,8 @@ def _call_openai_compat(
     images: list[Path] | None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     base = (cfg.openai_base_url.strip() or "https://api.openai.com/v1").rstrip("/")
+    if base.endswith("/chat/completions"):
+        base = base[: -len("/chat/completions")].rstrip("/")
     model = (cfg.vision_model if images else cfg.llm_model) or "gpt-4o-mini"
     content: Any
     if images:

@@ -2475,3 +2475,98 @@ def test_v122_nle_playback_urls_alpha_safety_and_vision_diagnostics(tmp_path: Pa
     asset = aip.analyze_user_media_asset(shot, workspace_dir=ws)
     assert asset["vision_used"] is False
     assert "gemini-2.5-flash" in asset["vision_error"]
+
+
+def test_v123_nle_subtitle_edit_track_mute_cancel_kill_and_think_json(tmp_path: Path, monkeypatch):
+    import time
+
+    import videolab.ai_pipeline as aip
+    import videolab.server as srv
+    from videolab.commercial_ops import (
+        JobCanceledError,
+        get_job,
+        is_current_job_canceled,
+        register_job_process,
+        request_cancel_job,
+        run_background_job,
+        unregister_job_process,
+    )
+    from videolab.timeline import MultiTrackEngine, planning_table_to_nle_project, sync_project_to_planning_table
+
+    ws = tmp_path / "v123_ws"
+    ws.mkdir()
+
+    # 1. _extract_json strips <think>{...}</think> reasoning blocks before parsing JSON
+    parsed = aip._extract_json('<think>先思考 {invalid: true} 方案</think>\n```json\n{"ok": true, "count": 3}\n```')
+    assert parsed == {"ok": True, "count": 3}
+
+    # 2. NLE V4 subtitle editing + V3/V2 text edit + track mute + pip_bottom_center round-trip
+    eng = MultiTrackEngine(ws / "projects")
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    monkeypatch.setattr(srv, "engine", eng)
+    client = TestClient(app)
+
+    tbl = VisualPlanningTable(
+        title="v123_nle_edit",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=3.0,
+        rows=[
+            PlanningRow(
+                row_id=1, start=0.0, end=3.0, trigger_word="气口", trigger_time=0.8,
+                component_type="typewriter_board", speaker_layout="pip_bottom_center",
+                title="原始标题", subtitle="原始错别字漆口字幕",
+            )
+        ],
+    )
+    proj = planning_table_to_nle_project(eng, tbl)
+    v4_clip = next(t for t in proj.tracks if t.id == "V4").clips[0]
+    v2_clip = next(t for t in proj.tracks if t.id == "V2").clips[0]
+
+    r_sub = client.patch(f"/api/videolab/projects/{proj.project_id}/clips/{v4_clip.id}", json={"text": "纠偏后的精准气口字幕"})
+    assert r_sub.status_code == 200, r_sub.text
+    r_ttl = client.patch(f"/api/videolab/projects/{proj.project_id}/clips/{v2_clip.id}", json={"title": "精修后标题"})
+    assert r_ttl.status_code == 200, r_ttl.text
+    r_tr = client.patch(f"/api/videolab/projects/{proj.project_id}/tracks/A3", json={"muted": True})
+    assert r_tr.status_code == 200 and r_tr.json()["track"]["muted"] is True
+
+    reloaded = eng.load_project(proj.project_id)
+    synced = sync_project_to_planning_table(reloaded, existing_table=tbl)
+    rt = VisualPlanningTable.model_validate(synced["planning_table"])
+    assert rt.rows[0].subtitle == "纠偏后的精准气口字幕"
+    assert rt.rows[0].title == "精修后标题"
+    assert rt.rows[0].speaker_layout == "pip_bottom_center"
+
+    # 3. Real subprocess termination on job cancellation (no zombie process left behind!)
+    child_holder: dict[str, subprocess.Popen] = {}
+
+    def _long_task(on_prog):
+        proc = subprocess.Popen(["python3", "-c", "import time; time.sleep(30)"])
+        child_holder["proc"] = proc
+        register_job_process(proc)
+        try:
+            while proc.poll() is None:
+                if is_current_job_canceled():
+                    proc.terminate()
+                    raise JobCanceledError("canceled")
+                time.sleep(0.05)
+        finally:
+            unregister_job_process(proc)
+        return {"done": True}
+
+    job = run_background_job("remotion_render", _long_task, target_id="cancel_test", workspace_dir=ws)
+    for _ in range(40):
+        if "proc" in child_holder:
+            break
+        time.sleep(0.05)
+    assert "proc" in child_holder
+    request_cancel_job(job["job_id"], workspace_dir=ws)
+    for _ in range(40):
+        st = get_job(job["job_id"], workspace_dir=ws)
+        if st and st["status"] == "canceled":
+            break
+        time.sleep(0.05)
+    st = get_job(job["job_id"], workspace_dir=ws)
+    assert st and st["status"] == "canceled"
+    assert child_holder["proc"].poll() is not None  # subprocess truly terminated!

@@ -712,6 +712,14 @@ class ClipUpdateReq(BaseModel):
     volume: float | None = None
     label: str | None = None
     name: str | None = None
+    text: str | None = None
+    title: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
+class TrackUpdateReq(BaseModel):
+    muted: bool | None = None
+    locked: bool | None = None
 
 
 class ClipSplitReq(BaseModel):
@@ -724,6 +732,16 @@ def patch_project_clip(project_id: str, clip_id: str, req: ClipUpdateReq) -> dic
         proj = engine.load_project(project_id)
         clip = engine.update_clip(proj, clip_id, req.model_dump(exclude_none=True))
         return {"clip": clip.model_dump(), "project": proj.model_dump()}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/videolab/projects/{project_id}/tracks/{track_id}")
+def patch_project_track(project_id: str, track_id: str, req: TrackUpdateReq) -> dict[str, Any]:
+    try:
+        proj = engine.load_project(project_id)
+        tr = engine.update_track(proj, track_id, muted=req.muted, locked=req.locked)
+        return {"track": tr.model_dump(), "project": proj.model_dump()}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -1919,6 +1937,7 @@ def matte_portrait_async(req: PortraitMattingReq) -> dict[str, Any]:
                     str(preview_png),
                 ],
                 check=False,
+                creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0),
             )
             if preview_png.exists() and preview_png.stat().st_size > 200:
                 res["preview_url"] = f"/api/videolab/files/{preview_png.relative_to(VIDEOLAB_ROOT).as_posix()}"

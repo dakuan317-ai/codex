@@ -383,6 +383,8 @@ def test_settings_connections(workspace_dir: str | Path | None = None) -> dict[s
     # 3. OpenAI-compatible LLM test
     if s.openai_api_key.strip():
         base = (s.openai_base_url.strip() or "https://api.openai.com/v1").rstrip("/")
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")].rstrip("/")
         try:
             r = httpx.get(
                 f"{base}/models",

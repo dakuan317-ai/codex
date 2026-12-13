@@ -137,7 +137,7 @@ export const App: React.FC = () => {
     progress: number;
     step: string;
   } | null>(null);
-  const [toast, setToast] = useState("VideoLab Pro v1.2.2 已就绪（多轨实时音画预览 · 切屏不断渲 · 真透明抠像闭环）");
+  const [toast, setToast] = useState("VideoLab Pro v1.2.3 已就绪（多轨实时音画预览 · 切屏不断渲 · 真透明抠像闭环）");
 
   useEffect(() => {
     void (async () => {

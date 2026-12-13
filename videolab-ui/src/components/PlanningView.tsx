@@ -300,42 +300,50 @@ export const PlanningView: React.FC<Props> = ({
     }
   }, [ingestedSegments]);
 
-  // Re-hydrate local media state & aspect ratio if the table changes (e.g. after NLE sync-back)
+  // v1.2.3: Accept external table media updates (e.g. NLE sync-back producing speaker_edited_xxx.mp4)
+  // without clobbering them back to stale local state!
+  const lastTableMediaRef = React.useRef({
+    speaker: table.speaker_src || "",
+    raw: table.raw_speaker_src || "",
+    audio: table.audio_src || "",
+  });
+
   useEffect(() => {
-    if (!ingestedSpeaker && table.speaker_src) setIngestedSpeaker(table.speaker_src);
-    if (!rawCleanSpeaker && table.raw_speaker_src) setRawCleanSpeaker(table.raw_speaker_src);
-    if (!ingestedAudio && table.audio_src) setIngestedAudio(table.audio_src);
+    const extSpk = table.speaker_src || "";
+    const extRaw = table.raw_speaker_src || "";
+    const extAud = table.audio_src || "";
+    if (extSpk && extSpk !== lastTableMediaRef.current.speaker) {
+      lastTableMediaRef.current.speaker = extSpk;
+      setIngestedSpeaker(extSpk);
+      if (table.speaker_has_alpha && extSpk.toLowerCase().endsWith(".webm")) {
+        setAlphaVideoPath(extSpk);
+        setSpeakerHasAlpha(true);
+      } else if (!table.speaker_has_alpha) {
+        setSpeakerHasAlpha(false);
+      }
+    }
+    if (extRaw && extRaw !== lastTableMediaRef.current.raw) {
+      lastTableMediaRef.current.raw = extRaw;
+      setRawCleanSpeaker(extRaw);
+    }
+    if (extAud && extAud !== lastTableMediaRef.current.audio) {
+      lastTableMediaRef.current.audio = extAud;
+      setIngestedAudio(extAud);
+    }
     const nextAsp: "16:9" | "9:16" = table.height > table.width ? "9:16" : "16:9";
     setAspect(nextAsp);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [table.speaker_src, table.raw_speaker_src, table.audio_src, table.width, table.height]);
+  }, [table.speaker_src, table.raw_speaker_src, table.audio_src, table.speaker_has_alpha, table.width, table.height]);
 
-  // Write media + audio mix back onto the table (single source of truth in App.tsx) and remember mix prefs
+  // Persist user audio mix controls (BGM track / volume / SFX volume) to table & localStorage
   useEffect(() => {
     const patch: Partial<VisualPlanningTable> = {};
-    if (ingestedSpeaker && table.speaker_src !== ingestedSpeaker) patch.speaker_src = ingestedSpeaker;
-    if (rawCleanSpeaker && table.raw_speaker_src !== rawCleanSpeaker) patch.raw_speaker_src = rawCleanSpeaker;
-    if (ingestedAudio && table.audio_src !== ingestedAudio) patch.audio_src = ingestedAudio;
     if ((table.bgm_path || "") !== selectedBgmPath) patch.bgm_path = selectedBgmPath;
     if (table.bgm_volume !== bgmVolume) patch.bgm_volume = bgmVolume;
     if (table.sfx_volume !== sfxVolume) patch.sfx_volume = sfxVolume;
     if (Object.keys(patch).length > 0) onTableChange({ ...table, ...patch });
     saveAudioPrefs({ bgm_path: selectedBgmPath, bgm_volume: bgmVolume, sfx_volume: sfxVolume });
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    ingestedSpeaker,
-    rawCleanSpeaker,
-    ingestedAudio,
-    selectedBgmPath,
-    bgmVolume,
-    sfxVolume,
-    table.speaker_src,
-    table.raw_speaker_src,
-    table.audio_src,
-    table.bgm_path,
-    table.bgm_volume,
-    table.sfx_volume,
-  ]);
+  }, [selectedBgmPath, bgmVolume, sfxVolume]);
 
   const applyIngestResult = React.useCallback(
     (rawRes: Record<string, unknown>, sourceName = "") => {
@@ -354,9 +362,20 @@ export const PlanningView: React.FC<Props> = ({
       }
       if (res.raw_clean_video) setRawCleanSpeaker(res.raw_clean_video);
       else if (res.clean_video && !res.alpha_video) setRawCleanSpeaker(res.clean_video);
-      if (res.clean_video) setIngestedSpeaker(res.clean_video);
-      if (res.clean_audio) setIngestedAudio(res.clean_audio);
-      const hasAlpha = Boolean(res.alpha_video || res.planning_table.speaker_has_alpha);
+      if (res.clean_video) {
+        setIngestedSpeaker(res.clean_video);
+        lastTableMediaRef.current.speaker = res.clean_video;
+      }
+      if (res.raw_clean_video) lastTableMediaRef.current.raw = res.raw_clean_video;
+      if (res.clean_audio) {
+        setIngestedAudio(res.clean_audio);
+        lastTableMediaRef.current.audio = res.clean_audio;
+      }
+      // Reset any previous video's transparent matte so Video B never accidentally renders Video A's cutout!
+      const newAlpha = res.alpha_video || "";
+      setAlphaVideoPath(newAlpha);
+      setAlphaPreviewUrl("");
+      const hasAlpha = Boolean(newAlpha);
       setSpeakerHasAlpha(hasAlpha);
 
       const rawSegs = Array.isArray(res.segments) ? res.segments : [];

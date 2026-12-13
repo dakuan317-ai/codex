@@ -440,6 +440,19 @@ class MultiTrackEngine:
             target_clip.label = str(updates["label"])
         if "name" in updates and updates["name"] is not None:
             target_clip.name = str(updates["name"])
+        if "text" in updates and updates["text"] is not None:
+            txt_val = str(updates["text"]).strip()
+            target_clip.metadata["text"] = txt_val
+            if target_clip.track_id in ("V3", "V4"):
+                target_clip.name = txt_val[:22] or target_clip.name
+                target_clip.label = txt_val[:18] or target_clip.label
+        if "title" in updates and updates["title"] is not None:
+            ttl_val = str(updates["title"]).strip()
+            target_clip.metadata["title"] = ttl_val
+            if ttl_val:
+                target_clip.name = ttl_val[:24]
+        if "metadata" in updates and isinstance(updates["metadata"], dict):
+            target_clip.metadata.update(updates["metadata"])
 
         if "track_id" in updates and updates["track_id"] and updates["track_id"] != target_track.id:
             dest_track = self._get_track(project, str(updates["track_id"]))
@@ -455,6 +468,22 @@ class MultiTrackEngine:
             target_track.clips.sort(key=lambda c: c.start_frame)
         self.save_project(project)
         return target_clip
+
+    def update_track(
+        self,
+        project: TimelineProject,
+        track_id: str,
+        *,
+        muted: bool | None = None,
+        locked: bool | None = None,
+    ) -> Track:
+        tr = self._get_track(project, track_id)
+        if muted is not None:
+            tr.muted = bool(muted)
+        if locked is not None:
+            tr.locked = bool(locked)
+        self.save_project(project)
+        return tr
 
     def split_clip(
         self,
@@ -1044,8 +1073,12 @@ def sync_project_to_planning_table(
     # Reconstruct PlanningRows from edited V2 motion clips (or fallback to existing rows)
     source_rows = sorted(v2_clips, key=lambda c: c.start_sec)
     is_portrait = project.height > project.width
-    effective_alpha = has_real_alpha or bool(
-        getattr(existing_table, "speaker_has_alpha", False) or meta_sidecar.get("speaker_has_alpha", False)
+    from .matting import _probe_has_alpha
+
+    spk_exists = bool(speaker_src and Path(speaker_src).exists())
+    probed_alpha = bool(spk_exists and _probe_has_alpha(Path(speaker_src)))
+    effective_alpha = has_real_alpha or probed_alpha or (
+        not spk_exists and bool(getattr(existing_table, "speaker_has_alpha", False) or meta_sidecar.get("speaker_has_alpha", False))
     )
     rows: list[PlanningRow] = []
     for idx, mc in enumerate(source_rows):
@@ -1074,7 +1107,7 @@ def sync_project_to_planning_table(
         row_title = str(meta.get("title") or mc.name)
 
         saved_layout = str(meta.get("speaker_layout") or "")
-        if saved_layout in ("fullscreen", "pip_bottom_left", "pip_bottom_right", "split", "hidden", "custom"):
+        if saved_layout in ("fullscreen", "pip_bottom_left", "pip_bottom_center", "split", "hidden", "custom"):
             layout = saved_layout
         elif comp == "chapter_impact":
             layout = "hidden"

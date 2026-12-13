@@ -126,6 +126,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
   const [auditionUrl, setAuditionUrl] = useState("");
   const [busy, setBusy] = useState("");
 
+  const [clipTextDraft, setClipTextDraft] = useState("");
   const [coordX, setCoordX] = useState(-0.25);
   const [coordY, setCoordY] = useState(0.0);
   const [coordW, setCoordW] = useState(0.5);
@@ -332,6 +333,51 @@ export const NleWorkspaceView: React.FC<Props> = ({
 
   const bridgedAudioRef = useRef<HTMLAudioElement | null>(null);
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
+  const v2VideoRef = useRef<HTMLVideoElement | null>(null);
+
+  // Sync Inspector text editor draft whenever selected clip changes
+  useEffect(() => {
+    if (!selectedClip) {
+      setClipTextDraft("");
+      return;
+    }
+    const meta = (selectedClip.metadata || {}) as Record<string, unknown>;
+    if (selectedClip.track_id === "V4" || selectedClip.track_id === "V3") {
+      setClipTextDraft(String(meta.text || selectedClip.label || selectedClip.name || ""));
+    } else if (selectedClip.track_id === "V2") {
+      setClipTextDraft(String(meta.title || selectedClip.name || ""));
+    } else {
+      setClipTextDraft(selectedClip.name || "");
+    }
+  }, [selectedClip]);
+
+  // Synchronize V2 screen-recording <video> preview with playhead
+  useEffect(() => {
+    const v2 = v2VideoRef.current;
+    if (!v2 || !activeV2Clip || activeV2Clip.media_type !== "video" || !activeV2MediaUrl) return;
+    const relT = Math.max(0, playheadSec - activeV2Clip.start_sec);
+    const dur = Number.isFinite(v2.duration) && v2.duration > 0.1 ? v2.duration : 0;
+    const target = dur > 0 ? relT % dur : relT;
+    if (isPlaying && isActive) {
+      if (v2.readyState >= 1 && Math.abs(v2.currentTime - target) > 0.35) {
+        try {
+          v2.currentTime = target;
+        } catch {
+          // ignore
+        }
+      }
+      if (v2.paused) v2.play().catch(() => {});
+    } else {
+      if (!v2.paused) v2.pause();
+      if (v2.readyState >= 1 && Math.abs(v2.currentTime - target) > 0.08) {
+        try {
+          v2.currentTime = target;
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [activeV2Clip, activeV2MediaUrl, playheadSec, isPlaying, isActive]);
 
   // Pause audio/video cleanly if user switches to another top tab
   useEffect(() => {
@@ -1073,6 +1119,39 @@ export const NleWorkspaceView: React.FC<Props> = ({
     }
   };
 
+  const handleSaveClipText = async () => {
+    if (!project || !selectedClip) return;
+    const val = clipTextDraft.trim();
+    if (!val) {
+      onToast("文案不能为空");
+      return;
+    }
+    try {
+      const payload =
+        selectedClip.track_id === "V4" || selectedClip.track_id === "V3"
+          ? { text: val }
+          : selectedClip.track_id === "V2"
+            ? { title: val }
+            : { name: val };
+      const res = await videolabApi.updateClip(project.project_id, selectedClip.id, payload);
+      onProjectChange(res.project);
+      onToast(`✅ 已保存 ${selectedClip.track_id} 文案，监视器已同步更新（回传终渲自动生效）`);
+    } catch (e) {
+      onToast(`保存文案失败：${String(e)}`);
+    }
+  };
+
+  const handleToggleTrackMute = async (trackId: string, nextMuted: boolean) => {
+    if (!project) return;
+    try {
+      const res = await videolabApi.updateTrack(project.project_id, trackId, { muted: nextMuted });
+      onProjectChange(res.project);
+      onToast(`${trackId} 轨道已${nextMuted ? "静音/隐藏" : "开启"}`);
+    } catch (e) {
+      onToast(`切换轨道状态失败：${String(e)}`);
+    }
+  };
+
   const handlePreflightProject = async () => {
     if (!project) return;
     const res = await videolabApi.preflightProject(project.project_id, true);
@@ -1548,11 +1627,22 @@ export const NleWorkspaceView: React.FC<Props> = ({
                 {/* Real-time V2 Active Shot / User Asset Preview Overlay (updates dynamically with playhead!) */}
                 {activeV2Clip && (
                   <div className="pointer-events-none absolute inset-x-3 top-10 z-20 flex flex-col items-center gap-1.5">
-                    {activeV2MediaUrl && activeV2Clip.media_type === "image" ? (
+                    {activeV2MediaUrl && (activeV2Clip.media_type === "image" || activeV2Clip.media_type === "video") ? (
                       <div className="w-[88%] rounded-lg overflow-hidden border-2 border-amber-400/80 bg-slate-950/90 shadow-2xl">
-                        <img src={activeV2MediaUrl} alt={activeV2Clip.name} className="w-full max-h-[180px] object-cover" />
+                        {activeV2Clip.media_type === "video" ? (
+                          <video
+                            ref={v2VideoRef}
+                            src={activeV2MediaUrl}
+                            muted
+                            playsInline
+                            preload="auto"
+                            className="w-full max-h-[180px] object-cover bg-black"
+                          />
+                        ) : (
+                          <img src={activeV2MediaUrl} alt={activeV2Clip.name} className="w-full max-h-[180px] object-cover" />
+                        )}
                         <div className="px-2 py-0.5 text-[10px] font-mono text-amber-200 bg-black/80 flex justify-between">
-                          <span className="truncate">🖼️ V2 {activeV2Clip.name}</span>
+                          <span className="truncate">{activeV2Clip.media_type === "video" ? "🎞️" : "🖼️"} V2 {activeV2Clip.name}</span>
                           <span className="shrink-0 ml-2">{String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || activeV2Clip.label)}</span>
                         </div>
                       </div>
@@ -1641,7 +1731,8 @@ export const NleWorkspaceView: React.FC<Props> = ({
                   </div>
                 )}
 
-                {/* Draggable & Corner-Resizable Interactive Overlay Handle */}
+                {/* Draggable & Corner-Resizable Interactive Overlay Handle (only when paused & visual overlay selected) */}
+                {!isPlaying && selectedClip && (selectedClip.track_id === "V2" || selectedClip.track_id === "V3") && (
                 <div
                   onPointerDown={(e) => startMonitorOverlayDrag(e, "move")}
                   style={{
@@ -1669,6 +1760,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
                     title="拖拽缩放尺寸"
                   />
                 </div>
+                )}
 
                 {!effectiveVideoUrl && (
                   <div className="absolute left-3 bottom-12 w-36 h-24 rounded-lg border-2 border-amber-400 bg-slate-900/90 flex flex-col items-center justify-center text-[10px] font-mono text-fg-2 shadow-xl pointer-events-none">
@@ -1764,6 +1856,43 @@ export const NleWorkspaceView: React.FC<Props> = ({
           </div>
 
           <div className="flex-1 overflow-y-auto p-3 space-y-3.5">
+            {selectedClip && (selectedClip.track_id === "V4" || selectedClip.track_id === "V3" || selectedClip.track_id === "V2") && (
+              <div className="space-y-1.5 rounded-md border border-emerald-500/40 bg-emerald-500/5 p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-emerald-300">
+                    {selectedClip.track_id === "V4"
+                      ? "✏️ V4 字幕正文精修（改错别字）"
+                      : selectedClip.track_id === "V3"
+                        ? "✏️ V3 关键词贴纸文案"
+                        : "✏️ V2 镜头标题"}
+                  </span>
+                  <Badge variant="outline" className="font-mono text-[9px] px-1 py-0">
+                    {selectedClip.start_sec.toFixed(1)}s-{selectedClip.end_sec.toFixed(1)}s
+                  </Badge>
+                </div>
+                <textarea
+                  value={clipTextDraft}
+                  onChange={(e) => setClipTextDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSaveClipText();
+                    }
+                  }}
+                  rows={selectedClip.track_id === "V4" ? 3 : 2}
+                  placeholder="输入修改后的字幕或标题文案..."
+                  className="w-full rounded border border-border bg-bg-2 px-2 py-1.5 text-xs text-fg focus:outline-none focus:border-emerald-400 resize-none"
+                />
+                <Button
+                  size="sm"
+                  className="h-7 w-full text-xs bg-emerald-600 hover:bg-emerald-500 text-white"
+                  onClick={() => void handleSaveClipText()}
+                  disabled={!project}
+                >
+                  <Save className="h-3 w-3" /> 保存{selectedClip.track_id === "V4" ? "字幕" : "文案"} (Ctrl+Enter)
+                </Button>
+              </div>
+            )}
             <div className="space-y-2">
               <div className="text-[11px] font-semibold text-fg-2">比例坐标系 [-0.5, 0.5] (支持画布直接拖拽)</div>
               {(
@@ -1941,13 +2070,13 @@ export const NleWorkspaceView: React.FC<Props> = ({
             <div className="relative">
               {(() => {
                 const tracks = project?.tracks || [
-                  { id: "V1", kind: "video", role: "主口播", clips: [] },
-                  { id: "V2", kind: "video", role: "B-roll/动效", clips: [] },
-                  { id: "V3", kind: "video", role: "贴纸/红章", clips: [] },
-                  { id: "V4", kind: "video", role: "双语字幕", clips: [] },
-                  { id: "A1", kind: "audio", role: "纯净分离人声", clips: [] },
-                  { id: "A2", kind: "audio", role: "卡点音效", clips: [] },
-                  { id: "A3", kind: "audio", role: "BGM 自动避让", clips: [] },
+                  { id: "V1", kind: "video", role: "主口播", muted: false, clips: [] },
+                  { id: "V2", kind: "video", role: "B-roll/动效", muted: false, clips: [] },
+                  { id: "V3", kind: "video", role: "贴纸/红章", muted: false, clips: [] },
+                  { id: "V4", kind: "video", role: "双语字幕", muted: false, clips: [] },
+                  { id: "A1", kind: "audio", role: "纯净分离人声", muted: false, clips: [] },
+                  { id: "A2", kind: "audio", role: "卡点音效", muted: false, clips: [] },
+                  { id: "A3", kind: "audio", role: "BGM 自动避让", muted: false, clips: [] },
                 ];
                 const draggedOrigClip = dragPreview
                   ? allClips.find((c) => c.id === dragPreview.clipId) || null
@@ -1976,9 +2105,20 @@ export const NleWorkspaceView: React.FC<Props> = ({
                         isDropHighlight ? "bg-emerald-500/10" : "bg-track-bg"
                       }`}
                     >
-                      <div className="w-[172px] shrink-0 h-full px-2.5 border-r border-border bg-bg-1 sticky left-0 z-20 flex items-center justify-between text-[11px]">
-                        <span className="font-mono font-bold text-fg-2">{tr.id}</span>
-                        <span className="text-fg-3 truncate ml-2">{tr.role}</span>
+                      <div className="w-[172px] shrink-0 h-full px-2 border-r border-border bg-bg-1 sticky left-0 z-20 flex items-center justify-between gap-1 text-[11px]">
+                        <span className={`font-mono font-bold ${tr.muted ? "text-fg-3 line-through" : "text-fg-2"}`}>{tr.id}</span>
+                        <span className={`truncate flex-1 ml-1 ${tr.muted ? "text-fg-3/60" : "text-fg-3"}`}>{tr.role}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleToggleTrackMute(tr.id, !tr.muted)}
+                          disabled={!project}
+                          className={`rounded px-1 py-0.5 text-[10px] shrink-0 ${
+                            tr.muted ? "bg-rose-500/20 text-rose-300" : "text-fg-3 hover:bg-bg-2 hover:text-fg"
+                          }`}
+                          title={tr.kind === "audio" ? (tr.muted ? "取消静音" : "静音此音轨") : (tr.muted ? "显示此画面轨" : "隐藏此画面轨")}
+                        >
+                          {tr.kind === "audio" ? (tr.muted ? "🔇" : "🔊") : tr.muted ? "🚫" : "👁"}
+                        </button>
                       </div>
                       <div
                         data-track-lane

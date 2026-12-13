@@ -700,6 +700,21 @@ export const videolabApi = {
       }
     ),
 
+  updateTrack: (projectId: string, trackId: string, patch: { muted?: boolean; locked?: boolean }) =>
+    tryFetchJson<{ track: unknown; project: TimelineProject }>(
+      `/api/videolab/projects/${projectId}/tracks/${trackId}`,
+      { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(patch) },
+      () => {
+        const proj = mockProject!;
+        const tr = proj.tracks.find((t) => t.id === trackId);
+        if (tr) {
+          if (typeof patch.muted === "boolean") tr.muted = patch.muted;
+          if (typeof patch.locked === "boolean") tr.locked = patch.locked;
+        }
+        return { track: tr || {}, project: { ...proj, tracks: [...proj.tracks] } };
+      }
+    ),
+
   splitClip: (projectId: string, clipId: string, split_sec: number) =>
     tryFetchJson<{ project: TimelineProject }>(
       `/api/videolab/projects/${projectId}/clips/${clipId}/split`,

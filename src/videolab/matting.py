@@ -23,6 +23,8 @@ import json
 import os
 import shutil
 import subprocess
+
+_SUBPROC_FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 import tempfile
 import time
 from pathlib import Path
@@ -59,6 +61,7 @@ def _probe_has_alpha(video_path: Path) -> bool:
             capture_output=True,
             text=True,
             check=True,
+            creationflags=_SUBPROC_FLAGS,
         )
         streams = json.loads(res.stdout or "{}").get("streams") or []
         if not streams:
@@ -95,7 +98,7 @@ def _slice_segment(src: Path, dst: Path, start_sec: float, end_sec: float) -> Pa
         "-an",
         str(dst),
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, creationflags=_SUBPROC_FLAGS)
     return dst
 
 
@@ -141,7 +144,7 @@ def _normalize_to_vp9_alpha(
             "0",
             str(out_webm),
         ]
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, creationflags=_SUBPROC_FLAGS)
         return out_webm
 
     if detected_alpha or mode == "alpha":
@@ -168,7 +171,7 @@ def _normalize_to_vp9_alpha(
             "0",
             str(out_webm),
         ]
-        subprocess.run(cmd, check=True)
+        subprocess.run(cmd, check=True, creationflags=_SUBPROC_FLAGS)
         return out_webm
 
     # Opaque fallback (e.g. green-screen MP4 from cloud API): chromakey -> VP9-Alpha
@@ -195,7 +198,7 @@ def _normalize_to_vp9_alpha(
         "0",
         str(out_webm),
     ]
-    subprocess.run(cmd, check=True)
+    subprocess.run(cmd, check=True, creationflags=_SUBPROC_FLAGS)
     return out_webm
 
 
@@ -745,18 +748,31 @@ def matte_portrait_video(
             str(out_path),
         ]
 
+        from .commercial_ops import (
+            JobCanceledError,
+            is_current_job_canceled,
+            register_job_process,
+            unregister_job_process,
+        )
+
         dec = subprocess.Popen(dec_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, creationflags=cf)
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, creationflags=cf)
+        register_job_process(dec)
+        register_job_process(enc)
         frame_bytes = out_w * out_h * 3
         frame_count = 0
         prev_alpha: np.ndarray | None = None
         state: dict[str, Any] = {}
         engine_label = "本地 RVM 发丝抠像" if chosen_engine == "onnx" else f"本地抠像 ({chosen_engine})"
         _prog(12, f"{engine_label}准备中 ({out_w}×{out_h} · 约 {est_frames} 帧)...")
+        was_canceled = False
 
         try:
             assert dec.stdout is not None and enc.stdin is not None
             while True:
+                if frame_count % 5 == 0 and is_current_job_canceled():
+                    was_canceled = True
+                    raise JobCanceledError("用户已取消人像抠像")
                 raw = dec.stdout.read(frame_bytes)
                 if len(raw) < frame_bytes:
                     break
@@ -772,6 +788,14 @@ def matte_portrait_video(
                     pct = 12 + int(round(min(1.0, frame_count / max(1, est_frames)) * 84))
                     _prog(min(96, pct), f"{engine_label} ({frame_count}/{est_frames} 帧)...")
         finally:
+            unregister_job_process(dec)
+            unregister_job_process(enc)
+            if was_canceled:
+                for pr in (dec, enc):
+                    try:
+                        pr.terminate()
+                    except Exception:
+                        pass
             if dec.stdout:
                 dec.stdout.close()
             if enc.stdin:
@@ -783,7 +807,7 @@ def matte_portrait_video(
                     state["mp_seg"].close()
                 except Exception:
                     pass
-            if enc_rc != 0:
+            if not was_canceled and enc_rc != 0:
                 raise RuntimeError(f"VP9-Alpha 抠像视频编码失败 (exit={enc_rc})")
         _prog(100, f"{engine_label}完成 ({frame_count} 帧)")
 

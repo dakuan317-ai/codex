@@ -8,6 +8,8 @@ import platform
 import re
 import shutil
 import subprocess
+
+_SUBPROC_FLAGS = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
 import threading
 from pathlib import Path
 from typing import Any, Callable
@@ -362,6 +364,7 @@ def _stage_storyboard_assets(
                     subprocess.run(
                         ["ffmpeg", "-y", "-v", "error", "-i", str(speaker_path), "-frames:v", "1", "-vf", "scale=160:-2", str(probe_jpg)],
                         check=False,
+                        creationflags=_SUBPROC_FLAGS,
                     )
                     if probe_jpg.exists():
                         arr = np.asarray(Image.open(probe_jpg).convert("RGB"), dtype=np.int16)
@@ -457,6 +460,7 @@ def render_videolab_storyboard(
                                 str(extracted_wav),
                             ],
                             check=True,
+                            creationflags=_SUBPROC_FLAGS,
                         )
                         if extracted_wav.exists() and extracted_wav.stat().st_size > 128:
                             raw_voice = str(extracted_wav)
@@ -571,8 +575,25 @@ def render_videolab_storyboard(
             return c
 
         def _exec_render(cmd_args: list[str]) -> tuple[int, list[str]]:
+            from .commercial_ops import (
+                JobCanceledError,
+                is_current_job_canceled,
+                register_job_process,
+                unregister_job_process,
+            )
+
+            if is_current_job_canceled():
+                raise JobCanceledError("用户已取消渲染")
             if on_progress is None:
-                r = subprocess.run(cmd_args, cwd=str(studio_dir), capture_output=True, text=True, encoding="utf-8", errors="replace")
+                r = subprocess.run(
+                    cmd_args,
+                    cwd=str(studio_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    creationflags=_SUBPROC_FLAGS,
+                )
                 return r.returncode, (r.stdout + "\n" + r.stderr).splitlines()
             gpu_label = f" · GPU({hw['gpu_name']})" if hw["has_gpu"] else f" · CPU×{hw['concurrency']}"
             on_progress(18, f"正在启动 Remotion ({comp} · {'母带 CRF17' if is_master else '预览 CRF24'}{gpu_label})...")
@@ -584,18 +605,29 @@ def render_videolab_storyboard(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=_SUBPROC_FLAGS,
             )
+            register_job_process(proc)
             out_lines: list[str] = []
-            assert proc.stdout is not None
-            for raw in proc.stdout:
-                line = raw.strip()
-                if line:
-                    out_lines.append(line)
-                    m = re.search(r"Rendered\s+(\d+)/(\d+)", line)
-                    if m:
-                        done, tot = int(m.group(1)), max(1, int(m.group(2)))
-                        on_progress(min(94, 18 + int(done * 74 / tot)), f"Remotion 帧渲染 {done}/{tot}")
-            return proc.wait(), out_lines
+            try:
+                assert proc.stdout is not None
+                for raw in proc.stdout:
+                    if is_current_job_canceled():
+                        proc.terminate()
+                        raise JobCanceledError("用户已取消渲染")
+                    line = raw.strip()
+                    if line:
+                        out_lines.append(line)
+                        m = re.search(r"Rendered\s+(\d+)/(\d+)", line)
+                        if m:
+                            done, tot = int(m.group(1)), max(1, int(m.group(2)))
+                            on_progress(min(94, 18 + int(done * 74 / tot)), f"Remotion 帧渲染 {done}/{tot}")
+                rc_val = proc.wait()
+                if is_current_job_canceled():
+                    raise JobCanceledError("用户已取消渲染")
+                return rc_val, out_lines
+            finally:
+                unregister_job_process(proc)
 
         rc, lines = _exec_render(_build_render_cmd(hw["gl"], hw["hardware_acceleration"]))
         # Automatic seamless GPU -> CPU fallback if a local graphics driver rejects ANGLE/NVENC
@@ -699,7 +731,7 @@ def render_videolab_still(
 
         r = subprocess.run(_build_still_cmd(hw["gl"]), cwd=str(studio_dir), capture_output=True)
         if r.returncode != 0 and hw["gl"] != "auto":
-            subprocess.run(_build_still_cmd("auto"), cwd=str(studio_dir), check=True, capture_output=True)
+            subprocess.run(_build_still_cmd("auto"), cwd=str(studio_dir), check=True, capture_output=True, creationflags=_SUBPROC_FLAGS)
         elif r.returncode != 0:
             raise subprocess.CalledProcessError(r.returncode, r.args, output=r.stdout, stderr=r.stderr)
     finally:

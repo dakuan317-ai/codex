@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sqlite3
 import threading
 import time
@@ -273,18 +274,93 @@ def update_job(
             conn.close()
 
 
+class JobCanceledError(RuntimeError):
+    """Raised inside a background worker when the user cancels the active job."""
+
+
+_JOB_CTX = threading.local()
+_PROC_LOCK = threading.Lock()
+_ACTIVE_PROCS: dict[str, list[Any]] = {}
+
+
+def current_job_id() -> str:
+    return str(getattr(_JOB_CTX, "job_id", "") or "")
+
+
+def is_current_job_canceled() -> bool:
+    jid = current_job_id()
+    if not jid:
+        return False
+    ws = getattr(_JOB_CTX, "workspace_dir", None)
+    return is_job_cancel_requested(jid, ws)
+
+
+def register_job_process(proc: Any) -> None:
+    jid = current_job_id()
+    if not jid or proc is None:
+        return
+    with _PROC_LOCK:
+        _ACTIVE_PROCS.setdefault(jid, []).append(proc)
+
+
+def unregister_job_process(proc: Any) -> None:
+    jid = current_job_id()
+    if not jid or proc is None:
+        return
+    with _PROC_LOCK:
+        procs = _ACTIVE_PROCS.get(jid)
+        if procs and proc in procs:
+            procs.remove(proc)
+        if procs == []:
+            _ACTIVE_PROCS.pop(jid, None)
+
+
+def _kill_proc_tree(proc: Any) -> None:
+    try:
+        if proc.poll() is not None:
+            return
+        if os.name == "nt" and getattr(proc, "pid", None):
+            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=cf,
+                check=False,
+            )
+        else:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.5)
+            except Exception:
+                proc.kill()
+    except Exception:
+        pass
+
+
+def terminate_job_processes(job_id: str) -> int:
+    with _PROC_LOCK:
+        procs = list(_ACTIVE_PROCS.get(job_id, []))
+    killed = 0
+    for proc in procs:
+        _kill_proc_tree(proc)
+        killed += 1
+    return killed
+
+
 def request_cancel_job(job_id: str, workspace_dir: str | Path | None = None) -> dict[str, Any] | None:
     now = time.time()
     with _LOCK:
         conn = _connect(workspace_dir)
         try:
             conn.execute(
-                "UPDATE jobs SET cancel_requested=1, step='正在安全取消任务（保留已完成分段，停止后续扣费）...', updated_at=? WHERE job_id=?",
+                "UPDATE jobs SET cancel_requested=1, step='正在终止后台进程并安全取消任务...', updated_at=? WHERE job_id=?",
                 (now, job_id),
             )
             conn.commit()
         finally:
             conn.close()
+    terminate_job_processes(job_id)
     return get_job(job_id, workspace_dir)
 
 
@@ -352,14 +428,26 @@ def run_background_job(
         update_job(jid, progress=pct, step=msg, workspace_dir=workspace_dir)
 
     def _worker() -> None:
+        _JOB_CTX.job_id = jid
+        _JOB_CTX.workspace_dir = workspace_dir
         try:
             res = fn(_on_prog)
             if is_job_cancel_requested(jid, workspace_dir):
                 update_job(jid, status="canceled", step="任务已取消", workspace_dir=workspace_dir)
             else:
                 update_job(jid, status="completed", progress=100, step="任务已完成", result=res, workspace_dir=workspace_dir)
+        except JobCanceledError:
+            update_job(jid, status="canceled", step="用户已取消任务", workspace_dir=workspace_dir)
         except Exception as exc:
-            update_job(jid, status="failed", error=str(exc), step=f"执行失败：{exc}", workspace_dir=workspace_dir)
+            if is_job_cancel_requested(jid, workspace_dir):
+                update_job(jid, status="canceled", step="用户已取消任务", workspace_dir=workspace_dir)
+            else:
+                update_job(jid, status="failed", error=str(exc), step=f"执行失败：{exc}", workspace_dir=workspace_dir)
+        finally:
+            with _PROC_LOCK:
+                _ACTIVE_PROCS.pop(jid, None)
+            _JOB_CTX.job_id = ""
+            _JOB_CTX.workspace_dir = None
 
     t = threading.Thread(target=_worker, name=f"vl-{kind}-{jid}", daemon=True)
     t.start()
