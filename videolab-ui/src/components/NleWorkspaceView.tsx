@@ -50,6 +50,7 @@ import { playSynthSfx, stopSynthBgm, toggleSynthBgm } from "../audioSynth";
 import { computeMagneticSnap } from "../lib/timelineSnap";
 
 interface Props {
+  isActive?: boolean;
   project: TimelineProject | null;
   onProjectChange: (p: TimelineProject) => void;
   recipes: ShotcraftRecipe[];
@@ -88,6 +89,7 @@ const TRACK_COLORS: Record<string, string> = {
 };
 
 export const NleWorkspaceView: React.FC<Props> = ({
+  isActive = true,
   project,
   onProjectChange,
   recipes,
@@ -171,18 +173,80 @@ export const NleWorkspaceView: React.FC<Props> = ({
   const palette = styleRules?.palette || activePreset?.palette;
   const totalSec = Math.max(project?.duration_sec || 0, table.duration_sec || 12, 6);
 
-  // Active V1 clip at current playhead for real-time multi-clip synchronized video playback
+  // Active multi-track clips at current playhead for real-time synchronized V1+V2+V3+V4+A1+A3 playback
   const v1Track = useMemo(() => project?.tracks.find((t) => t.id === "V1"), [project]);
+  const v2Track = useMemo(() => project?.tracks.find((t) => t.id === "V2"), [project]);
+  const v3Track = useMemo(() => project?.tracks.find((t) => t.id === "V3"), [project]);
+  const v4Track = useMemo(() => project?.tracks.find((t) => t.id === "V4"), [project]);
+  const a1Track = useMemo(() => project?.tracks.find((t) => t.id === "A1"), [project]);
+  const a3Track = useMemo(() => project?.tracks.find((t) => t.id === "A3"), [project]);
+
   const activeV1Clip = useMemo(() => {
     if (!v1Track || v1Track.muted) return null;
-    // Note: V1 clips may have muted=true when audio is separated onto A1; muted controls audio, not video visibility.
     return v1Track.clips.find((c) => playheadSec >= c.start_sec && playheadSec <= c.end_sec) || null;
   }, [v1Track, playheadSec]);
+
+  const activeV2Clip = useMemo(() => {
+    if (!v2Track || v2Track.muted) return null;
+    return v2Track.clips.find((c) => playheadSec >= c.start_sec && playheadSec <= c.end_sec) || null;
+  }, [v2Track, playheadSec]);
+
+  const activeV3Clip = useMemo(() => {
+    if (!v3Track || v3Track.muted) return null;
+    return v3Track.clips.find((c) => playheadSec >= c.start_sec && playheadSec <= c.end_sec) || null;
+  }, [v3Track, playheadSec]);
+
+  const activeV4Clip = useMemo(() => {
+    if (!v4Track || v4Track.muted) return null;
+    return v4Track.clips.find((c) => playheadSec >= c.start_sec && playheadSec <= c.end_sec) || null;
+  }, [v4Track, playheadSec]);
+
+  const activeA1Clip = useMemo(() => {
+    if (!a1Track || a1Track.muted) return null;
+    return a1Track.clips.find((c) => playheadSec >= c.start_sec && playheadSec <= c.end_sec) || null;
+  }, [a1Track, playheadSec]);
+
+  const activeRow = useMemo(
+    () => table.rows.find((r) => playheadSec >= r.start && playheadSec <= r.end) || table.rows[0],
+    [table.rows, playheadSec]
+  );
 
   const activeV1SourceTime = useMemo(() => {
     if (!activeV1Clip) return 0;
     return Number(((activeV1Clip.trim_in_sec || 0) + Math.max(0, playheadSec - activeV1Clip.start_sec)).toFixed(2));
   }, [activeV1Clip, playheadSec]);
+
+  const activeA1SourceTime = useMemo(() => {
+    if (!activeA1Clip) return playheadSec;
+    return Number(((activeA1Clip.trim_in_sec || 0) + Math.max(0, playheadSec - activeA1Clip.start_sec)).toFixed(2));
+  }, [activeA1Clip, playheadSec]);
+
+  // Resolve playable stream URLs automatically from bridgedMedia OR track source_path OR planning table
+  const effectiveVideoUrl = useMemo(() => {
+    if (localVideoUrl) return localVideoUrl;
+    if (bridgedMedia?.avatar_url) return bridgedMedia.avatar_url;
+    const rawSpk = activeV1Clip?.source_path || v1Track?.clips[0]?.source_path || table.speaker_src || "";
+    return videolabApi.mediaStreamUrl(rawSpk);
+  }, [localVideoUrl, bridgedMedia?.avatar_url, activeV1Clip?.source_path, v1Track, table.speaker_src]);
+
+  const effectiveAudioUrl = useMemo(() => {
+    if (bridgedMedia?.audio_url) return bridgedMedia.audio_url;
+    const rawAud = activeA1Clip?.source_path || a1Track?.clips[0]?.source_path || table.audio_src || "";
+    return videolabApi.mediaStreamUrl(rawAud);
+  }, [bridgedMedia?.audio_url, activeA1Clip?.source_path, a1Track, table.audio_src]);
+
+  const effectiveBgmUrl = useMemo(() => {
+    if (bridgedMedia?.bgm_url) return bridgedMedia.bgm_url;
+    const rawBgm = a3Track?.clips[0]?.source_path || table.bgm_path || "";
+    return videolabApi.mediaStreamUrl(rawBgm);
+  }, [bridgedMedia?.bgm_url, a3Track, table.bgm_path]);
+
+  const activeV2MediaUrl = useMemo(() => {
+    const raw = activeV2Clip?.source_path || String((activeV2Clip?.metadata as Record<string, unknown> | undefined)?.row_data && ((activeV2Clip?.metadata as Record<string, Record<string, unknown>>).row_data?.media_src || "")) || "";
+    return videolabApi.mediaStreamUrl(raw);
+  }, [activeV2Clip]);
+
+  const isPortraitCanvas = (project?.height || table.height || 1080) > (project?.width || table.width || 1920);
 
   // Extract real audio waveform peaks & filmstrip frames directly in browser from local MP4
   const extractLocalMediaVisuals = (file: File, objectUrl: string) => {
@@ -267,13 +331,25 @@ export const NleWorkspaceView: React.FC<Props> = ({
   }, [isPlaying, totalSec]);
 
   const bridgedAudioRef = useRef<HTMLAudioElement | null>(null);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // Auto-mount Digital Human MP4 + A1 Dry Vocal Waveform when bridged from Script & Avatar Studio
+  // Pause audio/video cleanly if user switches to another top tab
+  useEffect(() => {
+    if (!isActive && isPlaying) {
+      setIsPlaying(false);
+    }
+  }, [isActive, isPlaying]);
+
+  // Auto-mount bridged speaker video + A1 waveform when imported from Script Studio or Planning Table
   useEffect(() => {
     if (!bridgedMedia) return;
     if (bridgedMedia.avatar_url) {
-      setLocalVideoUrl(`${bridgedMedia.avatar_url}?t=${Date.now()}`);
-      setLocalVideoName(`数字人口播 (${bridgedMedia.draft_id})`);
+      const sep = bridgedMedia.avatar_url.includes("?") ? "&" : "?";
+      setLocalVideoUrl(`${bridgedMedia.avatar_url}${sep}t=${Date.now()}`);
+      setLocalVideoName(
+        bridgedMedia.draft_id.startsWith("planning_to_nle") ? "编排表口播主轨" : `数字人口播 (${bridgedMedia.draft_id})`
+      );
+      setPlayheadSec(0);
     }
     if (bridgedMedia.waveform && bridgedMedia.waveform.length >= 16) {
       setWaveformPeaks(bridgedMedia.waveform);
@@ -287,40 +363,68 @@ export const NleWorkspaceView: React.FC<Props> = ({
     }
   }, [bridgedMedia]);
 
-  // Synchronize bridged A1 dry vocal <audio> element with NLE playhead & playback
+  // Synchronize A1 dry vocal <audio> element with NLE playhead & playback
   useEffect(() => {
     const aud = bridgedAudioRef.current;
-    if (!aud || !bridgedMedia?.audio_url) return;
-    const a1Track = project?.tracks.find((t) => t.id === "A1");
-    if (a1Track?.muted) {
+    if (!aud || !effectiveAudioUrl) return;
+    const hasA1Clips = (a1Track?.clips.length || 0) > 0;
+    if (a1Track?.muted || (hasA1Clips && !activeA1Clip)) {
       if (!aud.paused) aud.pause();
       return;
     }
-    if (isPlaying) {
-      if (Math.abs(aud.currentTime - playheadSec) > 0.22) {
+    aud.volume = Math.max(0, Math.min(1, activeA1Clip?.volume ?? 1.0));
+    const targetTime = activeA1SourceTime;
+    if (isPlaying && isActive) {
+      if (aud.readyState >= 1 && Math.abs(aud.currentTime - targetTime) > 0.28) {
         try {
-          aud.currentTime = playheadSec;
+          aud.currentTime = targetTime;
         } catch {
-          // ignore
+          // ignore before metadata
         }
       }
       if (aud.paused) aud.play().catch(() => {});
     } else {
       if (!aud.paused) aud.pause();
-      if (Math.abs(aud.currentTime - playheadSec) > 0.05) {
+      if (aud.readyState >= 1 && Math.abs(aud.currentTime - targetTime) > 0.06) {
         try {
-          aud.currentTime = playheadSec;
+          aud.currentTime = targetTime;
         } catch {
           // ignore
         }
       }
     }
-  }, [bridgedMedia, playheadSec, isPlaying, project]);
+  }, [effectiveAudioUrl, playheadSec, isPlaying, isActive, a1Track, activeA1Clip, activeA1SourceTime]);
+
+  // Synchronize A3 BGM <audio> element with NLE playhead & volume
+  useEffect(() => {
+    const bgm = bgmAudioRef.current;
+    if (!bgm || !effectiveBgmUrl) return;
+    const vol = typeof table.bgm_volume === "number" ? table.bgm_volume : 0.06;
+    if (a3Track?.muted || vol <= 0.001) {
+      if (!bgm.paused) bgm.pause();
+      return;
+    }
+    bgm.volume = Math.max(0, Math.min(0.5, vol));
+    if (isPlaying && isActive) {
+      const dur = Number.isFinite(bgm.duration) && bgm.duration > 0.2 ? bgm.duration : 0;
+      const target = dur > 0 ? playheadSec % dur : playheadSec;
+      if (bgm.readyState >= 1 && Math.abs(bgm.currentTime - target) > 0.35) {
+        try {
+          bgm.currentTime = target;
+        } catch {
+          // ignore
+        }
+      }
+      if (bgm.paused) bgm.play().catch(() => {});
+    } else {
+      if (!bgm.paused) bgm.pause();
+    }
+  }, [effectiveBgmUrl, playheadSec, isPlaying, isActive, a3Track, table.bgm_volume]);
 
   // Real-time Multi-Clip V1 Synchronized <video> Playback Engine
   useEffect(() => {
     const vid = localVideoRef.current;
-    if (!vid || !localVideoUrl) return;
+    if (!vid || !effectiveVideoUrl) return;
     const hasV1Clips = (v1Track?.clips.length || 0) > 0;
     if (hasV1Clips && !activeV1Clip) {
       if (!vid.paused) vid.pause();
@@ -328,9 +432,9 @@ export const NleWorkspaceView: React.FC<Props> = ({
     }
     const dur = Number.isFinite(vid.duration) && vid.duration > 0.1 ? vid.duration : 0;
     const rawTarget = activeV1Clip ? activeV1SourceTime : playheadSec;
-    const targetTime = dur > 0 ? rawTarget % dur : rawTarget;
-    if (isPlaying) {
-      if (Math.abs(vid.currentTime - targetTime) > 0.22) {
+    const targetTime = dur > 0 ? Math.min(dur - 0.02, rawTarget % dur) : rawTarget;
+    if (isPlaying && isActive) {
+      if (vid.readyState >= 1 && Math.abs(vid.currentTime - targetTime) > 0.28) {
         try {
           vid.currentTime = targetTime;
         } catch {
@@ -340,7 +444,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
       if (vid.paused) vid.play().catch(() => {});
     } else {
       if (!vid.paused) vid.pause();
-      if (Math.abs(vid.currentTime - targetTime) > 0.04) {
+      if (vid.readyState >= 1 && Math.abs(vid.currentTime - targetTime) > 0.05) {
         try {
           vid.currentTime = targetTime;
         } catch {
@@ -348,7 +452,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
         }
       }
     }
-  }, [localVideoUrl, playheadSec, isPlaying, activeV1Clip, activeV1SourceTime, v1Track]);
+  }, [effectiveVideoUrl, playheadSec, isPlaying, isActive, activeV1Clip, activeV1SourceTime, v1Track]);
 
   const faceBox = table.face_box || {
     detected: false,
@@ -1377,23 +1481,29 @@ export const NleWorkspaceView: React.FC<Props> = ({
             ) : (
               <div
                 ref={monitorBoxRef}
-                className="relative w-full max-w-[780px] aspect-video rounded-md overflow-hidden border border-border shadow-lg flex items-center justify-center"
+                className={`relative rounded-md overflow-hidden border border-border shadow-lg flex items-center justify-center ${
+                  isPortraitCanvas ? "h-full max-h-[420px] aspect-[9/16]" : "w-full max-w-[780px] aspect-video"
+                }`}
                 style={{
                   backgroundColor: palette?.bg_primary || "#0F172A",
                   backgroundImage: activeTextureCss?.bg || "radial-gradient(rgba(245,197,24,0.16) 1.5px, transparent 1.5px)",
                   backgroundSize: activeTextureCss?.size || "16px 16px",
                 }}
               >
-                {bridgedMedia?.audio_url && (
-                  <audio ref={bridgedAudioRef} src={bridgedMedia.audio_url} className="hidden" />
+                {effectiveAudioUrl && (
+                  <audio ref={bridgedAudioRef} src={effectiveAudioUrl} preload="auto" className="hidden" />
                 )}
-                {localVideoUrl && (
+                {effectiveBgmUrl && (
+                  <audio ref={bgmAudioRef} src={effectiveBgmUrl} preload="auto" loop className="hidden" />
+                )}
+                {effectiveVideoUrl && (
                   <>
                     <video
                       ref={localVideoRef}
-                      src={localVideoUrl}
+                      src={effectiveVideoUrl}
+                      preload="auto"
                       playsInline
-                      muted={Boolean(activeV1Clip?.muted)}
+                      muted={Boolean(effectiveAudioUrl ? !a1Track?.muted : v1Track?.muted)}
                       style={
                         activeV1Clip
                           ? {
@@ -1405,7 +1515,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
                             }
                           : undefined
                       }
-                      className={`absolute object-contain bg-black transition-[opacity] duration-75 ${
+                      className={`absolute object-cover bg-black transition-[opacity] duration-75 ${
                         (v1Track?.clips.length || 0) > 0 && !activeV1Clip
                           ? "opacity-0 pointer-events-none inset-0 w-full h-full"
                           : activeV1Clip
@@ -1420,14 +1530,64 @@ export const NleWorkspaceView: React.FC<Props> = ({
                         </span>
                       </div>
                     )}
-                    <div className="pointer-events-none absolute left-2.5 top-2.5 z-20 rounded bg-black/75 border border-emerald-400/40 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
-                      {activeV1Clip
-                        ? `🎬 V1 同步实播: ${activeV1Clip.name} · 源 ${activeV1SourceTime.toFixed(2)}s`
-                        : (v1Track?.clips.length || 0) > 0
-                          ? "🎬 V1 同步实播: 空隙黑场"
-                          : `🎬 本机视频预览 @${playheadSec.toFixed(2)}s`}
+                    <div className="pointer-events-none absolute left-2 top-2 z-20 flex flex-wrap items-center gap-1.5">
+                      <span className="rounded bg-black/75 border border-emerald-400/40 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                        {activeV1Clip
+                          ? `🎬 V1 ${activeV1SourceTime.toFixed(2)}s`
+                          : (v1Track?.clips.length || 0) > 0
+                            ? "🎬 V1 空隙"
+                            : `🎬 @${playheadSec.toFixed(2)}s`}
+                      </span>
+                      <span className="rounded bg-black/75 border border-sky-400/40 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+                        {effectiveAudioUrl && !a1Track?.muted ? "🔊 A1 人声" : !v1Track?.muted ? "🔊 原片音轨" : "🔇 静音"}
+                      </span>
                     </div>
                   </>
+                )}
+
+                {/* Real-time V2 Active Shot / User Asset Preview Overlay (updates dynamically with playhead!) */}
+                {activeV2Clip && (
+                  <div className="pointer-events-none absolute inset-x-3 top-10 z-20 flex flex-col items-center gap-1.5">
+                    {activeV2MediaUrl && activeV2Clip.media_type === "image" ? (
+                      <div className="w-[88%] rounded-lg overflow-hidden border-2 border-amber-400/80 bg-slate-950/90 shadow-2xl">
+                        <img src={activeV2MediaUrl} alt={activeV2Clip.name} className="w-full max-h-[180px] object-cover" />
+                        <div className="px-2 py-0.5 text-[10px] font-mono text-amber-200 bg-black/80 flex justify-between">
+                          <span className="truncate">🖼️ V2 {activeV2Clip.name}</span>
+                          <span className="shrink-0 ml-2">{String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || activeV2Clip.label)}</span>
+                        </div>
+                      </div>
+                    ) : String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || "") !== "clean_talk" ? (
+                      <div className="max-w-[90%] rounded-md border border-amber-400/60 bg-slate-950/78 backdrop-blur-sm px-2.5 py-1.5 text-center shadow-xl">
+                        <div className="text-[9px] font-mono uppercase tracking-wider text-amber-300">
+                          V2 动效 · {String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || activeV2Clip.label)}
+                        </div>
+                        <div className="text-xs font-bold text-white truncate max-w-[260px]">
+                          {String((activeV2Clip.metadata as Record<string, unknown>)?.title || activeV2Clip.name)}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
+                {/* Real-time V3 Active Keyword Sticker Pill */}
+                {activeV3Clip && (
+                  <div className="pointer-events-none absolute right-3 top-10 z-25 rounded bg-amber-400 text-slate-950 font-black text-xs px-2 py-0.5 shadow-lg border border-slate-950">
+                    {String((activeV3Clip.metadata as Record<string, unknown>)?.text || activeV3Clip.name)}
+                  </div>
+                )}
+
+                {/* Real-time V4 Active Subtitle Bar (tracks playheadSec live!) */}
+                {(activeV4Clip || activeRow?.subtitle) && (
+                  <div className="pointer-events-none absolute inset-x-3 bottom-3 z-25 flex justify-center">
+                    <div className="rounded bg-black/80 border border-white/15 px-3 py-1 text-center text-xs font-bold text-white shadow-lg max-w-[94%] line-clamp-2">
+                      {String(
+                        (activeV4Clip?.metadata as Record<string, unknown> | undefined)?.text ||
+                          activeV4Clip?.name ||
+                          activeRow?.subtitle ||
+                          ""
+                      )}
+                    </div>
+                  </div>
                 )}
                 {showSafeZone && (
                   <div
@@ -1457,25 +1617,27 @@ export const NleWorkspaceView: React.FC<Props> = ({
                   </div>
                 )}
 
-                {!localVideoUrl && (
+                {!effectiveVideoUrl && (
                   <div
-                    className="w-[62%] rounded-md border-4 border-slate-950 p-5 shadow-2xl -rotate-1 pointer-events-none"
+                    className="w-[74%] rounded-md border-4 border-slate-950 p-4 shadow-2xl -rotate-1 pointer-events-none"
                     style={{ backgroundColor: palette?.accent || "#F5C518", color: "#0F172A" }}
                   >
                     <div className="text-[10px] font-mono font-bold tracking-widest border-b-2 border-slate-950 pb-1 mb-2 flex justify-between">
-                      <span>VIDEOLAB // {stylePreset.toUpperCase()}</span>
+                      <span>#{activeRow?.row_id || 1} // {activeRow?.component_type || stylePreset}</span>
                       <span>@{playheadSec.toFixed(2)}s</span>
                     </div>
-                    <div className="text-2xl font-black leading-tight">{table.rows[0]?.title || "AI 导演全自动剪辑"}</div>
-                    <div className="mt-2 bg-white border-2 border-slate-950 px-2.5 py-1 text-xs font-bold">
-                      关键词「{table.rows[0]?.trigger_word || "核心痛点"}」毫秒精准砸屏
+                    <div className="text-lg font-black leading-tight">{activeRow?.title || "AI 导演全自动剪辑"}</div>
+                    <div className="mt-2 bg-white border-2 border-slate-950 px-2 py-1 text-[11px] font-bold line-clamp-2">
+                      {activeRow?.subtitle || "尚未载入视频源，请先在「对标编排表」导入视频"}
                     </div>
-                    <div
-                      className="inline-block mt-2.5 px-3 py-1 text-sm font-black text-white -rotate-3 border-2 border-white shadow"
-                      style={{ backgroundColor: palette?.danger || "#E11D48" }}
-                    >
-                      {table.rows[0]?.trigger_word || "核心痛点"}
-                    </div>
+                    {activeRow?.trigger_word && (
+                      <div
+                        className="inline-block mt-2 px-2.5 py-0.5 text-xs font-black text-white -rotate-2 border-2 border-white shadow"
+                        style={{ backgroundColor: palette?.danger || "#E11D48" }}
+                      >
+                        {activeRow.trigger_word}
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -1508,8 +1670,8 @@ export const NleWorkspaceView: React.FC<Props> = ({
                   />
                 </div>
 
-                {!localVideoUrl && (
-                  <div className="absolute left-5 bottom-5 w-36 h-24 rounded-lg border-2 border-amber-400 bg-slate-900/90 flex flex-col items-center justify-center text-[10px] font-mono text-fg-2 shadow-xl pointer-events-none">
+                {!effectiveVideoUrl && (
+                  <div className="absolute left-3 bottom-12 w-36 h-24 rounded-lg border-2 border-amber-400 bg-slate-900/90 flex flex-col items-center justify-center text-[10px] font-mono text-fg-2 shadow-xl pointer-events-none">
                     <span className="text-accent font-bold">● ON AIR</span>
                     <span>{table.speaker_has_alpha ? "ALPHA 透明人像" : "SPEAKER PIP"}</span>
                   </div>

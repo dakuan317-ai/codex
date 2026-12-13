@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 import sys
 import uuid
 from pathlib import Path
@@ -347,6 +348,53 @@ def serve_workspace_file(rel_path: str) -> FileResponse:
         raise HTTPException(status_code=403, detail="禁止越界访问工作区以外的文件")
     if not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
+    return FileResponse(str(target))
+
+
+_STREAMABLE_MEDIA_EXTS = {
+    ".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi",
+    ".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif",
+}
+
+
+def _path_to_media_url(raw_path: str) -> str:
+    """Convert any safe local media path to a browser-playable URL (preferring /api/videolab/files/)."""
+    from urllib.parse import quote
+
+    if not raw_path or not raw_path.strip():
+        return ""
+    cleaned = raw_path.strip()
+    if cleaned.startswith(("http://", "https://", "/api/videolab/")):
+        return cleaned
+    try:
+        target = Path(cleaned).resolve()
+        if not target.exists() or not target.is_file():
+            return ""
+        root_res = VIDEOLAB_ROOT.resolve()
+        try:
+            rel = target.relative_to(root_res).as_posix()
+            return f"/api/videolab/files/{rel}"
+        except ValueError:
+            if target.suffix.lower() in _STREAMABLE_MEDIA_EXTS:
+                return f"/api/videolab/media/stream?path={quote(str(target))}"
+            return ""
+    except Exception:
+        return ""
+
+
+@app.get("/api/videolab/media/stream")
+def stream_local_media(path: str) -> FileResponse:
+    """Safely stream an approved local video/audio/image file (supports HTTP Range seeking for NLE playback)."""
+    try:
+        safe = _guard_local_path(path)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    target = Path(safe).resolve()
+    if target.suffix.lower() not in _STREAMABLE_MEDIA_EXTS:
+        raise HTTPException(status_code=403, detail="仅允许播放音视频或图片媒体文件")
+    if not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="媒体文件不存在")
     return FileResponse(str(target))
 
 
@@ -1029,7 +1077,31 @@ def planning_to_nle_endpoint(req: PlanningToNleReq) -> dict[str, Any]:
         )
         rep = preflight_project(proj, auto_fix=True)
         engine.save_project(proj)
-        return {"project": proj.model_dump(), "preflight": rep.model_dump()}
+        from .matting import _probe_has_alpha
+
+        # Resolve actual V1/A1/A3 media URLs from the created project so NLE monitor plays both video & audio immediately
+        v1_src = safe_spk
+        a1_src = safe_aud
+        a3_src = safe_bgm
+        for tr in proj.tracks:
+            if tr.id == "V1" and tr.clips and not v1_src:
+                v1_src = tr.clips[0].source_path
+            elif tr.id == "A1" and tr.clips and not a1_src:
+                a1_src = tr.clips[0].source_path
+            elif tr.id == "A3" and tr.clips and not a3_src:
+                a3_src = tr.clips[0].source_path
+        has_alpha = bool(v1_src and Path(v1_src).exists() and _probe_has_alpha(Path(v1_src)))
+        return {
+            "project": proj.model_dump(),
+            "preflight": rep.model_dump(),
+            "speaker_src": v1_src,
+            "audio_src": a1_src,
+            "bgm_path": a3_src,
+            "speaker_url": _path_to_media_url(v1_src),
+            "audio_url": _path_to_media_url(a1_src),
+            "bgm_url": _path_to_media_url(a3_src),
+            "speaker_has_alpha": has_alpha,
+        }
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     except Exception as exc:
@@ -1832,8 +1904,26 @@ def matte_portrait_async(req: PortraitMattingReq) -> dict[str, Any]:
             max_duration_sec=req.max_duration_sec,
             on_progress=on_prog,
         )
+        from .matting import _probe_has_alpha
+
         rel = out_webm.relative_to(VIDEOLAB_ROOT).as_posix()
         res["download_url"] = f"/api/videolab/files/{rel}"
+        res["has_real_alpha"] = bool(out_webm.exists() and _probe_has_alpha(out_webm))
+        preview_png = VIDEOLAB_ROOT / "matting" / f"portrait_{run_id}_preview.png"
+        try:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-c:v", "libvpx-vp9", "-i", str(out_webm),
+                    "-frames:v", "1", "-vf", "scale=360:-2",
+                    str(preview_png),
+                ],
+                check=False,
+            )
+            if preview_png.exists() and preview_png.stat().st_size > 200:
+                res["preview_url"] = f"/api/videolab/files/{preview_png.relative_to(VIDEOLAB_ROOT).as_posix()}"
+        except Exception:
+            pass
         on_prog(100, "人像透明抠像完成")
         return res
 

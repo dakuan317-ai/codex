@@ -350,10 +350,45 @@ def _stage_storyboard_assets(
             from .matting import _normalize_to_vp9_alpha, _probe_has_alpha
 
             if not _probe_has_alpha(speaker_path):
-                if on_progress:
-                    on_progress(14, "检测到绿幕视频无透明通道，正在自动转 VP9-Alpha...")
-                keyed_webm = work_dir / "speaker_keyed_alpha.webm"
-                speaker_path = _normalize_to_vp9_alpha(speaker_path, keyed_webm, bg_color_hex="0x00FF00")
+                # Only run 0x00FF00 chromakey if the video actually has a green-screen backdrop!
+                # Never silently chromakey an ordinary white-wall camera video (that leaves an opaque
+                # wall on Layer 4 covering BehindHeadTitle / motion stages!).
+                is_green_screen = False
+                try:
+                    import numpy as np
+                    from PIL import Image
+
+                    probe_jpg = work_dir / "_alpha_green_check.jpg"
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-v", "error", "-i", str(speaker_path), "-frames:v", "1", "-vf", "scale=160:-2", str(probe_jpg)],
+                        check=False,
+                    )
+                    if probe_jpg.exists():
+                        arr = np.asarray(Image.open(probe_jpg).convert("RGB"), dtype=np.int16)
+                        h_a, w_a = arr.shape[:2]
+                        border = np.concatenate([
+                            arr[: max(2, h_a // 8), :, :].reshape(-1, 3),
+                            arr[:, : max(2, w_a // 8), :].reshape(-1, 3),
+                            arr[:, -max(2, w_a // 8) :, :].reshape(-1, 3),
+                        ], axis=0)
+                        green_mask = (border[:, 1] > 140) & ((border[:, 1] - np.maximum(border[:, 0], border[:, 2])) > 45)
+                        is_green_screen = float(green_mask.mean()) >= 0.25
+                        probe_jpg.unlink(missing_ok=True)
+                except Exception:
+                    is_green_screen = False
+
+                if is_green_screen:
+                    if on_progress:
+                        on_progress(14, "检测到绿幕视频无透明通道，正在自动转 VP9-Alpha...")
+                    keyed_webm = work_dir / "speaker_keyed_alpha.webm"
+                    speaker_path = _normalize_to_vp9_alpha(speaker_path, keyed_webm, bg_color_hex="0x00FF00")
+                else:
+                    if on_progress:
+                        on_progress(14, "当前口播视频未生成透明通道，已自动回退原画构图避免背景遮挡文字")
+                    sb_copy.speaker_has_alpha = False
+                    for sc in sb_copy.scenes:
+                        if sc.speaker_shape == "cutout":
+                            sc.speaker_shape = "full" if sc.speaker_layout == "fullscreen" else "circle"
         sb_copy.speaker_src = _stage_file(speaker_path, public_assets, "speaker", asset_prefix)
     if storyboard.sticker_src and Path(storyboard.sticker_src).exists():
         sb_copy.sticker_src = _stage_file(storyboard.sticker_src, public_assets, "sticker", asset_prefix)

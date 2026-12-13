@@ -131,7 +131,13 @@ export const App: React.FC = () => {
   const [lastOutputUrl, setLastOutputUrl] = useState("");
   const [lastOutputPath, setLastOutputPath] = useState("");
   const [bridgedMedia, setBridgedMedia] = useState<BridgedMedia | null>(null);
-  const [toast, setToast] = useState("VideoLab Pro v1.2 已就绪（AI全文导演 · 专属素材池 · 编排⇄多轨双向联动）");
+  const [globalBgJob, setGlobalBgJob] = useState<{
+    jobId: string;
+    kind: string;
+    progress: number;
+    step: string;
+  } | null>(null);
+  const [toast, setToast] = useState("VideoLab Pro v1.2.2 已就绪（多轨实时音画预览 · 切屏不断渲 · 真透明抠像闭环）");
 
   useEffect(() => {
     void (async () => {
@@ -327,9 +333,46 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Main Content Area */}
-      <main className="flex-1 min-h-0 overflow-hidden">
-        {mode === "script" && (
+      {/* Persistent Global Background Job Strip — stays live even when switching tabs */}
+      {globalBgJob && (
+        <div className="shrink-0 border-b border-cyan-500/40 bg-cyan-950/50 px-3 py-1.5 flex items-center gap-3 text-xs">
+          <span className="h-2 w-2 rounded-full bg-cyan-400 animate-pulse shrink-0" />
+          <span className="font-mono text-cyan-200 shrink-0">{globalBgJob.progress}%</span>
+          <div className="w-32 h-1.5 rounded-full bg-bg-1 overflow-hidden shrink-0">
+            <div
+              className="h-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-300"
+              style={{ width: `${Math.min(100, Math.max(4, globalBgJob.progress))}%` }}
+            />
+          </div>
+          <span className="text-cyan-100 truncate flex-1">{globalBgJob.step}</span>
+          {mode !== "planning" && (
+            <button
+              type="button"
+              onClick={() => setMode("planning")}
+              className="rounded border border-cyan-400/50 bg-cyan-500/15 px-2 py-0.5 text-[11px] text-cyan-200 hover:bg-cyan-500/25 shrink-0"
+            >
+              回到编排表
+            </button>
+          )}
+          {globalBgJob.jobId && (
+            <button
+              type="button"
+              onClick={() => {
+                void videolabApi.cancelBackgroundJob(globalBgJob.jobId).then(() => {
+                  setToast("已发送取消指令，正在停止后台任务...");
+                });
+              }}
+              className="rounded border border-rose-500/50 bg-rose-500/15 px-2 py-0.5 text-[11px] text-rose-200 hover:bg-rose-500/25 shrink-0"
+            >
+              取消任务
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Main Content Area — v1.2.2: keep all 5 views mounted via CSS so tab switching NEVER drops render/edit state */}
+      <main className="flex-1 min-h-0 overflow-hidden relative">
+        <div className={mode === "script" ? "h-full" : "hidden"}>
           <ScriptAvatarView
             stylePreset={stylePreset}
             settingsInfo={settingsInfo}
@@ -342,10 +385,11 @@ export const App: React.FC = () => {
             }}
             onToast={setToast}
           />
-        )}
+        </div>
 
-        {mode === "nle" && (
+        <div className={mode === "nle" ? "h-full" : "hidden"}>
           <NleWorkspaceView
+            isActive={mode === "nle"}
             project={project}
             onProjectChange={setProject}
             recipes={recipes}
@@ -367,8 +411,9 @@ export const App: React.FC = () => {
               if (mediaPatch) {
                 setBridgedMedia((prev) => ({
                   draft_id: prev?.draft_id || "nle_synced",
-                  avatar_url: prev?.avatar_url || "",
-                  audio_url: prev?.audio_url || "",
+                  avatar_url: mediaPatch.speaker_src ? videolabApi.mediaStreamUrl(mediaPatch.speaker_src) : prev?.avatar_url || "",
+                  audio_url: mediaPatch.audio_src ? videolabApi.mediaStreamUrl(mediaPatch.audio_src) : prev?.audio_url || "",
+                  bgm_url: prev?.bgm_url || "",
                   avatar_video_path: mediaPatch.speaker_src || prev?.avatar_video_path || "",
                   alpha_video_path: mediaPatch.speaker_has_alpha ? mediaPatch.speaker_src : prev?.alpha_video_path,
                   has_real_alpha: mediaPatch.speaker_has_alpha,
@@ -384,9 +429,9 @@ export const App: React.FC = () => {
             onOpenSettings={() => setSettingsOpen(true)}
             onToast={setToast}
           />
-        )}
+        </div>
 
-        {mode === "motion" && (
+        <div className={mode === "motion" ? "h-full" : "hidden"}>
           <VibeMotionView
             recipes={recipes}
             presets={presets}
@@ -395,9 +440,9 @@ export const App: React.FC = () => {
             onRenderedOutput={(u, p) => handleRendered(u, p)}
             onToast={setToast}
           />
-        )}
+        </div>
 
-        {mode === "planning" && (
+        <div className={mode === "planning" ? "h-full" : "hidden"}>
           <PlanningView
             stylePreset={stylePreset}
             presets={presets}
@@ -412,21 +457,26 @@ export const App: React.FC = () => {
             demoMedia={demoMedia}
             bridgedMedia={bridgedMedia}
             renderRequestSeq={renderRequestSeq}
+            onBackgroundJobChange={setGlobalBgJob}
             onImportedToNle={(proj, rep, mediaPatch) => {
               setProject(proj);
               recordPreflight(rep);
               if (mediaPatch) {
+                const spkUrl = mediaPatch.speaker_url || videolabApi.mediaStreamUrl(mediaPatch.speaker_src);
+                const audUrl = mediaPatch.audio_url || videolabApi.mediaStreamUrl(mediaPatch.audio_src);
+                const bgmUrl = mediaPatch.bgm_url || videolabApi.mediaStreamUrl(mediaPatch.bgm_path);
                 setBridgedMedia((prev) => ({
-                  draft_id: prev?.draft_id || "planning_to_nle",
-                  avatar_url: prev?.avatar_url || "",
-                  audio_url: prev?.audio_url || "",
+                  draft_id: "planning_to_nle_" + Date.now(),
+                  avatar_url: spkUrl || prev?.avatar_url || "",
+                  audio_url: audUrl || prev?.audio_url || "",
+                  bgm_url: bgmUrl || "",
                   avatar_video_path: mediaPatch.speaker_src || prev?.avatar_video_path || "",
-                  alpha_video_path: mediaPatch.speaker_has_alpha ? mediaPatch.speaker_src : prev?.alpha_video_path,
+                  alpha_video_path: mediaPatch.speaker_has_alpha ? mediaPatch.speaker_src : undefined,
                   has_real_alpha: Boolean(mediaPatch.speaker_has_alpha),
                   needs_cloud_matting: !mediaPatch.speaker_has_alpha,
                   audio_path: mediaPatch.audio_src || prev?.audio_path || "",
                   green_screen: Boolean(mediaPatch.speaker_has_alpha),
-                  waveform: prev?.waveform || [],
+                  waveform: [],
                 }));
               }
               setMode("nle");
@@ -435,9 +485,9 @@ export const App: React.FC = () => {
             onOpenSettings={() => setSettingsOpen(true)}
             onToast={setToast}
           />
-        )}
+        </div>
 
-        {mode === "qa" && (
+        <div className={mode === "qa" ? "h-full" : "hidden"}>
           <VisualQAView
             preflight={preflight}
             preflightBusy={preflightBusy}
@@ -450,7 +500,7 @@ export const App: React.FC = () => {
             health={health}
             onToast={setToast}
           />
-        )}
+        </div>
       </main>
 
       {/* OpenReel Bottom Status Bar */}

@@ -2372,3 +2372,106 @@ def test_v121_audio_mix_bgm_library_typos_and_no_empty_broll(tmp_path: Path, mon
     assert client.delete("/api/videolab/bgm/..%2Fsecret").status_code in (400, 404)
     assert client.delete(f"/api/videolab/bgm/{bgm_id}").status_code == 200
     assert client.get("/api/videolab/bgm/list").json()["custom_bgm"] == []
+
+
+def test_v122_nle_playback_urls_alpha_safety_and_vision_diagnostics(tmp_path: Path, monkeypatch):
+    from PIL import Image
+
+    import videolab.ai_pipeline as aip
+    import videolab.server as srv
+    from videolab.director_pro import planning_table_to_storyboard
+    from videolab.render_bridge import _stage_storyboard_assets
+    from videolab.timeline import MultiTrackEngine
+
+    ws = tmp_path / "v122_ws"
+    ws.mkdir()
+
+    # Create white-wall opaque MP4 (NOT green-screen) + vocal WAV + BGM WAV
+    white_mp4 = tmp_path / "white_wall_speaker.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-t", "2.0", "-i", "color=c=0xF5F5F0:s=360x640:r=30",
+            "-f", "lavfi", "-t", "2.0", "-i", "sine=frequency=300:sample_rate=48000",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(white_mp4),
+        ],
+        check=True,
+    )
+    vocal_wav = ws / "ingest" / "vocal.wav"
+    vocal_wav.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", "2.0", "-i", "sine=frequency=440:sample_rate=48000", str(vocal_wav)],
+        check=True,
+    )
+    bgm_wav = ws / "bgm_library" / "bg.wav"
+    bgm_wav.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", "2.0", "-i", "sine=frequency=180:sample_rate=48000", str(bgm_wav)],
+        check=True,
+    )
+
+    # 1. /api/videolab/planning/to-nle returns playable speaker_url, audio_url, bgm_url + Range-capable media stream
+    eng = MultiTrackEngine(ws / "projects")
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    monkeypatch.setattr(srv, "engine", eng)
+    client = TestClient(app)
+
+    tbl = VisualPlanningTable(
+        title="v122_nle_test",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=2.0,
+        speaker_src=str(white_mp4),
+        audio_src=str(vocal_wav),
+        bgm_path=str(bgm_wav),
+        speaker_has_alpha=True,  # user erroneously checked alpha without matting!
+        rows=[
+            PlanningRow(
+                row_id=1, start=0.0, end=2.0, trigger_word="字在人后", trigger_time=0.5,
+                component_type="behind_head", speaker_layout="fullscreen", speaker_shape="cutout",
+                title="字在人后测试", subtitle="测试透明通道安全降级",
+            )
+        ],
+    )
+    r_nle = client.post(
+        "/api/videolab/planning/to-nle",
+        json={"planning_table": tbl.model_dump(), "speaker_src": str(white_mp4), "audio_src": str(vocal_wav), "bgm_path": str(bgm_wav)},
+    )
+    assert r_nle.status_code == 200, r_nle.text
+    body = r_nle.json()
+    assert body["speaker_url"].startswith("/api/videolab/media/stream?path=")
+    assert body["audio_url"] == "/api/videolab/files/ingest/vocal.wav"
+    assert body["bgm_url"] == "/api/videolab/files/bgm_library/bg.wav"
+    assert body["speaker_has_alpha"] is False  # verified via ffprobe, not blindly trusted!
+
+    # Media streaming endpoint serves video with HTTP Range support & blocks non-media files
+    r_vid = client.get(body["speaker_url"], headers={"Range": "bytes=0-1023"})
+    assert r_vid.status_code in (200, 206)
+    assert len(r_vid.content) > 0
+    r_aud = client.get(body["audio_url"])
+    assert r_aud.status_code == 200
+    secret_file = tmp_path / "notes.txt"
+    secret_file.write_text("secret", encoding="utf-8")
+    assert client.get(f"/api/videolab/media/stream?path={secret_file}").status_code == 403
+
+    # 2. _stage_storyboard_assets MUST downgrade opaque white-wall MP4 instead of running green-screen chromakey!
+    sb = planning_table_to_storyboard(tbl, speaker_src=str(white_mp4), speaker_has_alpha=True, workspace_dir=ws)
+    pub_assets = tmp_path / "pub_assets"
+    pub_assets.mkdir()
+    staged = _stage_storyboard_assets(sb, pub_assets, "v122", tmp_path / "stage_work")
+    assert staged.speaker_has_alpha is False
+    assert staged.scenes[0].speaker_shape == "full"
+
+    # 3. analyze_user_media_asset surfaces clear vision_error diagnostic when Vision AI fails
+    shot = tmp_path / "screen.png"
+    Image.new("RGB", (640, 360), (15, 23, 42)).save(shot)
+    monkeypatch.setattr(
+        aip,
+        "call_vision_llm_json",
+        lambda *a, **k: (None, {"provider": "openai_compat", "status": "fallback", "error": "404 model not found: gemini-2.5-flash"}),
+    )
+    asset = aip.analyze_user_media_asset(shot, workspace_dir=ws)
+    assert asset["vision_used"] is False
+    assert "gemini-2.5-flash" in asset["vision_error"]

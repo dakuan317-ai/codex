@@ -1524,6 +1524,15 @@ export const videolabApi = {
       procedural_bgm: [],
     })),
 
+  mediaStreamUrl: (localPath?: string) => {
+    if (!localPath || !localPath.trim()) return "";
+    const trimmed = localPath.trim();
+    if (trimmed.startsWith("http://") || trimmed.startsWith("https://") || trimmed.startsWith("/api/videolab/") || trimmed.startsWith("blob:")) {
+      return trimmed;
+    }
+    return `/api/videolab/media/stream?path=${encodeURIComponent(trimmed)}`;
+  },
+
   deleteBgmTrack: async (bgmId: string) => {
     const res = await fetch(`/api/videolab/bgm/${encodeURIComponent(bgmId)}`, { method: "DELETE" });
     if (!res.ok) {
@@ -1745,7 +1754,17 @@ export const videolabApi = {
     audio_src?: string;
     bgm_path?: string;
   }) =>
-    tryFetchJson<{ project: TimelineProject; preflight: PreflightReport }>(
+    tryFetchJson<{
+      project: TimelineProject;
+      preflight: PreflightReport;
+      speaker_src?: string;
+      audio_src?: string;
+      bgm_path?: string;
+      speaker_url?: string;
+      audio_url?: string;
+      bgm_url?: string;
+      speaker_has_alpha?: boolean;
+    }>(
       "/api/videolab/planning/to-nle",
       {
         method: "POST",

@@ -159,10 +159,21 @@ interface Props {
   demoMedia: { before_video: string; after_video: string } | null;
   bridgedMedia?: BridgedMedia | null;
   renderRequestSeq?: number;
+  onBackgroundJobChange?: (
+    job: { jobId: string; kind: string; progress: number; step: string } | null
+  ) => void;
   onImportedToNle?: (
     proj: TimelineProject,
     rep: PreflightReport,
-    mediaPatch?: { speaker_src?: string; audio_src?: string; speaker_has_alpha?: boolean }
+    mediaPatch?: {
+      speaker_src?: string;
+      audio_src?: string;
+      bgm_path?: string;
+      speaker_url?: string;
+      audio_url?: string;
+      bgm_url?: string;
+      speaker_has_alpha?: boolean;
+    }
   ) => void;
   onRenderedOutput: (url: string, path: string, qa?: VisualQAReport) => void;
   onOpenSettings?: () => void;
@@ -183,6 +194,7 @@ export const PlanningView: React.FC<Props> = ({
   demoMedia,
   bridgedMedia,
   renderRequestSeq = 0,
+  onBackgroundJobChange,
   onImportedToNle,
   onRenderedOutput,
   onOpenSettings,
@@ -216,8 +228,19 @@ export const PlanningView: React.FC<Props> = ({
   );
   const [rawCleanSpeaker, setRawCleanSpeaker] = useState(table.raw_speaker_src || bridgedMedia?.avatar_video_path || "");
   const [ingestedAudio, setIngestedAudio] = useState(table.audio_src || bridgedMedia?.audio_path || "");
+  const [alphaVideoPath, setAlphaVideoPath] = useState(
+    bridgedMedia?.alpha_video_path ||
+      (table.speaker_has_alpha && (table.speaker_src || "").toLowerCase().endsWith(".webm") ? table.speaker_src || "" : "")
+  );
+  const [alphaPreviewUrl, setAlphaPreviewUrl] = useState("");
   const [speakerHasAlpha, setSpeakerHasAlpha] = useState(
-    Boolean(bridgedMedia?.has_real_alpha ?? table.speaker_has_alpha)
+    Boolean(
+      bridgedMedia?.alpha_video_path ||
+        (table.speaker_has_alpha && (table.speaker_src || "").toLowerCase().endsWith(".webm"))
+    )
+  );
+  const [autoFetchStockBroll, setAutoFetchStockBroll] = useState<boolean>(
+    () => (table.user_assets || []).length === 0
   );
   const [mattingQuality, setMattingQuality] = useState<"fast" | "high">("fast");
   const [mattingProvider, setMattingProvider] = useState<"auto" | "fal_bria" | "replicate_rvm" | "custom_http" | "local">("auto");
@@ -277,13 +300,15 @@ export const PlanningView: React.FC<Props> = ({
     }
   }, [ingestedSegments]);
 
-  // Re-hydrate local media state if the table carries paths we don't have (e.g. after NLE sync-back)
+  // Re-hydrate local media state & aspect ratio if the table changes (e.g. after NLE sync-back)
   useEffect(() => {
     if (!ingestedSpeaker && table.speaker_src) setIngestedSpeaker(table.speaker_src);
     if (!rawCleanSpeaker && table.raw_speaker_src) setRawCleanSpeaker(table.raw_speaker_src);
     if (!ingestedAudio && table.audio_src) setIngestedAudio(table.audio_src);
+    const nextAsp: "16:9" | "9:16" = table.height > table.width ? "9:16" : "16:9";
+    setAspect(nextAsp);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [table.speaker_src, table.raw_speaker_src, table.audio_src]);
+  }, [table.speaker_src, table.raw_speaker_src, table.audio_src, table.width, table.height]);
 
   // Write media + audio mix back onto the table (single source of truth in App.tsx) and remember mix prefs
   useEffect(() => {
@@ -387,13 +412,14 @@ export const PlanningView: React.FC<Props> = ({
     async (
       jobId: string,
       opts: {
-        kind: "ingest" | "matting";
+        kind: "ingest" | "matting" | "render" | "render_dual";
         targetName?: string;
         fallbackStep: string;
         onCompleted: (result: Record<string, unknown>) => void;
       }
     ) => {
       setActiveJobId(jobId);
+      onBackgroundJobChange?.({ jobId, kind: opts.kind, progress: 8, step: opts.fallbackStep });
       try {
         window.sessionStorage.setItem("videolab_active_planning_job_v1", JSON.stringify({ jobId, kind: opts.kind, targetName: opts.targetName || "" }));
       } catch {
@@ -410,18 +436,22 @@ export const PlanningView: React.FC<Props> = ({
         } catch (err) {
           netErrs += 1;
           if (netErrs >= 10) {
+            onBackgroundJobChange?.(null);
             throw new Error(`无法连接本地后端获取任务进度：${String(err)}`);
           }
           continue;
         }
         if (unmountedRef.current) return;
-        setRenderProg({
-          running: st.status === "running" || st.status === "queued",
-          progress: st.progress || 10,
-          step: st.step || opts.fallbackStep,
-        });
+        const pct = st.progress || 10;
+        const stepMsg = st.step || opts.fallbackStep;
+        const isAlive = st.status === "running" || st.status === "queued";
+        setRenderProg({ running: isAlive, progress: pct, step: stepMsg });
+        if (isAlive) {
+          onBackgroundJobChange?.({ jobId, kind: opts.kind, progress: pct, step: stepMsg });
+        }
         if (st.status === "completed" && st.result) {
           setActiveJobId("");
+          onBackgroundJobChange?.(null);
           try {
             window.sessionStorage.removeItem("videolab_active_planning_job_v1");
           } catch {
@@ -432,6 +462,7 @@ export const PlanningView: React.FC<Props> = ({
         }
         if (st.status === "failed" || st.status === "interrupted" || st.status === "canceled") {
           setActiveJobId("");
+          onBackgroundJobChange?.(null);
           try {
             window.sessionStorage.removeItem("videolab_active_planning_job_v1");
           } catch {
@@ -441,7 +472,7 @@ export const PlanningView: React.FC<Props> = ({
         }
       }
     },
-    []
+    [onBackgroundJobChange]
   );
 
   useEffect(() => {
@@ -456,33 +487,55 @@ export const PlanningView: React.FC<Props> = ({
       }
     }).catch(() => {});
 
-    // Auto-recover running or recently completed ASR ingest jobs so switching tabs or timeouts never lose results
+    // Auto-recover ANY running background job (Remotion render / dual render / matting / ASR ingest)
     void videolabApi
-      .listBackgroundJobs(12)
+      .listBackgroundJobs(16)
       .then((res) => {
         if (unmountedRef.current) return;
         const jobs = res.jobs || [];
-        const runningAsr = jobs.find(
-          (j) => j.kind === "video_asr_ingest" && (j.status === "running" || j.status === "queued")
+        const runningJob = jobs.find(
+          (j) =>
+            (j.kind === "remotion_render" ||
+              j.kind === "remotion_dual_render" ||
+              j.kind === "portrait_matting" ||
+              j.kind === "video_asr_ingest") &&
+            (j.status === "running" || j.status === "queued")
         );
-        if (runningAsr) {
-          setBusy("ingest");
+        if (runningJob) {
+          const kindMap: Record<string, "ingest" | "matting" | "render" | "render_dual"> = {
+            video_asr_ingest: "ingest",
+            portrait_matting: "matting",
+            remotion_render: "render",
+            remotion_dual_render: "render_dual",
+          };
+          const k = kindMap[runningJob.kind] || "render";
+          setBusy(k);
           setRenderProg({
             running: true,
-            progress: runningAsr.progress || 10,
-            step: runningAsr.step || "正在恢复后台 ASR 识别进度...",
+            progress: runningJob.progress || 10,
+            step: runningJob.step || "正在恢复后台任务进度...",
           });
-          void pollBackgroundJobUntilDone(runningAsr.job_id, {
-            kind: "ingest",
-            targetName: runningAsr.target_id,
-            fallbackStep: "ASR 识别处理中...",
-            onCompleted: (result) => applyIngestResult(result, runningAsr.target_id),
+          void pollBackgroundJobUntilDone(runningJob.job_id, {
+            kind: k,
+            targetName: runningJob.target_id,
+            fallbackStep: runningJob.step || "后台处理中...",
+            onCompleted: (result) => {
+              if (k === "ingest") {
+                applyIngestResult(result, runningJob.target_id);
+              } else if (k === "matting") {
+                applyMattingResult(result);
+              } else if (k === "render_dual") {
+                applyDualRenderResult(result);
+              } else {
+                applySingleRenderResult(result);
+              }
+            },
           })
             .catch((e) => {
               if (!unmountedRef.current) {
                 setJobError(String(e));
                 setRenderProg({ running: false, progress: 0, step: "" });
-                onToast(`视频解析失败：${String(e)}`);
+                onToast(`后台任务中断：${String(e)}`);
               }
             })
             .finally(() => {
@@ -498,13 +551,17 @@ export const PlanningView: React.FC<Props> = ({
             Array.isArray((j.result as { planning_table?: { rows?: unknown[] } }).planning_table?.rows)
         );
         if (latestCompletedAsr && latestCompletedAsr.result) {
-          const pt = (latestCompletedAsr.result as { planning_table: VisualPlanningTable }).planning_table;
-          setRecoverableIngest({
-            jobId: latestCompletedAsr.job_id,
-            targetName: latestCompletedAsr.target_id || pt.title || "最近识别视频",
-            rowCount: pt.rows.length,
-            result: latestCompletedAsr.result as Record<string, unknown>,
-          });
+          const asrClean = String((latestCompletedAsr.result as { clean_video?: string }).clean_video || "");
+          const alreadyLoaded = Boolean(table.speaker_src && asrClean && table.speaker_src === asrClean);
+          if (!alreadyLoaded) {
+            const pt = (latestCompletedAsr.result as { planning_table: VisualPlanningTable }).planning_table;
+            setRecoverableIngest({
+              jobId: latestCompletedAsr.job_id,
+              targetName: latestCompletedAsr.target_id || pt.title || "最近识别视频",
+              rowCount: pt.rows.length,
+              result: latestCompletedAsr.result as Record<string, unknown>,
+            });
+          }
         }
       })
       .catch(() => {});
@@ -694,33 +751,8 @@ export const PlanningView: React.FC<Props> = ({
         targetName: target.split(/[\\/]/).pop() || "portrait",
         fallbackStep: "正在逐帧生成透明人像（RVM 发丝抠像）...",
         onCompleted: (rawRes) => {
-          const res = rawRes as {
-            alpha_video: string;
-            engine_used?: string;
-            frame_count?: number;
-            cost_saved_pct?: number;
-            fallback_reason?: string;
-          };
-          setIngestedSpeaker(res.alpha_video);
           if (!rawCleanSpeaker) setRawCleanSpeaker(target);
-          setSpeakerHasAlpha(true);
-          onTableChange({
-            ...table,
-            speaker_has_alpha: true,
-            speaker_src: res.alpha_video,
-            raw_speaker_src: rawCleanSpeaker || table.raw_speaker_src || target,
-            audio_src: ingestedAudio || table.audio_src || "",
-          });
-          const saveTip = res.cost_saved_pct ? ` · 仅抠目标片段省费 ${res.cost_saved_pct}%` : "";
-          const fbTip = res.fallback_reason ? ` (${res.fallback_reason})` : "";
-          setRenderProg({
-            running: false,
-            progress: 100,
-            step: `✅ 透明人像抠像完成 [${res.engine_used || "onnx"} · ${res.frame_count || 0}帧]，已自动开启「字在人后 / 抠像浮窗」`,
-          });
-          onToast(
-            `人像透明抠像完成 [${res.engine_used || "onnx"} · ${res.frame_count || 0}帧${saveTip}]${fbTip}，已开启透明人像合成！`
-          );
+          applyMattingResult(rawRes, target);
         },
       });
     } catch (e) {
@@ -926,6 +958,113 @@ export const PlanningView: React.FC<Props> = ({
     step: "",
   });
 
+  const upgradeRowsForAlpha = (srcTbl: VisualPlanningTable): { next: VisualPlanningTable; upgraded: number } => {
+    let upgraded = 0;
+    let hasBehindHead = srcTbl.rows.some((r) => r.component_type === "behind_head");
+    const nextRows = srcTbl.rows.map((r, idx) => {
+      // Promote first hook shot to behind_head if none exists yet
+      if (!hasBehindHead && idx === 0 && r.component_type === "clean_talk") {
+        hasBehindHead = true;
+        upgraded += 1;
+        return {
+          ...r,
+          component_type: "behind_head" as PlanningRow["component_type"],
+          speaker_layout: "fullscreen" as PlanningRow["speaker_layout"],
+          speaker_shape: "cutout" as PlanningRow["speaker_shape"],
+          speaker_x: 50,
+          speaker_y: 52,
+          speaker_scale: 1.0,
+          data: { ...(r.data || {}), big_text: (r.trigger_word || r.title || "核心重点").slice(0, 8), backdrop_word: (r.trigger_word || r.title || "核心重点").slice(0, 8) },
+        };
+      }
+      // Upgrade framed PIP circles / rounded boxes to frameless transparent cutout
+      if (r.speaker_layout !== "hidden" && r.speaker_layout !== "fullscreen" && r.speaker_shape !== "cutout") {
+        upgraded += 1;
+        return {
+          ...r,
+          speaker_shape: "cutout" as PlanningRow["speaker_shape"],
+          speaker_outline: true,
+        };
+      }
+      if (r.component_type === "behind_head" && r.speaker_shape !== "cutout") {
+        upgraded += 1;
+        return { ...r, speaker_shape: "cutout" as PlanningRow["speaker_shape"] };
+      }
+      return r;
+    });
+    return { next: { ...srcTbl, speaker_has_alpha: true, rows: nextRows }, upgraded };
+  };
+
+  const applyMattingResult = (rawRes: Record<string, unknown>, fallbackRawSpeaker = "") => {
+    const res = rawRes as {
+      alpha_video: string;
+      preview_url?: string;
+      has_real_alpha?: boolean;
+      engine_used?: string;
+      frame_count?: number;
+      cost_saved_pct?: number;
+      fallback_reason?: string;
+    };
+    if (!res?.alpha_video) return;
+    setAlphaVideoPath(res.alpha_video);
+    if (res.preview_url) setAlphaPreviewUrl(res.preview_url);
+    setIngestedSpeaker(res.alpha_video);
+    setSpeakerHasAlpha(true);
+    const baseTbl: VisualPlanningTable = {
+      ...table,
+      speaker_has_alpha: true,
+      speaker_src: res.alpha_video,
+      raw_speaker_src: rawCleanSpeaker || table.raw_speaker_src || fallbackRawSpeaker || "",
+      audio_src: ingestedAudio || table.audio_src || "",
+    };
+    const { next, upgraded } = upgradeRowsForAlpha(baseTbl);
+    onTableChange(next);
+    const saveTip = res.cost_saved_pct ? ` · 省费 ${res.cost_saved_pct}%` : "";
+    const fbTip = res.fallback_reason ? ` (${res.fallback_reason})` : "";
+    const upTip = upgraded > 0 ? `，已自动升级 ${upgraded} 个镜头为「字在人后 / 无框抠像」` : "";
+    setRenderProg({
+      running: false,
+      progress: 100,
+      step: `✅ 透明人像抠像完成 [${res.engine_used || "onnx"} · ${res.frame_count || 0}帧]${upTip}`,
+    });
+    onToast(`透明人像已生成 [${res.engine_used || "onnx"} · ${res.frame_count || 0}帧${saveTip}]${fbTip}${upTip}！`);
+  };
+
+  const applySingleRenderResult = (rawRes: Record<string, unknown>) => {
+    const res = rawRes as {
+      preflight?: PreflightReport;
+      download_url?: string;
+      out_mp4?: string;
+      voice_mastered?: boolean;
+      bgm_source?: string;
+      crf?: number;
+      visual_qa?: VisualQAReport;
+    };
+    if (res.preflight) onPreflightChange(res.preflight);
+    if (res.download_url && res.out_mp4) onRenderedOutput(res.download_url, res.out_mp4, res.visual_qa);
+    const masterTag = res.voice_mastered ? " · -16 LUFS 母带" : "";
+    const bgmTag = res.bgm_source === "custom" ? " · 真实商用 BGM" : res.bgm_source === "none" ? " · 纯人声无 BGM" : "";
+    const crfTag = res.crf ? ` · CRF ${res.crf}` : "";
+    setRenderProg({ running: false, progress: 100, step: `✅ Remotion 商业成片已完成${masterTag}${bgmTag}${crfTag}` });
+    onToast(`Remotion 商业成片渲染 + 视觉 QA 已完成${masterTag}${bgmTag}${crfTag}！`);
+  };
+
+  const applyDualRenderResult = (rawRes: Record<string, unknown>) => {
+    const res = rawRes as {
+      download_url?: string;
+      out_mp4?: string;
+      portrait?: { download_url?: string; out_mp4?: string; visual_qa?: VisualQAReport };
+      landscape?: { download_url?: string; out_mp4?: string };
+    };
+    setDualOutputs({
+      portraitUrl: res.portrait?.download_url,
+      landscapeUrl: res.landscape?.download_url,
+    });
+    if (res.download_url && res.out_mp4) onRenderedOutput(res.download_url, res.out_mp4, res.portrait?.visual_qa);
+    setRenderProg({ running: false, progress: 100, step: "✅ 9:16 竖屏 + 16:9 横屏双版成片已完成" });
+    onToast("🎉 一鱼两吃完成！已同时生成 9:16 竖屏（抖音/小红书）与 16:9 横屏（B站）商业成片！");
+  };
+
   const handleRender = async () => {
     const media = resolveRenderMedia();
     if (!media) return;
@@ -934,10 +1073,11 @@ export const PlanningView: React.FC<Props> = ({
     setDualOutputs(null);
     setRenderProg({ running: true, progress: 6, step: "已提交 Remotion 后台渲染队列..." });
     try {
+      const hasRealAlpha = Boolean(alphaVideoPath && speakerHasAlpha);
       const job = await videolabApi.renderFromPlanningAsync({
-        table,
-        speaker_src: media.speaker,
-        speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
+        table: { ...table, speaker_has_alpha: hasRealAlpha },
+        speaker_src: hasRealAlpha ? alphaVideoPath : media.speaker,
+        speaker_has_alpha: hasRealAlpha,
         audio_src: media.audio,
         sticker_src: stickerPath,
         bgm_path: selectedBgmPath,
@@ -947,38 +1087,18 @@ export const PlanningView: React.FC<Props> = ({
         quality_preset: qualityPreset,
         run_visual_qa: true,
       });
-      const jid = job.job_id;
-      for (let i = 0; i < 600; i++) {
-        await new Promise((r) => window.setTimeout(r, 1200));
-        const st = await videolabApi.getBackgroundJob(jid);
-        setRenderProg({ running: st.status === "running", progress: st.progress || 10, step: st.step || "渲染中..." });
-        if (st.status === "completed") {
-          const res = (st.result || {}) as {
-            preflight?: PreflightReport;
-            download_url?: string;
-            out_mp4?: string;
-            voice_mastered?: boolean;
-            bgm_source?: string;
-            crf?: number;
-            visual_qa?: VisualQAReport;
-          };
-          if (res.preflight) onPreflightChange(res.preflight);
-          if (res.download_url && res.out_mp4) onRenderedOutput(res.download_url, res.out_mp4, res.visual_qa);
-          const masterTag = res.voice_mastered ? " · -16 LUFS 母带" : "";
-          const bgmTag = res.bgm_source === "custom" ? " · 真实商用 BGM" : "";
-          const crfTag = res.crf ? ` · CRF ${res.crf}` : "";
-          onToast(`Remotion 商业成片渲染 + 视觉 QA 已完成${masterTag}${bgmTag}${crfTag}！`);
-          return;
-        }
-        if (st.status === "failed" || st.status === "canceled" || st.status === "interrupted") {
-          throw new Error(st.error || st.step || "渲染中断");
-        }
-      }
-      throw new Error("后台渲染轮询超时");
+      await pollBackgroundJobUntilDone(job.job_id, {
+        kind: "render",
+        targetName: table.title || "storyboard",
+        fallbackStep: "Remotion 正在渲染商业成片...",
+        onCompleted: (result) => applySingleRenderResult(result),
+      });
     } catch (e) {
-      onToast(`渲染失败：${String(e)}`);
+      const msg = String(e);
+      setJobError(`商业成片渲染失败：${msg}`);
+      setRenderProg({ running: false, progress: 0, step: "" });
+      onToast(`渲染失败：${msg}`);
     } finally {
-      setRenderProg((p) => ({ ...p, running: false }));
       setBusy("");
     }
   };
@@ -1002,10 +1122,11 @@ export const PlanningView: React.FC<Props> = ({
     setDualOutputs(null);
     setRenderProg({ running: true, progress: 5, step: "已提交「一鱼两吃」9:16 竖屏 + 16:9 横屏双版渲染队列..." });
     try {
+      const hasRealAlpha = Boolean(alphaVideoPath && speakerHasAlpha);
       const job = await videolabApi.renderDualAspectAsync({
-        table,
-        speaker_src: media.speaker,
-        speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
+        table: { ...table, speaker_has_alpha: hasRealAlpha },
+        speaker_src: hasRealAlpha ? alphaVideoPath : media.speaker,
+        speaker_has_alpha: hasRealAlpha,
         audio_src: media.audio,
         sticker_src: stickerPath,
         bgm_path: selectedBgmPath,
@@ -1015,35 +1136,18 @@ export const PlanningView: React.FC<Props> = ({
         quality_preset: qualityPreset,
         run_visual_qa: true,
       });
-      const jid = job.job_id;
-      for (let i = 0; i < 900; i++) {
-        await new Promise((r) => window.setTimeout(r, 1500));
-        const st = await videolabApi.getBackgroundJob(jid);
-        setRenderProg({ running: st.status === "running", progress: st.progress || 10, step: st.step || "双比例渲染中..." });
-        if (st.status === "completed") {
-          const res = (st.result || {}) as {
-            download_url?: string;
-            out_mp4?: string;
-            portrait?: { download_url?: string; out_mp4?: string; visual_qa?: VisualQAReport };
-            landscape?: { download_url?: string; out_mp4?: string };
-          };
-          setDualOutputs({
-            portraitUrl: res.portrait?.download_url,
-            landscapeUrl: res.landscape?.download_url,
-          });
-          if (res.download_url && res.out_mp4) onRenderedOutput(res.download_url, res.out_mp4, res.portrait?.visual_qa);
-          onToast("🎉 一鱼两吃完成！已同时生成 9:16 竖屏（抖音/小红书）与 16:9 横屏（B站）商业成片！");
-          return;
-        }
-        if (st.status === "failed" || st.status === "canceled" || st.status === "interrupted") {
-          throw new Error(st.error || st.step || "双比例渲染中断");
-        }
-      }
-      throw new Error("双比例渲染轮询超时");
+      await pollBackgroundJobUntilDone(job.job_id, {
+        kind: "render_dual",
+        targetName: `${table.title || "storyboard"} (9:16+16:9)`,
+        fallbackStep: "正在双比例渲染 9:16 + 16:9...",
+        onCompleted: (result) => applyDualRenderResult(result),
+      });
     } catch (e) {
-      onToast(`双比例渲染失败：${String(e)}`);
+      const msg = String(e);
+      setJobError(`双比例渲染失败：${msg}`);
+      setRenderProg({ running: false, progress: 0, step: "" });
+      onToast(`双比例渲染失败：${msg}`);
     } finally {
-      setRenderProg((p) => ({ ...p, running: false }));
       setBusy("");
     }
   };
@@ -1116,7 +1220,9 @@ export const PlanningView: React.FC<Props> = ({
         const next = [...userAssets.filter((a) => a.file_path !== asset.file_path), asset];
         syncUserAssets(next);
         onToast(
-          `已入库专属素材「${asset.filename}」(${asset.vision_used ? "视觉AI已看懂画面" : "本地元数据识别"})：${asset.summary}`
+          asset.vision_used
+            ? `✅ 视觉 AI 已看懂「${asset.filename}」：${asset.summary}`
+            : `已入库「${asset.filename}」（未走视觉 AI：${asset.vision_error || "请检查视觉模型配置"}）`
         );
       } catch (e) {
         onToast(`素材识别失败：${String(e)}`);
@@ -1172,7 +1278,7 @@ export const PlanningView: React.FC<Props> = ({
         user_assets: userAssets,
         director_instruction: directorInstruction.trim(),
         revise_mode: reviseMode,
-        auto_fetch_broll: true,
+        auto_fetch_broll: autoFetchStockBroll,
       });
       onTableChange(res.planning_table);
       onPreflightChange(res.preflight);
@@ -1197,6 +1303,54 @@ export const PlanningView: React.FC<Props> = ({
       }
     } catch (e) {
       onToast(`AI 导演策划失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleReanalyzeUserAsset = async (asset: UserMediaAsset) => {
+    if (!asset.file_path) return;
+    setBusy("user_asset");
+    try {
+      const updated = await videolabApi.analyzeUserAsset(asset.file_path);
+      const merged: UserMediaAsset = { ...updated, asset_id: asset.asset_id };
+      syncUserAssets(userAssets.map((a) => (a.asset_id === asset.asset_id ? merged : a)));
+      onToast(
+        merged.vision_used
+          ? `✅ 视觉 AI 已重新看懂「${merged.filename}」：${merged.summary}`
+          : `⚠️ 视觉识别仍未成功：${merged.vision_error || "请检查右上角「Key/模型」中的 API Key 与视觉模型名称"}`
+      );
+    } catch (e) {
+      onToast(`重新看图识别失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleReanalyzeAllAssets = async () => {
+    if (userAssets.length === 0) return;
+    setBusy("user_asset");
+    try {
+      const updatedList: UserMediaAsset[] = [];
+      let okCount = 0;
+      let lastErr = "";
+      for (const a of userAssets) {
+        try {
+          const res = await videolabApi.analyzeUserAsset(a.file_path);
+          if (res.vision_used) okCount += 1;
+          else if (res.vision_error) lastErr = res.vision_error;
+          updatedList.push({ ...res, asset_id: a.asset_id });
+        } catch (err) {
+          lastErr = String(err);
+          updatedList.push(a);
+        }
+      }
+      syncUserAssets(updatedList);
+      onToast(
+        okCount > 0
+          ? `✅ 视觉 AI 已识别 ${okCount}/${updatedList.length} 个素材`
+          : `⚠️ 全部未走视觉 AI：${lastErr || "请在右上角「Key/模型」检查 API Key 和视觉模型名"}`
+      );
     } finally {
       setBusy("");
     }
@@ -1232,9 +1386,13 @@ export const PlanningView: React.FC<Props> = ({
       });
       if (onImportedToNle) {
         onImportedToNle(res.project, res.preflight, {
-          speaker_src: spk,
-          audio_src: aud,
-          speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
+          speaker_src: res.speaker_src || spk,
+          audio_src: res.audio_src || aud,
+          bgm_path: res.bgm_path || selectedBgmPath,
+          speaker_url: res.speaker_url || "",
+          audio_url: res.audio_url || "",
+          bgm_url: res.bgm_url || "",
+          speaker_has_alpha: Boolean(res.speaker_has_alpha ?? (alphaVideoPath && speakerHasAlpha)),
         });
       }
       onToast(`📤 已将 ${table.rows.length} 个镜头导入 7 轨多轨时间轴（V1~V4 + A1~A3），精调后可点「同步回编排表 / Remotion 终渲」`);
@@ -1519,16 +1677,7 @@ export const PlanningView: React.FC<Props> = ({
                 <Film className="h-3.5 w-3.5" />
                 {busy === "ingest" ? `ASR 入表 ${renderProg.progress}%` : "视频 ASR 入表"}
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="border-accent/50 text-accent hover:bg-accent/15"
-                onClick={handleAiAutoBroll}
-                disabled={!!busy}
-              >
-                <Sparkles className="h-3.5 w-3.5" />
-                {busy === "ai_broll" ? "AI 配镜中..." : "AI 导演 + 自动配实拍空镜"}
-              </Button>
+              {/* v1.2.2: Legacy "AI 导演 + 自动配实拍空镜" removed to avoid overwriting ✨ AI 全文导演策划 */}
               <Button
                 size="sm"
                 variant="outline"
@@ -1847,21 +1996,33 @@ export const PlanningView: React.FC<Props> = ({
               </Button>
             </div>
             <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-bg-2/70 p-2 text-[11px]">
-              <label
-                className="flex items-center gap-1.5 text-fg-2 cursor-pointer"
-                title="开启后将使用透明人像叠加（请先完成 ASR 入表后再点「生成透明人像」；勾选此项不会拖慢 ASR 入表）"
-              >
-                <input
-                  type="checkbox"
-                  checked={speakerHasAlpha}
-                  onChange={(e) => {
-                    setSpeakerHasAlpha(e.target.checked);
-                    onTableChange({ ...table, speaker_has_alpha: e.target.checked });
-                  }}
-                  className="accent-emerald-400"
-                />
-                <span>字在人后抠像</span>
-              </label>
+              {alphaVideoPath ? (
+                <label
+                  className="flex items-center gap-1.5 text-emerald-300 cursor-pointer font-medium"
+                  title="已生成真实透明人像 .webm，可随时切换透明抠像 / 原画人像"
+                >
+                  <input
+                    type="checkbox"
+                    checked={speakerHasAlpha}
+                    onChange={(e) => {
+                      const on = e.target.checked;
+                      setSpeakerHasAlpha(on);
+                      const nextSpk = on ? alphaVideoPath : rawCleanSpeaker || table.raw_speaker_src || ingestedSpeaker;
+                      setIngestedSpeaker(nextSpk);
+                      onTableChange({ ...table, speaker_has_alpha: on, speaker_src: nextSpk });
+                    }}
+                    className="accent-emerald-400"
+                  />
+                  <span>✅ 启用透明人像</span>
+                </label>
+              ) : (
+                <span
+                  className="text-[11px] text-fg-3"
+                  title="先点「视频 ASR 入表」，再点右侧「生成透明人像」才会产出真透明通道（支持字在人后 & 无框浮窗）"
+                >
+                  ⚪ 原画模式（抠像后解锁字在人后）
+                </span>
+              )}
               <select
                 value={mattingProvider}
                 onChange={(e) => setMattingProvider(e.target.value as typeof mattingProvider)}
@@ -1910,21 +2071,44 @@ export const PlanningView: React.FC<Props> = ({
                 <span>-16 LUFS 降噪</span>
               </label>
             </div>
-            {/* Gate 4 Smart Matting Hint */}
-            <div className="text-[11px] flex items-center justify-between gap-2 rounded border border-border/70 bg-bg-2/50 px-2.5 py-1">
-              {needsMattingCount > 0 ? (
-                speakerHasAlpha ? (
-                  <span className="text-emerald-300">
-                    ✓ 已开启透明人像抠像，适配当前 {needsMattingCount} 个「字在人后 / 无边框抠像」镜头
+            {/* Gate 4 Smart Matting Status + Transparent Thumbnail Preview + 1-Click Apply */}
+            <div className="text-[11px] flex flex-wrap items-center justify-between gap-2 rounded border border-border/70 bg-bg-2/50 px-2.5 py-1.5">
+              {alphaVideoPath && speakerHasAlpha ? (
+                <div className="flex items-center gap-2 flex-1 min-w-0">
+                  {alphaPreviewUrl && (
+                    <img
+                      src={alphaPreviewUrl}
+                      alt="透明人像预览"
+                      className="h-10 w-10 rounded border border-emerald-400/50 object-contain shrink-0"
+                      style={{
+                        backgroundImage:
+                          "linear-gradient(45deg, #27272a 25%, transparent 25%), linear-gradient(-45deg, #27272a 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #27272a 75%), linear-gradient(-45deg, transparent 75%, #27272a 75%)",
+                        backgroundSize: "10px 10px",
+                        backgroundPosition: "0 0, 0 5px, 5px -5px, -5px 0px",
+                      }}
+                    />
+                  )}
+                  <span className="text-emerald-300 truncate">
+                    ✅ 真实透明人像已就绪（当前适配 {needsMattingCount} 个「字在人后 / 无框浮窗」镜头）
                   </span>
-                ) : (
-                  <span className="text-amber-300">
-                    💡 当前编排表含 {needsMattingCount} 个「字在人后 / 抠像浮窗」镜头，建议点击上方「生成透明人像」以消除人像黑框
-                  </span>
-                )
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-6 px-2 text-[10px] border-emerald-500/40 text-emerald-200 shrink-0 ml-auto"
+                    onClick={() => {
+                      const { next, upgraded } = upgradeRowsForAlpha({ ...table, speaker_has_alpha: true, speaker_src: alphaVideoPath });
+                      onTableChange(next);
+                      onToast(upgraded > 0 ? `✅ 已将 ${upgraded} 个镜头升级为「字在人后 / 无框透明人像」` : "当前编排表已全部适配透明人像");
+                    }}
+                  >
+                    应用到编排表
+                  </Button>
+                </div>
               ) : (
-                <span className="text-fg-3">
-                  ✓ 当前编排表未使用「字在人后」，无需耗时抠像，可直接终渲
+                <span className={needsMattingCount > 0 ? "text-amber-300" : "text-fg-3"}>
+                  {needsMattingCount > 0
+                    ? `⚠️ 当前有 ${needsMattingCount} 个「字在人后 / 抠像浮窗」镜头，但尚未生成透明人像！请先点上方「生成透明人像」（本地免费 RVM），否则渲染会自动降级原画避免挡字`
+                    : "💡 想做「字在人后」或无边框抠像浮窗？顺序：① ASR 入表 → ② 点上方「生成透明人像」→ ③ 点「AI 全文导演策划」"}
                 </span>
               )}
             </div>
@@ -1997,6 +2181,18 @@ export const PlanningView: React.FC<Props> = ({
               <FolderPlus className="h-3.5 w-3.5" />
               {busy === "user_asset" ? "视觉AI识别中..." : "添加录屏/截图"}
             </Button>
+            {userAssets.some((a) => !a.vision_used) && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2.5 text-xs border-amber-500/40 text-amber-300 hover:bg-amber-500/15"
+                onClick={() => void handleReanalyzeAllAssets()}
+                disabled={!!busy}
+                title="改完右上角「Key/模型」后点此重新用视觉 AI 看图，无需重新上传"
+              >
+                🔄 重新视觉识别
+              </Button>
+            )}
             {previousTable && (
               <Button
                 size="sm"
@@ -2074,12 +2270,30 @@ export const PlanningView: React.FC<Props> = ({
                           </option>
                         ))}
                       </select>
-                      {asset.vision_used && (
+                      {asset.vision_used ? (
                         <Badge variant="secondary" className="text-[9px] text-emerald-300 px-1 py-0 shrink-0">
-                          Vision
+                          ✓ Vision
                         </Badge>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => void handleReanalyzeUserAsset(asset)}
+                          disabled={!!busy}
+                          className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[9px] text-amber-300 hover:bg-amber-500/20 shrink-0"
+                          title={asset.vision_error || "点击重试视觉 AI 看图"}
+                        >
+                          🔄 重试看图
+                        </button>
                       )}
                     </div>
+                    {!asset.vision_used && (
+                      <div
+                        className="text-[10px] text-amber-300/90 truncate"
+                        title={asset.vision_error || "未调用视觉模型，请检查右上角 Key/模型 中的视觉模型设置"}
+                      >
+                        ⚠️ {asset.vision_error || "未走视觉 AI（请检查「Key/模型」中的视觉模型名）"}
+                      </div>
+                    )}
                   </div>
                 </div>
               ))}
@@ -2101,12 +2315,24 @@ export const PlanningView: React.FC<Props> = ({
               placeholder="可选导演指令：如「前15秒紧凑抓人」「把工作台录屏放到介绍功能时并用3D透视」「不要编造数据图」..."
               className="h-8 flex-1 min-w-[260px] bg-bg-2 border-border text-xs"
             />
+            <label
+              className="flex items-center gap-1.5 text-[11px] text-fg-2 cursor-pointer rounded border border-border bg-bg-2 px-2 h-8"
+              title="勾选后，对未绑定专属素材的空镜位也会尝试从 Pexels/Pixabay 拉取实拍空镜；已上传专属录屏/截图时建议保持关闭"
+            >
+              <input
+                type="checkbox"
+                checked={autoFetchStockBroll}
+                onChange={(e) => setAutoFetchStockBroll(e.target.checked)}
+                className="accent-amber-400"
+              />
+              <span>补配外部空镜</span>
+            </label>
             <Button
               size="sm"
               className="h-8 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold"
               onClick={() => void handleAiDirectorPlan(false)}
               disabled={!!busy}
-              title="让大模型一次性通读完整带时间戳口播 + 专属素材池，生成全新商业级编排表"
+              title="让大模型一次性通读完整带时间戳口播 + 专属素材池 + 自动纠偏 ASR 错别字，生成全新商业级编排表"
             >
               <Sparkles className="h-3.5 w-3.5" />
               {busy === "ai_director" ? "AI 导演通读策划中..." : "✨ AI 全文导演策划"}

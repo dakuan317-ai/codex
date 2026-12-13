@@ -119,6 +119,7 @@ export interface UserMediaAsset {
   recommended_style?: "tech_window" | "tilt_3d" | "spotlight_zoom" | "gallery_cards" | "fullscreen";
   badge_text?: string;
   vision_used?: boolean;
+  vision_error?: string;
   provider?: string;
 }
 
@@ -428,6 +429,7 @@ export interface BridgedMedia {
   draft_id: string;
   avatar_url: string;
   audio_url: string;
+  bgm_url?: string;
   avatar_video_path: string;
   alpha_video_path?: string;
   has_real_alpha?: boolean;

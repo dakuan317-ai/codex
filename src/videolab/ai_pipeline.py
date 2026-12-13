@@ -90,8 +90,19 @@ def call_vision_llm_json(
     if not valid_imgs:
         return None, {"stage": stage, "provider": "rules_fallback", "status": "no_images"}
     if not cfg.openai_api_key.strip():
-        return None, {"stage": stage, "provider": "rules_fallback", "status": "fallback", "note": "多模态看图需配置 OpenAI 兼容视觉模型 Key（如 Gemini / GPT-4o）"}
-    return _call_openai_compat(stage, prompt, cfg, images=valid_imgs[:4])
+        return None, {"stage": stage, "provider": "rules_fallback", "status": "fallback", "note": "未配置 OpenAI 兼容 API Key（请点右上角「Key/模型」填写 API Key 和视觉模型名）"}
+    parsed, trace = _call_openai_compat(stage, prompt, cfg, images=valid_imgs[:4])
+    if parsed is None:
+        # If configured vision_model failed (e.g. default gemini-2.5-flash not on user's proxy) and llm_model differs, retry once with llm_model
+        v_mod = (cfg.vision_model or "").strip()
+        t_mod = (cfg.llm_model or "").strip()
+        if t_mod and t_mod != v_mod:
+            alt_cfg = cfg.model_copy(update={"vision_model": t_mod})
+            parsed2, trace2 = _call_openai_compat(stage, prompt, alt_cfg, images=valid_imgs[:4])
+            if parsed2 is not None:
+                trace2["fallback_from_vision_model"] = v_mod
+                return parsed2, trace2
+    return parsed, trace
 
 
 def _call_openai_compat(
@@ -632,6 +643,7 @@ def analyze_user_media_asset(
         "keywords": keywords,
         "tags": keywords,
         "vision_used": vision_used,
+        "vision_error": "" if vision_used else str(vision_trace.get("error") or vision_trace.get("note") or ""),
         "provider": str(vision_trace.get("provider") or ("vision" if vision_used else "local")),
         "vision_trace": vision_trace,
     }

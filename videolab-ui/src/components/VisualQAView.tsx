@@ -61,6 +61,9 @@ export const VisualQAView: React.FC<Props> = ({
   onToast,
 }) => {
   const [targetVideo, setTargetVideo] = useState(lastRenderedPath);
+  React.useEffect(() => {
+    if (lastRenderedPath) setTargetVideo(lastRenderedPath);
+  }, [lastRenderedPath]);
   const [auditing, setAuditing] = useState(false);
 
   const handleAudit = async () => {
