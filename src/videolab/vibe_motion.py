@@ -59,7 +59,7 @@ window.__VIDEOLAB_SEEK__ = window.__VIDEOLAB_SEEK__ || function(frame, fps, tota
     overflow: hidden;
     background: {pal.bg_primary};
     color: {pal.primary_text};
-    font-family: "Noto Sans CJK SC", "PingFang SC", "Inter", system-ui, sans-serif;
+    font-family: "Noto Sans CJK SC", "Microsoft YaHei", "PingFang SC", "Inter", system-ui, sans-serif;
   }}
   #stage {{
     position: relative;

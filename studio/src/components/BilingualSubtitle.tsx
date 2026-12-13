@@ -5,7 +5,9 @@ import { SubtitleCue, SubtitleWord, ThemeSpec } from "../types";
 
 /** Group single-char Whisper Chinese tokens into natural 2-4 char reading phrases (eliminates letter-by-letter jitter). */
 const synthesizeWordTokens = (cue: SubtitleCue): SubtitleWord[] => {
-  if (cue.words && cue.words.length > 0) {
+  const normZh = (cue.zh || "").replace(/[\s，。！？、；：,.!?;:·"'“”‘’]+/g, "").toLowerCase();
+  const normWords = (cue.words || []).map((w) => w.word || "").join("").replace(/[\s，。！？、；：,.!?;:·"'“”‘’]+/g, "").toLowerCase();
+  if (cue.words && cue.words.length > 0 && (!normZh || normWords === normZh)) {
     const grouped: SubtitleWord[] = [];
     for (const raw of cue.words) {
       const w = (raw.word || "").trim();
@@ -152,8 +154,8 @@ export const BilingualSubtitle: React.FC<{
         alignItems: "center",
         // 9:16 portrait sits in configurable safe-zone above Douyin/Xiaohongshu/WeChat Channels UI chrome
         paddingBottom: bottomPad,
-        paddingLeft: isPortrait ? 48 : 380,
-        paddingRight: isPortrait ? 48 : 160,
+        paddingLeft: isPortrait ? 48 : 120,
+        paddingRight: isPortrait ? 48 : 120,
         pointerEvents: "none",
         fontFamily: FONT_STACK,
       }}

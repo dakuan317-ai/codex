@@ -991,6 +991,13 @@ def planning_table_to_storyboard(
             nxt_t = e_t if ci == len(chunks) - 1 else snap_time_to_frame(min(e_t, cur_t + dur), table.fps)
             nxt_t = max(cur_t + 0.22, nxt_t)
             ch_words = [w for w in words if cur_t - 0.04 <= float(w.get("start", cur_t)) <= nxt_t + 0.04]
+            # Drop stale Whisper word tokens whenever `ch` was typo-corrected or manually edited!
+            # Otherwise BilingualSubtitle renders raw `words` and reverts the user's / AI's typo fixes.
+            if ch_words:
+                norm_ch = re.sub(r"[\s，。！？、；：,.!?;:·\'\"“”‘’]+", "", ch).lower()
+                norm_w = re.sub(r"[\s，。！？、；：,.!?;:·\'\"“”‘’]+", "", "".join(str(w.get("word", "")) for w in ch_words)).lower()
+                if norm_w != norm_ch:
+                    ch_words = []
             out_chunks.append((cur_t, nxt_t, ch, ch_words))
             cur_t = nxt_t
         return out_chunks
@@ -1219,6 +1226,15 @@ def _load_cjk_font(size: int) -> Any:
     from PIL import ImageFont
 
     candidates = [
+        # Windows Chinese system fonts (bold YaHei / SimHei first so covers render crisp CJK on Windows!)
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+        r"C:\Windows\Fonts\simsun.ttc",
+        # macOS Chinese system fonts
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        # Linux Noto / DejaVu
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Black.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",

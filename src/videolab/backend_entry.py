@@ -8,8 +8,29 @@ import sys
 from pathlib import Path
 
 
+def _install_windows_no_window_patch() -> None:
+    """Guarantee ZERO flashing black CMD windows from any subprocess (ffmpeg/ffprobe/node/remotion) on Windows."""
+    if os.name != "nt":
+        return
+    import subprocess
+
+    no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    orig_init = subprocess.Popen.__init__
+    if getattr(orig_init, "_vl_nowin_patched", False):
+        return
+
+    def _patched_init(self, *args, **kwargs):
+        if not kwargs.get("creationflags"):
+            kwargs["creationflags"] = no_win
+        return orig_init(self, *args, **kwargs)
+
+    _patched_init._vl_nowin_patched = True  # type: ignore[attr-defined]
+    subprocess.Popen.__init__ = _patched_init  # type: ignore[assignment]
+
+
 def _bootstrap_packaged_env() -> None:
     """Configure bundled ffmpeg, node, pre-built Remotion studio bundle, and writable userData paths when frozen."""
+    _install_windows_no_window_patch()
     for stream in (sys.stdout, sys.stderr):
         if stream is not None and hasattr(stream, "reconfigure"):
             try:

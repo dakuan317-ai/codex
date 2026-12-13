@@ -192,22 +192,36 @@ def _synthesize_local_preview_wav(draft: ScriptDraft, out_wav: Path) -> dict[str
     """Zero-cost local spoken-cadence preview track (tries edge-tts first, falls back to clean FFmpeg cadence audio)."""
     full_text = "。".join(s.text.strip().rstrip("。！？") for s in draft.segments)
     try:
+        import asyncio
         import shutil
 
-        if shutil.which("edge-tts"):
-            with tempfile.TemporaryDirectory(prefix="vl_edge_") as td:
-                tmp_mp3 = Path(td) / "edge.mp3"
+        with tempfile.TemporaryDirectory(prefix="vl_edge_") as td:
+            tmp_mp3 = Path(td) / "edge.mp3"
+            used_edge = False
+            try:
+                import edge_tts
+
+                async def _run_edge() -> None:
+                    comm = edge_tts.Communicate(full_text, "zh-CN-YunxiNeural")
+                    await comm.save(str(tmp_mp3))
+
+                asyncio.run(_run_edge())
+                used_edge = tmp_mp3.exists() and tmp_mp3.stat().st_size > 1000
+            except Exception:
+                used_edge = False
+            if not used_edge and shutil.which("edge-tts"):
                 subprocess.run(
                     ["edge-tts", "--voice", "zh-CN-YunxiNeural", "--text", full_text, "--write-media", str(tmp_mp3)],
                     check=True,
                     timeout=25,
                 )
-                if tmp_mp3.exists() and tmp_mp3.stat().st_size > 1000:
-                    subprocess.run(
-                        ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_mp3), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav)],
-                        check=True,
-                    )
-                    return {"provider": "local_edge", "model": "zh-CN-YunxiNeural", "voice_id": "zh-CN-YunxiNeural"}
+                used_edge = tmp_mp3.exists() and tmp_mp3.stat().st_size > 1000
+            if used_edge:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-i", str(tmp_mp3), "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(out_wav)],
+                    check=True,
+                )
+                return {"provider": "local_edge", "model": "zh-CN-YunxiNeural", "voice_id": "zh-CN-YunxiNeural"}
     except Exception:
         pass
 

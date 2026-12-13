@@ -391,10 +391,32 @@ def test_settings_connections(workspace_dir: str | Path | None = None) -> dict[s
                 headers={"Authorization": f"Bearer {s.openai_api_key.strip()}"},
                 timeout=8,
             )
+            msg = "大模型 API 通道可用" if r.status_code == 200 else f"HTTP {r.status_code}（端点响应）"
+            ok_flag = r.status_code in (200, 404)
+            if r.status_code == 200:
+                try:
+                    models_data = r.json().get("data") or []
+                    avail_ids = {str(m.get("id", "")).strip() for m in models_data if isinstance(m, dict) and m.get("id")}
+                    if avail_ids:
+                        warns: list[str] = []
+                        lm = (s.llm_model or "").strip()
+                        vm = (s.vision_model or "").strip()
+                        if lm and lm not in avail_ids:
+                            warns.append(f"文本模型 {lm} 不在列表")
+                        if vm and vm not in avail_ids:
+                            vis_cands = sorted([x for x in avail_ids if any(k in x.lower() for k in ("vision", "vl", "4o", "gemini", "claude-3", "claude-4", "qwen2.5-vl", "glm-4v"))])[:4]
+                            hint = f"（可选视觉模型：{', '.join(vis_cands)}）" if vis_cands else ""
+                            warns.append(f"视觉模型 {vm} 不在列表{hint}")
+                        if warns:
+                            msg = f"通道已连上（共 {len(avail_ids)} 个模型），注意：" + "；".join(warns)
+                        else:
+                            msg = f"大模型与视觉模型均已校验可用（{lm} / {vm}）"
+                except Exception:
+                    pass
             results["openai_api"] = {
-                "ok": r.status_code in (200, 404),  # some compatible proxies don't implement /models but auth passes
+                "ok": ok_flag,
                 "status_code": r.status_code,
-                "message": "大模型 API 通道可用" if r.status_code == 200 else f"HTTP {r.status_code}（端点响应）",
+                "message": msg,
             }
         except Exception as exc:
             results["openai_api"] = {"ok": False, "message": f"无法连接 {base}：{exc}"}

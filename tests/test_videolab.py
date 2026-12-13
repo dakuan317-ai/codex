@@ -2570,3 +2570,35 @@ def test_v123_nle_subtitle_edit_track_mute_cancel_kill_and_think_json(tmp_path: 
     st = get_job(job["job_id"], workspace_dir=ws)
     assert st and st["status"] == "canceled"
     assert child_holder["proc"].poll() is not None  # subprocess truly terminated!
+
+
+def test_v124_stale_words_dropped_on_edited_subtitle_and_model_list_check(tmp_path: Path):
+    from videolab.director_pro import planning_table_to_storyboard
+
+    # When Whisper `words` still contain raw typos ("写脚板") while row.subtitle was corrected ("写脚本"),
+    # storyboard MUST drop stale `words` so Remotion BilingualSubtitle never reverts the corrected caption!
+    tbl = VisualPlanningTable(
+        title="v124_words_guard",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=3.0,
+        rows=[
+            PlanningRow(
+                row_id=1, start=0.0, end=3.0, trigger_word="脚本", trigger_time=0.8,
+                component_type="clean_talk", title="写脚本", subtitle="从写脚本到自动分镜",
+                data={
+                    "words": [
+                        {"word": "从", "start": 0.1, "end": 0.3},
+                        {"word": "写", "start": 0.3, "end": 0.5},
+                        {"word": "脚", "start": 0.5, "end": 0.7},
+                        {"word": "板", "start": 0.7, "end": 0.9},
+                        {"word": "到自动分镜", "start": 0.9, "end": 2.4},
+                    ]
+                },
+            )
+        ],
+    )
+    sb = planning_table_to_storyboard(tbl, workspace_dir=tmp_path)
+    assert sb.subtitles and sb.subtitles[0].zh == "从写脚本到自动分镜"
+    assert sb.subtitles[0].words == [], f"Stale raw Whisper words must be dropped when zh was edited: {sb.subtitles[0].words}"

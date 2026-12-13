@@ -137,7 +137,7 @@ export const App: React.FC = () => {
     progress: number;
     step: string;
   } | null>(null);
-  const [toast, setToast] = useState("VideoLab Pro v1.2.3 已就绪（多轨实时音画预览 · 切屏不断渲 · 真透明抠像闭环）");
+  const [toast, setToast] = useState("VideoLab Pro v1.2.4 已就绪（多轨实时音画预览 · 切屏不断渲 · 真透明抠像闭环）");
 
   useEffect(() => {
     void (async () => {
@@ -314,22 +314,21 @@ export const App: React.FC = () => {
             <Wand2 className="h-3.5 w-3.5" /> 演示素材
           </Button>
 
-          {lastOutputUrl ? (
-            <Button size="sm" className="h-7 px-2.5 text-xs whitespace-nowrap" asChild>
+          {lastOutputUrl && (
+            <Button size="sm" variant="outline" className="h-7 px-2 text-xs whitespace-nowrap border-emerald-500/50 text-emerald-300" asChild>
               <a href={lastOutputUrl} download>
                 <Download className="h-3.5 w-3.5" /> 下载 MP4
               </a>
             </Button>
-          ) : (
-            <Button
-              size="sm"
-              className="h-7 px-2.5 text-xs whitespace-nowrap"
-              onClick={handleTopRenderExport}
-              title={mode === "planning" ? "立即启动 Remotion 商业成片渲染" : "切换到对标编排表进行渲染导出"}
-            >
-              <Film className="h-3.5 w-3.5" /> 渲染导出
-            </Button>
           )}
+          <Button
+            size="sm"
+            className="h-7 px-2.5 text-xs whitespace-nowrap"
+            onClick={handleTopRenderExport}
+            title={mode === "planning" ? "立即启动 Remotion 商业成片渲染" : "切换到对标编排表进行渲染导出"}
+          >
+            <Film className="h-3.5 w-3.5" /> 渲染导出
+          </Button>
         </div>
       </header>
 

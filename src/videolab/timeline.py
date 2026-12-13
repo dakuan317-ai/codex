@@ -12,6 +12,8 @@ Implements:
 from __future__ import annotations
 
 import json
+import os
+import sys
 import shutil
 import subprocess
 import uuid
@@ -754,6 +756,7 @@ def _write_project_ass_overlays(project: TimelineProject, ass_path: Path) -> boo
     sub_size = max(28, int(round(H * 0.044)))
     title_size = max(32, int(round(H * 0.052)))
     sticker_size = max(26, int(round(H * 0.036)))
+    cjk_font = "Microsoft YaHei" if os.name == "nt" else ("PingFang SC" if sys.platform == "darwin" else "Noto Sans CJK SC")
     ass_content = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -762,9 +765,9 @@ def _write_project_ass_overlays(project: TimelineProject, ass_path: Path) -> boo
         "ScaledBorderAndShadow: yes\n\n"
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Sub,Noto Sans CJK SC,{sub_size},&H00FFFFFF,&H0000FFFF,&H00121418,&H96000000,-1,0,0,0,100,100,0,0,1,3,1,2,48,48,{int(H * 0.055)},1\n"
-        f"Style: Title,Noto Sans CJK SC,{title_size},&H0018C5F5,&H00FFFFFF,&H00121418,&H80000000,-1,0,0,0,100,100,1,0,1,4,2,5,32,32,32,1\n"
-        f"Style: Sticker,Noto Sans CJK SC,{sticker_size},&H00FFFFFF,&H0000FFFF,&H003B22E1,&HC03B22E1,-1,0,0,0,100,100,1,-3,3,8,0,5,24,24,24,1\n\n"
+        f"Style: Sub,{cjk_font},{sub_size},&H00FFFFFF,&H0000FFFF,&H00121418,&H96000000,-1,0,0,0,100,100,0,0,1,3,1,2,48,48,{int(H * 0.055)},1\n"
+        f"Style: Title,{cjk_font},{title_size},&H0018C5F5,&H00FFFFFF,&H00121418,&H80000000,-1,0,0,0,100,100,1,0,1,4,2,5,32,32,32,1\n"
+        f"Style: Sticker,{cjk_font},{sticker_size},&H00FFFFFF,&H0000FFFF,&H003B22E1,&HC03B22E1,-1,0,0,0,100,100,1,-3,3,8,0,5,24,24,24,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
         + "\n".join(events)

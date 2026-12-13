@@ -235,9 +235,29 @@ ipcMain.handle("dialog:selectMedia", async () => {
   return res.filePaths[0];
 });
 
+ipcMain.handle("dialog:selectMediaFiles", async () => {
+  const opts: Electron.OpenDialogOptions = {
+    title: "批量选择录屏视频或界面截图（可按住 Ctrl/Shift 多选）",
+    properties: ["openFile", "multiSelections"],
+    filters: [
+      { name: "视频与图片", extensions: ["mp4", "mov", "mkv", "avi", "webm", "m4v", "jpg", "jpeg", "png", "webp"] },
+      { name: "所有文件", extensions: ["*"] },
+    ],
+  };
+  const res = mainWindow ? await dialog.showOpenDialog(mainWindow, opts) : await dialog.showOpenDialog(opts);
+  if (res.canceled) return [];
+  return res.filePaths || [];
+});
+
 ipcMain.handle("shell:openPath", async (_ev, targetPath: string) => {
   if (targetPath) {
     await shell.openPath(targetPath);
+  }
+});
+
+ipcMain.handle("shell:showItemInFolder", async (_ev, targetPath: string) => {
+  if (targetPath) {
+    shell.showItemInFolder(targetPath);
   }
 });
 

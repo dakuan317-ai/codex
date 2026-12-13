@@ -258,6 +258,7 @@ export const PlanningView: React.FC<Props> = ({
     return typeof prefs.sfx_volume === "number" ? prefs.sfx_volume : typeof table.sfx_volume === "number" ? table.sfx_volume : DEFAULT_SFX_VOLUME;
   });
   const [lastBgmVolume, setLastBgmVolume] = useState<number>(DEFAULT_BGM_VOLUME);
+  const [singleOutput, setSingleOutput] = useState<{ url: string; path: string } | null>(null);
   const [dualOutputs, setDualOutputs] = useState<{ portraitUrl?: string; landscapeUrl?: string } | null>(null);
   const [expandedRowId, setExpandedRowId] = useState<number | null>(null);
   const [stillPreview, setStillPreview] = useState<{ rowId: number; url: string; timestamp: number; comp: string } | null>(null);
@@ -603,7 +604,17 @@ export const PlanningView: React.FC<Props> = ({
     setBusy("tpl");
     try {
       const res = await videolabApi.applyTemplate(tplId);
-      onTableChange(res.planning_table);
+      onTableChange({
+        ...res.planning_table,
+        speaker_src: table.speaker_src || ingestedSpeaker || "",
+        raw_speaker_src: table.raw_speaker_src || rawCleanSpeaker || "",
+        audio_src: table.audio_src || ingestedAudio || "",
+        speaker_has_alpha: Boolean(alphaVideoPath && speakerHasAlpha),
+        bgm_path: selectedBgmPath,
+        bgm_volume: bgmVolume,
+        sfx_volume: sfxVolume,
+        user_assets: userAssets,
+      });
       onPresetChange(res.planning_table.style_preset);
       onPreflightChange(res.preflight);
       onToast(`已一键套用整片模板「${res.planning_table.title}」(${res.planning_table.rows.length} 镜头)`);
@@ -834,7 +845,14 @@ export const PlanningView: React.FC<Props> = ({
       onTableChange({
         ...res.planning_table,
         bgm_mood: table.bgm_mood || "magazine_funk",
-        speaker_has_alpha: speakerHasAlpha,
+        speaker_src: table.speaker_src || ingestedSpeaker || "",
+        raw_speaker_src: table.raw_speaker_src || rawCleanSpeaker || "",
+        audio_src: table.audio_src || ingestedAudio || "",
+        bgm_path: selectedBgmPath,
+        bgm_volume: bgmVolume,
+        sfx_volume: sfxVolume,
+        user_assets: userAssets,
+        speaker_has_alpha: Boolean(alphaVideoPath && speakerHasAlpha),
         subtitle_position: table.subtitle_position || "standard",
         subtitle_size: table.subtitle_size || "md",
         subtitle_style: table.subtitle_style || "stroke",
@@ -1060,7 +1078,10 @@ export const PlanningView: React.FC<Props> = ({
       visual_qa?: VisualQAReport;
     };
     if (res.preflight) onPreflightChange(res.preflight);
-    if (res.download_url && res.out_mp4) onRenderedOutput(res.download_url, res.out_mp4, res.visual_qa);
+    if (res.download_url && res.out_mp4) {
+      setSingleOutput({ url: `${res.download_url}?t=${Date.now()}`, path: res.out_mp4 });
+      onRenderedOutput(res.download_url, res.out_mp4, res.visual_qa);
+    }
     const masterTag = res.voice_mastered ? " · -16 LUFS 母带" : "";
     const bgmTag = res.bgm_source === "custom" ? " · 真实商用 BGM" : res.bgm_source === "none" ? " · 纯人声无 BGM" : "";
     const crfTag = res.crf ? ` · CRF ${res.crf}` : "";
@@ -1174,11 +1195,13 @@ export const PlanningView: React.FC<Props> = ({
   const handlePreviewRow = async (rowId: number) => {
     setBusy(`still_${rowId}`);
     try {
+      const hasRealAlpha = Boolean(alphaVideoPath && speakerHasAlpha);
+      const effSpk = hasRealAlpha ? alphaVideoPath : ingestedSpeaker || table.speaker_src || demoMedia?.before_video || "";
       const res = await videolabApi.previewPlanningFrame({
-        table,
+        table: { ...table, speaker_has_alpha: hasRealAlpha },
         row_id: rowId,
-        speaker_src: ingestedSpeaker || demoMedia?.before_video || "",
-        speaker_has_alpha: speakerHasAlpha || Boolean(table.speaker_has_alpha),
+        speaker_src: effSpk,
+        speaker_has_alpha: hasRealAlpha,
         sticker_src: stickerPath,
       });
       setStillPreview({
@@ -1226,22 +1249,38 @@ export const PlanningView: React.FC<Props> = ({
   const handlePickUserAsset = async () => {
     const dApi = (
       window as unknown as {
-        videolabDesktop?: { selectMediaFile?: () => Promise<string>; selectVideoFile?: () => Promise<string> };
+        videolabDesktop?: {
+          selectMediaFiles?: () => Promise<string[]>;
+          selectMediaFile?: () => Promise<string>;
+          selectVideoFile?: () => Promise<string>;
+        };
       }
     ).videolabDesktop;
-    const fn = dApi?.selectMediaFile || dApi?.selectVideoFile;
-    if (fn) {
-      const picked = cleanFilePath((await fn()) || "");
-      if (!picked) return;
+    if (dApi?.selectMediaFiles || dApi?.selectMediaFile || dApi?.selectVideoFile) {
+      let pickedList: string[] = [];
+      if (dApi.selectMediaFiles) {
+        pickedList = ((await dApi.selectMediaFiles()) || []).map(cleanFilePath).filter(Boolean);
+      } else {
+        const one = cleanFilePath((await (dApi.selectMediaFile || dApi.selectVideoFile)!()) || "");
+        if (one) pickedList = [one];
+      }
+      if (pickedList.length === 0) return;
       setBusy("user_asset");
       try {
-        const asset = await videolabApi.analyzeUserAsset(picked);
-        const next = [...userAssets.filter((a) => a.file_path !== asset.file_path), asset];
-        syncUserAssets(next);
+        let current = [...userAssets];
+        let visionOk = 0;
+        let lastErr = "";
+        for (const picked of pickedList) {
+          const asset = await videolabApi.analyzeUserAsset(picked);
+          if (asset.vision_used) visionOk += 1;
+          else if (asset.vision_error) lastErr = asset.vision_error;
+          current = [...current.filter((a) => a.file_path !== asset.file_path), asset];
+        }
+        syncUserAssets(current);
         onToast(
-          asset.vision_used
-            ? `✅ 视觉 AI 已看懂「${asset.filename}」：${asset.summary}`
-            : `已入库「${asset.filename}」（未走视觉 AI：${asset.vision_error || "请检查视觉模型配置"}）`
+          visionOk === pickedList.length
+            ? `✅ 视觉 AI 已看懂全部 ${pickedList.length} 个专属素材！`
+            : `已入库 ${pickedList.length} 个素材（视觉识别成功 ${visionOk} 个${lastErr ? `；提示：${lastErr}` : ""}）`
         );
       } catch (e) {
         onToast(`素材识别失败：${String(e)}`);
@@ -1736,6 +1775,42 @@ export const PlanningView: React.FC<Props> = ({
                 {busy === "render_dual" ? `双版渲染 ${renderProg.progress}%` : "一鱼两吃 (9:16+16:9)"}
               </Button>
             </div>
+            {singleOutput && (
+              <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-2.5 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-emerald-200 font-semibold">🎬 商业成片已就绪：</span>
+                  <a
+                    href={singleOutput.url}
+                    download
+                    className="inline-flex items-center gap-1 rounded bg-emerald-600 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-emerald-500"
+                  >
+                    <Download className="h-3 w-3" /> 下载成片 MP4
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dApi = (
+                        window as unknown as {
+                          videolabDesktop?: { showItemInFolder?: (p: string) => Promise<void>; openPath?: (p: string) => Promise<void> };
+                        }
+                      ).videolabDesktop;
+                      if (dApi?.showItemInFolder) void dApi.showItemInFolder(singleOutput.path);
+                      else if (dApi?.openPath) void dApi.openPath(singleOutput.path);
+                      else onToast(`成片路径：${singleOutput.path}`);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-emerald-400/50 bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-200 hover:bg-emerald-500/25"
+                  >
+                    📂 打开所在文件夹
+                  </button>
+                  <span className="text-[10px] font-mono text-fg-3 truncate ml-auto">{singleOutput.path}</span>
+                </div>
+                <video
+                  src={singleOutput.url}
+                  controls
+                  className="w-full max-h-[280px] rounded border border-border bg-black object-contain"
+                />
+              </div>
+            )}
             {dualOutputs && (dualOutputs.portraitUrl || dualOutputs.landscapeUrl) && (
               <div className="flex flex-wrap items-center gap-2 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-xs">
                 <span className="text-cyan-200 font-medium">🎉 双版商业成片已就绪：</span>
