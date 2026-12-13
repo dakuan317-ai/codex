@@ -83,16 +83,34 @@ Write-Host "=== 4. Download static FFmpeg & Local RVM Portrait Matting ONNX Mode
 $FfmpegZip = Join-Path $env:TEMP "ffmpeg-release-essentials.zip"
 $FfmpegExtract = Join-Path $env:TEMP "ffmpeg-extract"
 if (-not (Test-Path "$ResDir\ffmpeg\ffmpeg.exe")) {
-  curl.exe -L --retry 3 -o $FfmpegZip "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+  $FfmpegUrls = @(
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+  )
+  $Downloaded = $false
+  foreach ($Url in $FfmpegUrls) {
+    Write-Host "Downloading static FFmpeg from $Url ..."
+    if (Test-Path $FfmpegZip) { Remove-Item -Force $FfmpegZip }
+    curl.exe -fL --retry 2 --retry-delay 5 --retry-max-time 30 --max-time 180 -o $FfmpegZip $Url
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $FfmpegZip) -and ((Get-Item $FfmpegZip).Length -gt 10000000)) {
+      $Downloaded = $true
+      break
+    }
+    Write-Warning "Failed to download FFmpeg from $Url (exit=$LASTEXITCODE), trying next mirror..."
+  }
+  if (-not $Downloaded) { throw "All static FFmpeg mirrors failed!" }
   if (Test-Path $FfmpegExtract) { Remove-Item -Recurse -Force $FfmpegExtract }
   Expand-Archive -Path $FfmpegZip -DestinationPath $FfmpegExtract -Force
-  $BinDir = (Get-ChildItem -Path $FfmpegExtract -Directory | Select-Object -First 1).FullName + "\bin"
-  Copy-Item "$BinDir\ffmpeg.exe" "$ResDir\ffmpeg\ffmpeg.exe"
-  Copy-Item "$BinDir\ffprobe.exe" "$ResDir\ffmpeg\ffprobe.exe"
+  $FfmpegExe = Get-ChildItem -Path $FfmpegExtract -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+  $FfprobeExe = Get-ChildItem -Path $FfmpegExtract -Filter "ffprobe.exe" -Recurse | Select-Object -First 1
+  if (-not $FfmpegExe -or -not $FfprobeExe) { throw "ffmpeg.exe/ffprobe.exe not found inside archive!" }
+  Copy-Item $FfmpegExe.FullName "$ResDir\ffmpeg\ffmpeg.exe"
+  Copy-Item $FfprobeExe.FullName "$ResDir\ffmpeg\ffprobe.exe"
 }
 New-Item -ItemType Directory -Force -Path "$ResDir\models" | Out-Null
 if (-not (Test-Path "$ResDir\models\rvm_mobilenetv3_fp32.onnx")) {
-  curl.exe -L --retry 3 -o "$ResDir\models\rvm_mobilenetv3_fp32.onnx" "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx"
+  curl.exe -fL --retry 3 --retry-delay 5 --max-time 120 -o "$ResDir\models\rvm_mobilenetv3_fp32.onnx" "https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/rvm_mobilenetv3_fp32.onnx"
+  if ($LASTEXITCODE -ne 0) { throw "Failed to download rvm_mobilenetv3_fp32.onnx!" }
 }
 
 Write-Host "=== 5. Bundle Remotion Studio, Offline Headless Browser & Portable Node ==="
