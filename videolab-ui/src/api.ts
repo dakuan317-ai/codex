@@ -1790,6 +1790,17 @@ export const videolabApi = {
       }
     ),
 
+  getLiveStoryboard: (projectId: string, existingTable?: VisualPlanningTable | null) =>
+    tryFetchJson<{ storyboard: Record<string, unknown>; duration_sec: number } | null>(
+      `/api/videolab/projects/${encodeURIComponent(projectId)}/live-storyboard`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ existing_table: existingTable || null }),
+      },
+      () => null
+    ),
+
   bridgeDraftToNle: (draftId: string, style_preset: StylePresetId = "magazine_collage", aspect = "") =>
     tryFetchJson<{ project: TimelineProject; planning_table: VisualPlanningTable; draft: ScriptDraft; bridged_media?: BridgedMedia }>(
       `/api/videolab/script/${encodeURIComponent(draftId)}/bridge-nle`,

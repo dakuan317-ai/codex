@@ -1333,9 +1333,12 @@ _PRESERVED_ROW_DATA_KEYS = frozenset({
 def sync_project_to_planning_table(
     project: TimelineProject,
     existing_table: Any | None = None,
+    *,
+    preview_only: bool = False,
 ) -> dict[str, Any]:
     """Synchronize live multi-track NLE edits (V1/V2/V3/V4/A1/A2/A3 cuts, moves, deletes, mute flags, subtitle edits)
-    back into a Remotion-ready VisualPlanningTable + speaker/audio/segments bundle (re-stitching edited V1/A1!).
+    back into a Remotion-ready VisualPlanningTable + speaker/audio/segments bundle.
+    When `preview_only=True`, skips heavy ffmpeg V1/A1 restitching so the live @remotion/player monitor updates in ~3ms.
     """
     from .schema import PlanningRow, VisualPlanningTable
 
@@ -1358,7 +1361,24 @@ def sync_project_to_planning_table(
     a2_clips = [] if (a2_tr and a2_tr.muted) else (a2_tr.clips if a2_tr else [])
     a3_clips = [] if (a3_tr and a3_tr.muted) else (a3_tr.clips if a3_tr else [])
 
-    speaker_src, audio_src, has_real_alpha, v1_restitched = _render_edited_v1_and_a1_for_remotion(project, v1_clips, a1_clips)
+    if preview_only:
+        speaker_src = ""
+        has_real_alpha = False
+        for c in sorted(v1_clips, key=lambda x: x.start_sec):
+            if c.muted or not c.source_path:
+                continue
+            if Path(c.source_path).exists():
+                speaker_src = c.source_path
+                has_real_alpha = bool((c.metadata or {}).get("has_real_alpha", False))
+                break
+        audio_src = ""
+        for c in sorted(a1_clips, key=lambda x: x.start_sec):
+            if not c.muted and c.source_path and Path(c.source_path).exists():
+                audio_src = c.source_path
+                break
+        v1_restitched = False
+    else:
+        speaker_src, audio_src, has_real_alpha, v1_restitched = _render_edited_v1_and_a1_for_remotion(project, v1_clips, a1_clips)
     total_dur = round(max(2.0, project.duration_sec), 2)
 
     # Restore table-level metadata persisted when imported from Planning Table
@@ -1375,7 +1395,7 @@ def sync_project_to_planning_table(
         (a1_tr and a1_tr.muted)
         or (not a1_clips and bool(meta_sidecar.get("audio_src") or (v1_clips and all(c.muted for c in v1_clips))))
     )
-    if a1_explicitly_silenced:
+    if a1_explicitly_silenced and not preview_only:
         # Synthesize silent vocal track so render_bridge does not resurrect old raw_speaker_src audio!
         sync_dir = Path(project.workspace_dir) / "synced_remotion"
         sync_dir.mkdir(parents=True, exist_ok=True)
@@ -1411,6 +1431,7 @@ def sync_project_to_planning_table(
         synced_bgm_vol = float(getattr(existing_table, "bgm_volume", meta_sidecar.get("bgm_volume", 0.06)))
 
     # Build synced subtitle segments directly from live V4 track
+    v4_muted = bool(v4_tr and v4_tr.muted)
     segments: list[dict[str, Any]] = []
     for idx, sc in enumerate(sorted(v4_clips, key=lambda c: c.start_sec)):
         if sc.muted:
@@ -1429,7 +1450,9 @@ def sync_project_to_planning_table(
 
     from .director_pro import build_structured_scene_data
 
-    # Reconstruct PlanningRows from edited V2 motion clips (or fallback to existing rows)
+    # Reconstruct PlanningRows from edited V2 motion clips (or clean_talk passthrough when V2 muted)
+    v1_muted = bool(v1_tr and v1_tr.muted)
+    v2_muted = bool(v2_tr and v2_tr.muted)
     source_rows = sorted([c for c in v2_clips if not c.muted], key=lambda c: c.start_sec)
     is_portrait = project.height > project.width
     from .matting import _probe_has_alpha
@@ -1437,7 +1460,7 @@ def sync_project_to_planning_table(
     spk_exists = bool(speaker_src and Path(speaker_src).exists())
     probed_alpha = bool(spk_exists and _probe_has_alpha(Path(speaker_src)))
     effective_alpha = has_real_alpha or probed_alpha or (
-        not spk_exists and bool(getattr(existing_table, "speaker_has_alpha", False) or meta_sidecar.get("speaker_has_alpha", False))
+        not spk_exists and not v1_muted and bool(getattr(existing_table, "speaker_has_alpha", False) or meta_sidecar.get("speaker_has_alpha", False))
     )
     rows: list[PlanningRow] = []
     for idx, mc in enumerate(source_rows):
@@ -1456,7 +1479,7 @@ def sync_project_to_planning_table(
             for sub in v4_clips
             if not sub.muted and ((sub.start_sec + sub.end_sec) / 2.0) >= s0 - 0.05 and ((sub.start_sec + sub.end_sec) / 2.0) <= s1 + 0.05
         ]
-        subtitle = "，".join([t for t in sub_texts if t]) or str(meta.get("subtitle") or mc.name)
+        subtitle = "" if v4_muted else ("，".join([t for t in sub_texts if t]) or str(meta.get("subtitle") or mc.name))
         trig_word = str((st_match.metadata or {}).get("text") if st_match else "") or str(
             meta.get("trigger_word") or meta.get("sticker_text") or meta.get("title") or mc.name
         )
@@ -1564,7 +1587,11 @@ def sync_project_to_planning_table(
             )
         )
 
-    if not rows and existing_table and getattr(existing_table, "rows", None):
+    if v1_muted:
+        for r in rows:
+            r.speaker_layout = "hidden"
+
+    if not rows and not v2_muted and existing_table and getattr(existing_table, "rows", None):
         rows = list(existing_table.rows)
     if not rows:
         rows = [
@@ -1572,17 +1599,21 @@ def sync_project_to_planning_table(
                 row_id=1,
                 start=0.0,
                 end=total_dur,
-                trigger_word=project.name[:10],
+                trigger_word="" if v2_muted else project.name[:10],
                 trigger_time=0.5,
                 component_type="clean_talk",
+                speaker_layout="hidden" if v1_muted else "fullscreen",
                 title=project.name,
-                subtitle=segments[0]["text"] if segments else project.name,
+                subtitle="" if v4_muted else (segments[0]["text"] if segments else project.name),
                 visual_action="多轨剪辑主镜头",
             )
         ]
 
     resolved_audio = audio_src if a1_explicitly_silenced else (audio_src or str(getattr(existing_table, "audio_src", "") or meta_sidecar.get("audio_src") or ""))
     resolved_sfx_vol = 0.0 if (a2_tr and a2_tr.muted) else float(getattr(existing_table, "sfx_volume", meta_sidecar.get("sfx_volume", 0.90)))
+
+    eff_spk_out = "" if v1_muted else (speaker_src or str(getattr(existing_table, "speaker_src", "") or meta_sidecar.get("speaker_src") or ""))
+    eff_raw_spk_out = "" if v1_muted else str(getattr(existing_table, "raw_speaker_src", "") or meta_sidecar.get("raw_speaker_src") or eff_spk_out or "")
 
     table = VisualPlanningTable(
         title=project.name,
@@ -1591,7 +1622,7 @@ def sync_project_to_planning_table(
         height=project.height,
         duration_sec=total_dur,
         style_preset=project.style_preset,
-        speaker_has_alpha=effective_alpha,
+        speaker_has_alpha=False if v1_muted else effective_alpha,
         bgm_mood=synced_bgm_mood,
         brand_author_tag=getattr(existing_table, "brand_author_tag", None) or meta_sidecar.get("brand_author_tag"),
         brand_disclaimer=getattr(existing_table, "brand_disclaimer", None) or meta_sidecar.get("brand_disclaimer"),
@@ -1604,11 +1635,11 @@ def sync_project_to_planning_table(
         style_rules=getattr(existing_table, "style_rules", None) or meta_sidecar.get("style_rules"),
         director_plan_summary=str(getattr(existing_table, "director_plan_summary", "") or meta_sidecar.get("director_plan_summary") or ""),
         director_rules=dict(getattr(existing_table, "director_rules", None) or meta_sidecar.get("director_rules") or {}),
-        alpha_segments=list(getattr(existing_table, "alpha_segments", None) or meta_sidecar.get("alpha_segments") or []),
+        alpha_segments=[] if v1_muted else list(getattr(existing_table, "alpha_segments", None) or meta_sidecar.get("alpha_segments") or []),
         chapters=list(getattr(existing_table, "chapters", None) or meta_sidecar.get("chapters") or []),
         user_assets=list(getattr(existing_table, "user_assets", None) or meta_sidecar.get("user_assets") or []),
-        speaker_src=speaker_src or str(getattr(existing_table, "speaker_src", "") or meta_sidecar.get("speaker_src") or ""),
-        raw_speaker_src=str(getattr(existing_table, "raw_speaker_src", "") or meta_sidecar.get("raw_speaker_src") or speaker_src or ""),
+        speaker_src=eff_spk_out,
+        raw_speaker_src=eff_raw_spk_out,
         audio_src=resolved_audio,
         bgm_path=synced_bgm_path,
         bgm_volume=synced_bgm_vol,

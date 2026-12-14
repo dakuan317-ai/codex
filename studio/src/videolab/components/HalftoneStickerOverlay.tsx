@@ -1,6 +1,7 @@
 import React from "react";
-import { AbsoluteFill, Img, interpolate, spring, staticFile, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, Img, interpolate, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { FONT_STACK } from "../../theme";
+import { resolveMediaSrc } from "../../utils/media";
 import { VideoLabTheme } from "../types";
 
 export const HalftoneStickerOverlay: React.FC<{
@@ -24,11 +25,7 @@ export const HalftoneStickerOverlay: React.FC<{
     anchor === "chest_left"
       ? { left: isPortrait ? 44 : 76, bottom: isPortrait ? 420 : 150 }
       : { right: isPortrait ? 44 : 88, bottom: isPortrait ? 420 : 150 };
-  const resolvedSticker = stickerSrc
-    ? /^https?:\/\//i.test(stickerSrc)
-      ? stickerSrc
-      : staticFile(stickerSrc)
-    : "";
+  const resolvedSticker = resolveMediaSrc(stickerSrc);
 
   return (
     <AbsoluteFill style={{ pointerEvents: "none", fontFamily: FONT_STACK }}>

@@ -48,6 +48,8 @@ import type {
 import { videolabApi } from "../api";
 import { playSynthSfx, stopSynthBgm, toggleSynthBgm } from "../audioSynth";
 import { computeMagneticSnap } from "../lib/timelineSnap";
+import { RemotionMonitor } from "./RemotionMonitor";
+import type { VideoLabStoryboardProps } from "@studio/videolab/types";
 
 interface Props {
   isActive?: boolean;
@@ -159,6 +161,8 @@ export const NleWorkspaceView: React.FC<Props> = ({
     )
   );
   const [filmstripFrames, setFilmstripFrames] = useState<string[]>([]);
+  const [liveStoryboard, setLiveStoryboard] = useState<VideoLabStoryboardProps | null>(null);
+  const [liveStoryboardBusy, setLiveStoryboardBusy] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const localPreviewInputRef = useRef<HTMLInputElement | null>(null);
@@ -373,9 +377,47 @@ export const NleWorkspaceView: React.FC<Props> = ({
     }
   }, [isActive]);
 
-  // Transport playback clock (exact floating-point delta — zero 1.2x-1.44x rounding drift!)
+  // Auto-compile live Remotion VideoLabStoryboard (~3ms backend) whenever NLE project tracks/clips/style change
   useEffect(() => {
-    if (!isPlaying || !isActive) return;
+    if (!project?.project_id) {
+      setLiveStoryboard(null);
+      return;
+    }
+    let canceled = false;
+    const timer = window.setTimeout(() => {
+      setLiveStoryboardBusy(true);
+      void videolabApi
+        .getLiveStoryboard(project.project_id, table)
+        .then((res) => {
+          if (canceled) return;
+          if (res?.storyboard) {
+            setLiveStoryboard(res.storyboard as unknown as VideoLabStoryboardProps);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!canceled) setLiveStoryboardBusy(false);
+        });
+    }, 50);
+    return () => {
+      canceled = true;
+      window.clearTimeout(timer);
+    };
+  }, [project, stylePreset, table]);
+
+  const effectiveLiveStoryboard: VideoLabStoryboardProps | null = useMemo(() => {
+    if (!liveStoryboard) return null;
+    if (!liveStoryboard.speaker_src && localVideoUrl) {
+      return { ...liveStoryboard, speaker_src: localVideoUrl };
+    }
+    return liveStoryboard;
+  }, [liveStoryboard, localVideoUrl]);
+
+  const useRemotionMonitor = Boolean(effectiveLiveStoryboard);
+
+  // Transport playback clock (only when RemotionMonitor is NOT driving native Player playback)
+  useEffect(() => {
+    if (!isPlaying || !isActive || useRemotionMonitor) return;
     let rafId = 0;
     let lastTs = performance.now();
     playheadFloatRef.current = playheadSec;
@@ -391,7 +433,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, isActive, totalSec]);
+  }, [isPlaying, isActive, totalSec, useRemotionMonitor]);
 
   const bridgedAudioRef = useRef<HTMLAudioElement | null>(null);
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -1916,7 +1958,59 @@ export const NleWorkspaceView: React.FC<Props> = ({
                 {effectiveBgmUrl && (
                   <audio ref={bgmAudioRef} src={effectiveBgmUrl} preload="auto" loop className="hidden" />
                 )}
-                {effectiveVideoUrl && (
+                {useRemotionMonitor && effectiveLiveStoryboard ? (
+                  <>
+                    <RemotionMonitor
+                      storyboard={effectiveLiveStoryboard}
+                      playheadSec={playheadSec}
+                      isPlaying={isPlaying}
+                      isActive={isActive}
+                      onFrameSecChange={setPlayheadSec}
+                      onPlayingChange={setIsPlaying}
+                    />
+                    {/* Transparent interactive click-to-select hit layer (NO ugly fake boxes covering Remotion render!) */}
+                    <div
+                      onClick={() => {
+                        const target =
+                          activeV2Clip &&
+                          String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || "") !== "clean_talk"
+                            ? activeV2Clip
+                            : activeV1Clip || activeV2Clip;
+                        if (target) selectClipAndReveal(target);
+                      }}
+                      className="absolute inset-0 z-10 cursor-pointer"
+                      title={
+                        activeV2Clip
+                          ? `点击选中 [${activeV2Clip.track_id}] ${activeV2Clip.name}（${String(
+                              (activeV2Clip.metadata as Record<string, unknown>)?.component_type || activeV2Clip.label
+                            )}）`
+                          : "点击选中当前时间线片段"
+                      }
+                    />
+                    {activeV4Clip && (
+                      <div
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          selectClipAndReveal(activeV4Clip);
+                        }}
+                        className={`absolute inset-x-4 bottom-2 h-14 z-20 rounded cursor-pointer transition-colors ${
+                          selectedClip?.id === activeV4Clip.id
+                            ? "border-2 border-dashed border-violet-400/90 bg-violet-500/5"
+                            : "border border-transparent hover:border-dashed hover:border-violet-300/70"
+                        }`}
+                        title="点击选中 V4 字幕轨并在右侧直接修改错别字"
+                      />
+                    )}
+                    <div className="pointer-events-none absolute left-2 top-2 z-30 flex flex-wrap items-center gap-1.5">
+                      <span className="rounded bg-black/75 border border-emerald-400/50 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                        {liveStoryboardBusy ? "⟳ 同步帧..." : "✨ Remotion 真画面"}
+                      </span>
+                      <span className="rounded bg-black/75 border border-sky-400/40 px-1.5 py-0.5 font-mono text-[10px] text-sky-200">
+                        {effectiveAudioUrl && !a1Track?.muted ? "🔊 A1 人声" : !v1Track?.muted ? "🔊 原片音轨" : "🔇 静音"}
+                      </span>
+                    </div>
+                  </>
+                ) : effectiveVideoUrl ? (
                   <>
                     {/* Soft blurred ambient backdrop when portrait video sits inside 16:9 canvas (prevents head cropping!) */}
                     {videoAspectMismatch && (
@@ -1984,10 +2078,11 @@ export const NleWorkspaceView: React.FC<Props> = ({
                       </span>
                     </div>
                   </>
-                )}
+                ) : null}
 
-                {/* Real-time V2 Active Shot / User Asset Interactive Overlay (click to select on V2 track, drag to reposition!) */}
-                {activeV2Clip &&
+                {/* Offline fallback overlays only when RemotionMonitor is not active */}
+                {!useRemotionMonitor &&
+                  activeV2Clip &&
                   (activeV2MediaUrl ||
                     String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || "") !== "clean_talk") && (() => {
                     const isV2Selected = selectedClip?.id === activeV2Clip.id;
@@ -2055,8 +2150,8 @@ export const NleWorkspaceView: React.FC<Props> = ({
                     );
                   })()}
 
-                {/* Real-time V3 Active Sticker / Keyword Badge (renders real SVG/PNG when attached, directly clickable & draggable!) */}
-                {activeV3Clip && (() => {
+                {/* Offline fallback V3 sticker */}
+                {!useRemotionMonitor && activeV3Clip && (() => {
                   const isV3Selected = selectedClip?.id === activeV3Clip.id;
                   const effX = isV3Selected ? coordX : activeV3Clip.rect.x;
                   const effY = isV3Selected ? coordY : activeV3Clip.rect.y;
@@ -2102,8 +2197,8 @@ export const NleWorkspaceView: React.FC<Props> = ({
                   );
                 })()}
 
-                {/* Real-time V4 Active Subtitle Bar (clickable to select V4 subtitle clip & edit text immediately!) */}
-                {(activeV4Clip || activeRow?.subtitle) && (() => {
+                {/* Offline fallback V4 subtitle */}
+                {!useRemotionMonitor && (activeV4Clip || activeRow?.subtitle) && (() => {
                   const isV4Selected = Boolean(activeV4Clip && selectedClip?.id === activeV4Clip.id);
                   return (
                     <div
@@ -2161,7 +2256,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
                   </div>
                 )}
 
-                {!effectiveVideoUrl && (
+                {!useRemotionMonitor && !effectiveVideoUrl && (
                   <div
                     className="w-[74%] rounded-md border-4 border-slate-950 p-4 shadow-2xl -rotate-1 pointer-events-none"
                     style={{ backgroundColor: palette?.accent || "#F5C518", color: "#0F172A" }}
@@ -2185,7 +2280,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
                   </div>
                 )}
 
-                {!effectiveVideoUrl && (
+                {!useRemotionMonitor && !effectiveVideoUrl && (
                   <div className="absolute left-3 bottom-12 w-36 h-24 rounded-lg border-2 border-amber-400 bg-slate-900/90 flex flex-col items-center justify-center text-[10px] font-mono text-fg-2 shadow-xl pointer-events-none">
                     <span className="text-accent font-bold">● ON AIR</span>
                     <span>{table.speaker_has_alpha ? "ALPHA 透明人像" : "SPEAKER PIP"}</span>
@@ -2314,6 +2409,86 @@ export const NleWorkspaceView: React.FC<Props> = ({
                 >
                   <Save className="h-3 w-3" /> 保存{selectedClip.track_id === "V4" ? "字幕" : "文案"} (Ctrl+Enter)
                 </Button>
+                {selectedClip.track_id === "V2" && project && (
+                  <div className="pt-2 mt-1 border-t border-emerald-500/25 grid grid-cols-2 gap-1.5">
+                    <label className="text-[10px] text-fg-3">
+                      动效组件
+                      <select
+                        value={String((selectedClip.metadata as Record<string, unknown>)?.component_type || "clean_talk")}
+                        onChange={(e) => {
+                          const nextComp = e.target.value;
+                          void videolabApi
+                            .updateClip(project.project_id, selectedClip.id, {
+                              label: nextComp,
+                              metadata: { ...(selectedClip.metadata || {}), component_type: nextComp },
+                            })
+                            .then((res) => {
+                              onProjectChange(res.project);
+                              onToast(`✨ 已切换镜头组件为 ${nextComp}，监视器已同步真画面`);
+                            })
+                            .catch((err) => onToast(`切换组件失败：${String(err)}`));
+                        }}
+                        className="mt-0.5 h-6 w-full rounded border border-border bg-bg-1 px-1 text-[10px] text-fg"
+                      >
+                        {[
+                          ["clean_talk", "纯净口播"],
+                          ["behind_head", "字在人后"],
+                          ["typewriter_board", "打字机黑板"],
+                          ["vs_split", "VS 对比卡片"],
+                          ["broll_stage", "录屏/空镜舞台"],
+                          ["chart_reveal", "柱状图动效"],
+                          ["stat_counter", "巨型数字"],
+                          ["diagram_flow", "流程图"],
+                          ["checklist", "勾选清单"],
+                          ["torn_paper_gallery", "撕纸画廊"],
+                          ["magazine_collage", "杂志红章"],
+                          ["chapter_impact", "整屏章节"],
+                          ["spotlight_focus", "聚光概念卡"],
+                          ["chat_bubble_flow", "对话气泡"],
+                          ["code_diff_terminal", "代码终端"],
+                          ["outro_cta", "结尾关注卡"],
+                        ].map(([id, lbl]) => (
+                          <option key={id} value={id}>{lbl}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="text-[10px] text-fg-3">
+                      人像机位
+                      <select
+                        value={String((selectedClip.metadata as Record<string, unknown>)?.speaker_layout || "fullscreen")}
+                        onChange={(e) => {
+                          const nextLayout = e.target.value;
+                          const nextShape =
+                            nextLayout === "fullscreen"
+                              ? table.speaker_has_alpha ? "cutout" : "full"
+                              : table.speaker_has_alpha ? "cutout" : "rounded";
+                          void videolabApi
+                            .updateClip(project.project_id, selectedClip.id, {
+                              metadata: {
+                                ...(selectedClip.metadata || {}),
+                                speaker_layout: nextLayout,
+                                speaker_shape: nextShape,
+                                speaker_x: nextLayout === "fullscreen" ? 50 : isPortraitCanvas ? 74 : 18,
+                                speaker_y: nextLayout === "fullscreen" ? 50 : 62,
+                                speaker_scale: nextLayout === "fullscreen" ? 1.04 : 0.42,
+                              },
+                            })
+                            .then((res) => {
+                              onProjectChange(res.project);
+                              onToast(`🎥 已切换人像机位为 ${nextLayout}，监视器已同步`);
+                            })
+                            .catch((err) => onToast(`切换机位失败：${String(err)}`));
+                        }}
+                        className="mt-0.5 h-6 w-full rounded border border-border bg-bg-1 px-1 text-[10px] text-fg"
+                      >
+                        <option value="fullscreen">全屏主讲</option>
+                        <option value="pip_bottom_left">左下画中画</option>
+                        <option value="custom">侧边悬浮框</option>
+                        <option value="hidden">隐藏人像</option>
+                      </select>
+                    </label>
+                  </div>
+                )}
               </div>
             )}
             {selectedClip && (

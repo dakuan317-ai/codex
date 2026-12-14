@@ -15,6 +15,12 @@ Write-Host "=== 1. Clean videolab-desktop resources ==="
 if (Test-Path $ResDir) { Remove-Item -Recurse -Force $ResDir }
 New-Item -ItemType Directory -Force -Path "$ResDir\backend", "$ResDir\ffmpeg", "$ResDir\studio", "$ResDir\node" | Out-Null
 
+Write-Host "=== 1b. Install Remotion Studio dependencies (shared by live NLE @remotion/player & renderer) ==="
+Push-Location $StudioDir
+npm ci
+Assert-LastExit "studio npm ci"
+Pop-Location
+
 Write-Host "=== 2. Build VideoLab Pro Singlefile React UI ==="
 Push-Location $UiDir
 npm ci
@@ -128,8 +134,6 @@ if (-not (Test-Path "$ResDir\models\rvm_mobilenetv3_fp32.onnx")) {
 Write-Host "=== 5. Bundle Remotion Studio, Offline Headless Browser & Portable Node ==="
 Copy-Item -Force (Get-Command node).Source "$ResDir\node\node.exe"
 Push-Location $StudioDir
-npm ci
-Assert-LastExit "studio npm ci"
 npx remotion browser ensure
 Assert-LastExit "remotion browser ensure"
 if (Test-Path "dist-bundle") { Remove-Item -Recurse -Force "dist-bundle" }

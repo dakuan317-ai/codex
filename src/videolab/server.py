@@ -1719,6 +1719,73 @@ def sync_project_planning_endpoint(project_id: str, req: SyncPlanningReq | None 
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.post("/api/videolab/projects/{project_id}/live-storyboard")
+def project_live_storyboard_endpoint(project_id: str, req: SyncPlanningReq | None = None) -> dict[str, Any]:
+    """Compile the live 7-track NLE project into the EXACT Remotion VideoLabStoryboard JSON (~3ms, no ffmpeg restitch)
+    with all local file paths rewritten to `/api/videolab/media/stream?path=...` for real-time @remotion/player WYSIWYG playback.
+    """
+    _valid_id(project_id, "project_id")
+    try:
+        from urllib.parse import quote
+        from .timeline import sync_project_to_planning_table
+
+        def _to_stream_url(raw: str) -> str:
+            s = str(raw or "").strip()
+            if not s:
+                return ""
+            if s.startswith(("http://", "https://", "data:", "blob:", "/api/")):
+                return s
+            if Path(s).exists():
+                return f"/api/videolab/media/stream?path={quote(s, safe='')}"
+            return ""
+
+        proj = engine.load_project(project_id)
+        synced = sync_project_to_planning_table(
+            proj,
+            existing_table=req.existing_table if req else None,
+            preview_only=True,
+        )
+        table = VisualPlanningTable.model_validate(synced["planning_table"])
+        v4_tr = next((t for t in proj.tracks if t.id == "V4"), None)
+        v4_muted = bool(v4_tr and v4_tr.muted)
+
+        # Pick first real image/svg sticker from V3 if attached
+        v3_tr = next((t for t in proj.tracks if t.id == "V3"), None)
+        sticker_path = ""
+        if v3_tr and not v3_tr.muted:
+            for st_cl in v3_tr.clips:
+                if not st_cl.muted and st_cl.source_path and Path(st_cl.source_path).exists():
+                    sticker_path = st_cl.source_path
+                    break
+
+        sb = planning_table_to_storyboard(
+            table,
+            segments=[] if v4_muted else synced.get("segments"),
+            speaker_src=synced.get("speaker_src") or table.speaker_src,
+            speaker_has_alpha=bool(synced.get("speaker_has_alpha") or table.speaker_has_alpha),
+            sticker_src=sticker_path,
+            audio_src="",
+            workspace_dir=VIDEOLAB_ROOT,
+        )
+        sb_dict = sb.model_dump()
+        sb_dict["speaker_src"] = _to_stream_url(sb_dict.get("speaker_src", ""))
+        sb_dict["raw_speaker_src"] = _to_stream_url(sb_dict.get("raw_speaker_src", ""))
+        sb_dict["sticker_src"] = _to_stream_url(sb_dict.get("sticker_src", ""))
+        # Audio is driven live by NLE's A1/A2/A3 tracks so <Player> never double-plays voice
+        sb_dict["audio_src"] = ""
+        if v4_muted:
+            sb_dict["subtitles"] = []
+        for sc in sb_dict.get("scenes") or []:
+            if sc.get("speaker_override_src"):
+                sc["speaker_override_src"] = _to_stream_url(sc["speaker_override_src"])
+            sc_data = sc.get("data")
+            if isinstance(sc_data, dict) and sc_data.get("media_src"):
+                sc_data["media_src"] = _to_stream_url(str(sc_data["media_src"]))
+        return {"storyboard": sb_dict, "duration_sec": sb.duration_sec}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 class AvatarGenerateReq(BaseModel):
     provider: str = "auto"
     portrait_image: str = ""

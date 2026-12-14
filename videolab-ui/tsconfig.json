@@ -11,7 +11,13 @@
     "moduleDetection": "force",
     "noEmit": true,
     "jsx": "react-jsx",
-    "strict": true
+    "strict": true,
+    "baseUrl": ".",
+    "paths": {
+      "@studio/*": ["../studio/src/*"],
+      "@remotion/player": ["../studio/node_modules/@remotion/player"],
+      "remotion": ["../studio/node_modules/remotion"]
+    }
   },
   "include": ["src"]
 }

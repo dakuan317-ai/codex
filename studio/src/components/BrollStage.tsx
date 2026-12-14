@@ -36,9 +36,20 @@ export const BrollStage: React.FC<{
 
   const s = spring({ frame: local, fps, config: { damping: 16, stiffness: 135 } });
   const resolvedUrl = resolveMediaSrc(mediaSrc);
-  const pathWithoutQuery = (mediaSrc || "").trim().split(/[?#]/)[0];
+  const rawMediaSrc = (mediaSrc || "").trim();
+  let inspectPath = rawMediaSrc.split(/[?#]/)[0];
+  const queryIdx = rawMediaSrc.indexOf("?");
+  if (queryIdx >= 0) {
+    try {
+      const qs = new URLSearchParams(rawMediaSrc.slice(queryIdx + 1));
+      const innerPath = qs.get("path");
+      if (innerPath) inspectPath = innerPath;
+    } catch {
+      // keep pathname fallback
+    }
+  }
   const isImage = Boolean(
-    pathWithoutQuery && /\.(jpg|jpeg|png|webp|gif|bmp|avif|svg)$/i.test(pathWithoutQuery)
+    inspectPath && /\.(jpg|jpeg|png|webp|gif|bmp|avif|svg)$/i.test(inspectPath)
   );
   const loopFrames = Math.max(
     15,

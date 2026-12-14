@@ -3315,6 +3315,78 @@ def test_v142_agy_timeout_probe_codex_auto_import_and_cleanup(tmp_path: Path, mo
     assert (ws / "projects" / "keep.json").exists()
 
 
+def test_v143_live_storyboard_wysiwyg_nle_monitor(tmp_path: Path, monkeypatch):
+    """v1.4.3 WYSIWYG NLE monitor regressions:
+    1. POST /api/videolab/projects/{id}/live-storyboard compiles exact Remotion storyboard in preview_only mode (~ms).
+    2. Local media paths (speaker_src, media_src) are rewritten to browser-streamable /api/videolab/media/stream?path=... URLs,
+       and audio_src is cleared so @remotion/player does not double-play voice over NLE A1 audio.
+    3. Editing a V2 clip's component_type / speaker_layout immediately reflects in live-storyboard.
+    4. Muting V1 hides speaker, muting V2 hides motion cards (clean_talk), muting V4 clears subtitles.
+    """
+    import videolab.server as srv
+    from videolab.director_pro import generate_planning_table
+    from videolab.timeline import MultiTrackEngine, planning_table_to_nle_project
+
+    ws = tmp_path / "v143_ws"
+    ws.mkdir()
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    eng = MultiTrackEngine(ws / "nle")
+    monkeypatch.setattr(srv, "engine", eng)
+
+    spk_mp4 = ws / "portrait_spk.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=360x640:d=8", "-c:v", "libx264", "-preset", "ultrafast", str(spk_mp4)],
+        check=True,
+    )
+    tbl = generate_planning_table(
+        [
+            {"out_start": 0.0, "out_end": 4.0, "text": "以前手剪3小时，VS现在AI只需19秒"},
+            {"out_start": 4.0, "out_end": 8.0, "text": "评论区扣工作台领取体验"},
+        ],
+        duration_sec=8.0,
+        aspect="16:9",
+    )
+    assert len(tbl.rows) >= 2
+    tbl.speaker_src = str(spk_mp4)
+    tbl.raw_speaker_src = str(spk_mp4)
+    tbl.rows[0].component_type = "vs_split"
+    tbl.rows[1].component_type = "outro_cta"
+
+    proj = planning_table_to_nle_project(eng, tbl, speaker_src=str(spk_mp4))
+    client = TestClient(app)
+
+    r_live = client.post(f"/api/videolab/projects/{proj.project_id}/live-storyboard", json={"existing_table": tbl.model_dump()})
+    assert r_live.status_code == 200, r_live.text
+    sb = r_live.json()["storyboard"]
+    assert sb["speaker_src"].startswith("/api/videolab/media/stream?path=")
+    assert sb["audio_src"] == ""
+    assert sb["speaker_width"] == 360 and sb["speaker_height"] == 640
+    assert sb["scenes"][0]["type"] == "vs_split"
+    assert sb["scenes"][1]["type"] == "outro_cta"
+    assert len(sb["subtitles"]) >= 1
+
+    # Edit V2 clip 0 component_type & speaker_layout -> live-storyboard reflects immediately
+    v2_tr = next(t for t in proj.tracks if t.id == "V2")
+    c0 = v2_tr.clips[0]
+    r_upd = client.patch(
+        f"/api/videolab/projects/{proj.project_id}/clips/{c0.id}",
+        json={"metadata": {**(c0.metadata or {}), "component_type": "typewriter_board", "speaker_layout": "hidden"}},
+    )
+    assert r_upd.status_code == 200
+    sb2 = client.post(f"/api/videolab/projects/{proj.project_id}/live-storyboard", json={"existing_table": tbl.model_dump()}).json()["storyboard"]
+    assert sb2["scenes"][0]["type"] == "typewriter_board"
+    assert sb2["scenes"][0]["speaker_layout"] == "hidden"
+
+    # Mute V4 -> subtitles cleared; mute V1 -> speaker_src cleared & all layouts hidden
+    client.patch(f"/api/videolab/projects/{proj.project_id}/tracks/V4", json={"muted": True})
+    client.patch(f"/api/videolab/projects/{proj.project_id}/tracks/V1", json={"muted": True})
+    sb3 = client.post(f"/api/videolab/projects/{proj.project_id}/live-storyboard", json={"existing_table": tbl.model_dump()}).json()["storyboard"]
+    assert sb3["subtitles"] == []
+    assert sb3["speaker_src"] == ""
+    assert all(sc["speaker_layout"] == "hidden" for sc in sb3["scenes"])
+
+
+
 
 
 

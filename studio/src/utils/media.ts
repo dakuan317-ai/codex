@@ -11,7 +11,7 @@ export function resolveMediaSrc(src?: string | null): string {
   if (!src || typeof src !== "string") return "";
   const trimmed = src.trim();
   if (!trimmed) return "";
-  if (/^(https?:|data:|blob:)/i.test(trimmed)) {
+  if (/^(https?:|data:|blob:|\/api\/)/i.test(trimmed)) {
     return trimmed;
   }
   // Guard against raw unstaged OS paths (Windows drive, UNC, file://, or Unix absolute system/user dirs)
