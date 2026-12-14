@@ -14,6 +14,8 @@ Enforces every pitfall rule from the article:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from .schema import (
     PreflightIssue,
     PreflightReport,
@@ -301,8 +303,34 @@ def preflight_planning_table(
                     )
                 )
 
+        # Auto-verify real alpha on speaker_src or per-row segment alpha overlay so ALPHA_GUARD never falsely kills real cutouts!
+        row_has_alpha = bool(table.speaker_has_alpha)
+        if not row_has_alpha and table.speaker_src and Path(table.speaker_src).exists():
+            try:
+                from .matting import _probe_has_alpha
+
+                if _probe_has_alpha(Path(table.speaker_src)):
+                    table.speaker_has_alpha = True
+                    row_has_alpha = True
+            except Exception:
+                pass
+        if not row_has_alpha:
+            if row.data.get("alpha_overlay_src") and Path(str(row.data.get("alpha_overlay_src"))).exists():
+                row_has_alpha = True
+            elif table.alpha_segments:
+                for aseg in table.alpha_segments:
+                    if (
+                        isinstance(aseg, dict)
+                        and aseg.get("alpha_video")
+                        and Path(str(aseg.get("alpha_video"))).exists()
+                        and row.start < float(aseg.get("end", 0)) - 0.1
+                        and row.end > float(aseg.get("start", 0)) + 0.1
+                    ):
+                        row_has_alpha = True
+                        break
+
         # Normalize invalid cutout without alpha or full shape on PiP layouts
-        if not table.speaker_has_alpha and row.speaker_shape == "cutout":
+        if not row_has_alpha and row.speaker_shape == "cutout":
             if auto_fix:
                 row.speaker_shape = "full" if row.speaker_layout == "fullscreen" else "rounded"
             issues.append(
@@ -317,7 +345,7 @@ def preflight_planning_table(
             )
         if row.speaker_layout in ("pip_bottom_left", "pip_bottom_center") and row.speaker_shape == "full":
             if auto_fix:
-                row.speaker_shape = "cutout" if table.speaker_has_alpha else "rounded"
+                row.speaker_shape = "cutout" if row_has_alpha else "rounded"
 
         # 5. KEYWORD_BEAT_SYNC (Never snap trigger blindly to sentence start!)
         dur = max(0.2, row.end - row.start)

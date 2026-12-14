@@ -116,8 +116,20 @@ export const BrollStage: React.FC<{
           }}
         >
           <Sequence from={startFrame} layout="none">
-            <Loop durationInFrames={loopFrames} layout="none">
-              <OffthreadVideo src={resolvedUrl} muted style={mediaStyle} />
+            <Loop
+              durationInFrames={
+                mediaDurationSec && mediaDurationSec >= 3.0
+                  ? Math.max(15, loopFrames - Math.min(12, Math.floor(fps * 0.35)))
+                  : loopFrames
+              }
+              layout="none"
+            >
+              <OffthreadVideo
+                src={resolvedUrl}
+                startFrom={mediaDurationSec && mediaDurationSec >= 3.0 ? Math.min(12, Math.floor(fps * 0.35)) : 0}
+                muted
+                style={mediaStyle}
+              />
             </Loop>
           </Sequence>
         </div>

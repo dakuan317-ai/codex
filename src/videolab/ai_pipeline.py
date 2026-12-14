@@ -64,35 +64,88 @@ def call_text_llm_json(
     prompt: str,
     settings: VideoLabSettings | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
-    """Invoke text LLM via configured provider (OpenAI-compatible API / Antigravity CLI / ChatGPT OAuth)."""
+    """Invoke text LLM via configured provider (OpenAI-compatible API / Antigravity CLI / Codex ChatGPT OAuth)."""
     cfg = settings or load_settings()
     if cfg.llm_provider == "rules_only":
         return None, {"stage": stage, "provider": "rules_only", "status": "skipped_by_setting"}
 
-    # 1. Explicit OpenAI-compatible API (or auto when OPENAI_API_KEY is configured and agy not forced)
-    if cfg.llm_provider == "openai_api" and cfg.openai_api_key.strip():
-        return _call_openai_compat(stage, prompt, cfg, images=None)
+    # 1. Explicit OpenAI-compatible API
+    if cfg.llm_provider == "openai_api":
+        if cfg.openai_api_key.strip():
+            return _call_openai_compat(stage, prompt, cfg, images=None)
+        return None, {
+            "stage": stage,
+            "provider": "openai_compat",
+            "status": "fallback",
+            "error": "当前设置为「仅用 OpenAI 兼容 API」，但尚未填写 API Key",
+            "note": "当前设置为「仅用 OpenAI 兼容 API」，但尚未填写 API Key",
+        }
 
-    # 2. Try unified autocut brain (Antigravity CLI -> ChatGPT OAuth -> OpenAI API)
-    if cfg.llm_provider in ("auto", "antigravity_cli"):
+    # 2. Try unified autocut brain (Antigravity CLI / Codex ChatGPT OAuth / Auto)
+    brain_err = ""
+    if cfg.llm_provider in ("auto", "antigravity_cli", "chatgpt_oauth"):
         try:
             from autocut.config import load_config
             from autocut.llm_brain import call_json_brain
 
             ac_cfg = load_config()
+            dir_override = dict(ac_cfg.get("director") or {})
             if cfg.llm_provider == "antigravity_cli":
-                ac_cfg = {**ac_cfg, "llm": {**ac_cfg.get("llm", {}), "provider": "antigravity_cli", "model": cfg.agy_model}}
+                dir_override["provider"] = "antigravity"
+            elif cfg.llm_provider == "chatgpt_oauth":
+                dir_override["provider"] = "chatgpt_oauth"
+            else:
+                dir_override["provider"] = "auto"
+            if cfg.agy_model.strip():
+                dir_override["antigravity_model"] = cfg.agy_model.strip()
+            if cfg.codex_model.strip():
+                dir_override["codex_model"] = cfg.codex_model.strip()
+            if cfg.llm_model.strip():
+                dir_override["openai_model"] = cfg.llm_model.strip()
+            ac_cfg = {**ac_cfg, "director": dir_override}
             parsed, trace = call_json_brain(stage=stage, prompt=prompt, cfg=ac_cfg)
+            td = trace.model_dump()
             if parsed:
-                return parsed, trace.model_dump()
-        except Exception:
-            pass
+                return parsed, td
+            brain_err = str(td.get("error") or td.get("response_preview") or "").strip()
+            # When user explicitly forced agy or codex, do NOT silently hide the error behind OpenAI fallback unless auto
+            if cfg.llm_provider in ("antigravity_cli", "chatgpt_oauth"):
+                return None, {
+                    **td,
+                    "stage": stage,
+                    "provider": cfg.llm_provider,
+                    "status": "fallback",
+                    "error": brain_err or f"{cfg.llm_provider} 调用失败",
+                    "note": brain_err or f"{cfg.llm_provider} 调用失败，已回退本地规则",
+                }
+        except Exception as exc:
+            brain_err = str(exc)
+            if cfg.llm_provider in ("antigravity_cli", "chatgpt_oauth"):
+                return None, {
+                    "stage": stage,
+                    "provider": cfg.llm_provider,
+                    "status": "fallback",
+                    "error": brain_err,
+                    "note": f"{cfg.llm_provider} 调用异常：{brain_err}",
+                }
 
-    # 3. Direct OpenAI-compatible API fallback when key is present
+    # 3. Direct OpenAI-compatible API fallback when key is present (auto mode)
     if cfg.openai_api_key.strip():
-        return _call_openai_compat(stage, prompt, cfg, images=None)
+        parsed, otrace = _call_openai_compat(stage, prompt, cfg, images=None)
+        if parsed is not None:
+            return parsed, otrace
+        if brain_err and not otrace.get("error"):
+            otrace["error"] = brain_err
+        return None, otrace
 
-    return None, {"stage": stage, "provider": "rules_fallback", "status": "fallback", "note": "未配置大模型 Key/CLI，已自动回退本地规则引擎"}
+    err_msg = brain_err or "未配置大模型 API Key，且本机 agy / Codex OAuth 均未就绪"
+    return None, {
+        "stage": stage,
+        "provider": "rules_fallback",
+        "status": "fallback",
+        "error": err_msg,
+        "note": f"{err_msg}，已自动回退本地规则引擎",
+    }
 
 
 def call_vision_llm_json(
@@ -102,7 +155,7 @@ def call_vision_llm_json(
     settings: VideoLabSettings | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Invoke multimodal vision LLM with base64-encoded PNG/JPEG images (OpenAI-compatible vision API)
-    or fall back to local Antigravity CLI (agy) reading local image paths when no OpenAI API key is set.
+    or local Antigravity CLI (agy) reading local image paths when configured/available.
     """
     cfg = settings or load_settings()
     if cfg.llm_provider == "rules_only":
@@ -111,10 +164,12 @@ def call_vision_llm_json(
     if not valid_imgs:
         return None, {"stage": stage, "provider": "rules_fallback", "status": "no_images"}
 
-    # 1. OpenAI-compatible Vision API when key is configured
-    if cfg.openai_api_key.strip():
+    last_err = ""
+    # 1. OpenAI-compatible Vision API when key is configured (unless user explicitly forced antigravity_cli)
+    if cfg.openai_api_key.strip() and cfg.llm_provider != "antigravity_cli":
         parsed, trace = _call_openai_compat(stage, prompt, cfg, images=valid_imgs[:4])
         if parsed is None:
+            last_err = str(trace.get("error") or "")
             v_mod = (cfg.vision_model or "").strip()
             t_mod = (cfg.llm_model or "").strip()
             if t_mod and t_mod != v_mod:
@@ -123,35 +178,43 @@ def call_vision_llm_json(
                 if parsed2 is not None:
                     trace2["fallback_from_vision_model"] = v_mod
                     return parsed2, trace2
+                last_err = str(trace2.get("error") or last_err)
         if parsed is not None:
             return parsed, trace
 
-    # 2. Fallback to local Antigravity CLI (agy.exe) multimodal file inspection when available
+    # 2. Local Antigravity CLI (agy.exe) multimodal file inspection when available
     if cfg.llm_provider in ("auto", "antigravity_cli"):
         try:
             from autocut.config import load_config
             from autocut.llm_brain import call_json_brain
 
             ac_cfg = load_config()
-            ac_cfg = {**ac_cfg, "llm": {**ac_cfg.get("llm", {}), "provider": "antigravity_cli", "model": cfg.agy_model}}
+            dir_override = dict(ac_cfg.get("director") or {})
+            dir_override["provider"] = "antigravity"
+            if cfg.agy_model.strip():
+                dir_override["antigravity_model"] = cfg.agy_model.strip()
+            ac_cfg = {**ac_cfg, "director": dir_override}
             img_list = "\n".join(f"- {str(p)}" for p in valid_imgs[:4])
             agy_prompt = (
                 f"请先直接读取/查看以下本地图片文件的视觉画面内容，再严格按要求输出 JSON：\n{img_list}\n\n"
                 + prompt
             )
             parsed_agy, trace_agy = call_json_brain(stage=stage, prompt=agy_prompt, cfg=ac_cfg)
+            td = trace_agy.model_dump()
             if parsed_agy:
-                td = trace_agy.model_dump()
                 td["vision_via"] = "antigravity_cli"
                 return parsed_agy, td
-        except Exception:
-            pass
+            last_err = str(td.get("error") or td.get("response_preview") or last_err)
+        except Exception as exc:
+            last_err = str(exc)
 
+    note = last_err or "未配置视觉 API Key 且本机 agy CLI 不可用（可在右上角「Key/模型」填写 API Key 或使用本机 agy）"
     return None, {
         "stage": stage,
         "provider": "rules_fallback",
         "status": "fallback",
-        "note": "未配置视觉 API Key 且本地 agy CLI 不可用（可在右上角「Key/模型」填写 API Key 或安装 agy CLI）",
+        "error": note,
+        "note": note,
     }
 
 
@@ -291,16 +354,71 @@ def _infer_broll_query(text: str) -> str:
     return "modern creative workspace desk"
 
 
+def _is_valid_broll_media(path: Path) -> bool:
+    """Verify downloaded stock B-roll is decodable and NOT a solid-black/corrupted clip."""
+    if not path.exists() or path.stat().st_size <= 1024:
+        return False
+    ext = path.suffix.lower()
+    if ext in (".jpg", ".jpeg", ".png", ".webp"):
+        try:
+            from PIL import ImageStat
+
+            im = Image.open(path).convert("L")
+            mean_luma = float(ImageStat.Stat(im).mean[0])
+            return mean_luma >= 8.0
+        except Exception:
+            return False
+
+    cf = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        from .timeline import probe_media_real_duration
+
+        info = probe_media_real_duration(path)
+        if info.width < 64 or info.height < 64 or info.duration < 0.25:
+            return False
+        sample_ts = min(max(0.15, info.duration * 0.25), max(0.15, info.duration - 0.1))
+        with tempfile.TemporaryDirectory(prefix="vl_broll_chk_") as td:
+            frame_jpg = Path(td) / "chk.jpg"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-ss", f"{sample_ts:.2f}",
+                    "-i", str(path),
+                    "-frames:v", "1",
+                    "-vf", "scale=160:-2",
+                    str(frame_jpg),
+                ],
+                stdin=subprocess.DEVNULL,
+                creationflags=cf,
+                timeout=12,
+                check=False,
+            )
+            if not frame_jpg.exists() or frame_jpg.stat().st_size <= 100:
+                return False
+            from PIL import ImageStat
+
+            im = Image.open(frame_jpg).convert("L")
+            mean_luma = float(ImageStat.Stat(im).mean[0])
+            if mean_luma < 8.0:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 def download_broll_candidate(
     candidate: dict[str, Any],
     cache_dir: str | Path,
 ) -> Path | None:
-    """Download/resolve a real Pexels/Pixabay/local B-roll candidate into local cache for Remotion rendering."""
+    """Download/resolve a real Pexels/Pixabay/local B-roll candidate into local cache for Remotion rendering.
+    Rejects corrupted or solid-black video clips so callers automatically fall through to the next candidate.
+    """
     import hashlib
 
     local_p = str(candidate.get("local_path") or "").strip()
     if local_p and Path(local_p).exists():
-        return Path(local_p).resolve()
+        resolved = Path(local_p).resolve()
+        return resolved if _is_valid_broll_media(resolved) else None
 
     dl_url = str(candidate.get("download_url") or "").strip()
     if not dl_url or not dl_url.startswith(("http://", "https://")):
@@ -312,17 +430,20 @@ def download_broll_candidate(
     url_hash = hashlib.sha1(dl_url.encode("utf-8")).hexdigest()[:12]
     out_file = cdir / f"broll_{candidate.get('source', 'stock')}_{url_hash}{ext}"
     if out_file.exists() and out_file.stat().st_size > 1024:
-        return out_file
+        if _is_valid_broll_media(out_file):
+            return out_file
+        out_file.unlink(missing_ok=True)
 
     try:
-        dl_headers = {"User-Agent": "VideoLabPro/1.3 (+https://github.com/dakuan317-ai/codex)"}
+        dl_headers = {"User-Agent": "VideoLabPro/1.4 (+https://github.com/dakuan317-ai/codex)"}
         with httpx.stream("GET", dl_url, headers=dl_headers, timeout=45.0, follow_redirects=True) as resp:
             resp.raise_for_status()
             with out_file.open("wb") as fh:
                 for chunk in resp.iter_bytes():
                     fh.write(chunk)
-        if out_file.exists() and out_file.stat().st_size > 1024:
+        if out_file.exists() and _is_valid_broll_media(out_file):
             return out_file
+        out_file.unlink(missing_ok=True)
     except Exception:
         out_file.unlink(missing_ok=True)
     return None
@@ -690,17 +811,31 @@ def analyze_user_media_asset(
         )
         parsed, vtrace = call_vision_llm_json("专属素材多模态看图理解", v_prompt, [vision_img_path], cfg)
         vision_trace = vtrace
-        if parsed:
-            vision_used = True
-            if parsed.get("label") or parsed.get("badge_text"):
-                label = str(parsed.get("label") or parsed.get("badge_text")).strip()[:14]
-            if parsed.get("summary"):
-                summary = str(parsed["summary"]).strip()[:90]
-            st = str(parsed.get("suggested_style") or "").strip()
-            if st in _VALID_DISPLAY_STYLES:
-                suggested_style = st
-            if isinstance(parsed.get("keywords"), list):
-                keywords = [str(k).strip()[:16] for k in parsed["keywords"] if str(k).strip()][:5]
+        if isinstance(parsed, dict):
+            raw_lbl = str(parsed.get("label") or parsed.get("badge_text") or "").strip()[:14]
+            raw_sum = str(parsed.get("summary") or "").strip()[:90]
+            # Only mark vision_used=True if Vision LLM returned real descriptive text (never empty/echoing filename!)
+            placeholder_echo = raw_sum.lower() in ("", stem_clean.lower(), src.name.lower()) or raw_sum.startswith("界面截图：")
+            has_real_vision = (len(raw_sum) >= 6 and not placeholder_echo) or (len(raw_lbl) >= 2 and raw_lbl != label)
+            if has_real_vision:
+                vision_used = True
+                if raw_lbl:
+                    label = raw_lbl
+                if raw_sum and not placeholder_echo:
+                    summary = raw_sum
+                st = str(parsed.get("suggested_style") or "").strip()
+                if st in _VALID_DISPLAY_STYLES:
+                    suggested_style = st
+                if isinstance(parsed.get("keywords"), list):
+                    kws_clean = [str(k).strip()[:16] for k in parsed["keywords"] if str(k).strip()][:5]
+                    if kws_clean:
+                        keywords = kws_clean
+            else:
+                vision_trace = {
+                    **vtrace,
+                    "status": "fallback",
+                    "error": str(vtrace.get("error") or "视觉模型未返回有效画面描述（请检查视觉模型名称或切换支持看图的 API/agy）"),
+                }
 
     rel_thumb = ""
     if thumb_jpg.exists():
@@ -1108,6 +1243,15 @@ def ai_full_director_plan(
     fps = max(1, int(table.fps or 30))
     is_portrait = table.height > table.width
     has_alpha = bool(table.speaker_has_alpha)
+    if not has_alpha and table.speaker_src and Path(table.speaker_src).exists():
+        try:
+            from .matting import _probe_has_alpha
+
+            if _probe_has_alpha(Path(table.speaker_src)):
+                has_alpha = True
+                table.speaker_has_alpha = True
+        except Exception:
+            pass
 
     rules_block = ""
     if active_rules:

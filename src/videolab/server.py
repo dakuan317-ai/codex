@@ -45,6 +45,7 @@ from .schema import (
     MotionScene,
     PlanningRow,
     StylePresetId,
+    StyleRulePack,
     TimelineProject,
     VisualPlanningTable,
 )

@@ -31,6 +31,8 @@ export const SpeakerLayer: React.FC<{
   speakerScale?: number;
   speakerShape?: SpeakerShape;
   speakerOutline?: boolean;
+  speakerWidth?: number;
+  speakerHeight?: number;
   prevCamera?: SpeakerCamera | null;
 }> = ({
   src,
@@ -45,12 +47,17 @@ export const SpeakerLayer: React.FC<{
   speakerScale,
   speakerShape,
   speakerOutline = false,
+  speakerWidth,
+  speakerHeight,
   prevCamera,
 }) => {
   const frame = useCurrentFrame();
   const { fps, width, height } = useVideoConfig();
   const isPortrait = height > width;
   const realAlpha = Boolean(hasAlpha);
+  const speakerIsPortrait = Boolean(
+    speakerWidth && speakerHeight && speakerHeight > speakerWidth * 1.05
+  );
 
   if (layout === "hidden") return null;
 
@@ -166,6 +173,7 @@ export const SpeakerLayer: React.FC<{
   const punchZoom = punchIn ? interpolate(beatSpring, [0, 1], [1.0, 1.1]) : 1.0;
 
   const isCutout = realAlpha && resolvedShape === "cutout";
+  const useAmbientPortraitStage = isFullCanvas && !isCutout && speakerIsPortrait && !isPortrait;
   const gradeFilter = getColorGradeFilter(theme.preset_id, "speaker", isCutout);
   const outlineGlow = speakerOutline
     ? `drop-shadow(0 0 3px ${theme.accent}) drop-shadow(0 0 8px ${theme.accent}AA)`
@@ -185,7 +193,7 @@ export const SpeakerLayer: React.FC<{
 
   let containerStyle: React.CSSProperties;
   let innerZoom = driftZoom * punchZoom;
-  let objectPos = "center 22%";
+  let objectPos = speakerIsPortrait ? "center 34%" : "center 22%";
 
   if (isLegacySplit) {
     containerStyle = isPortrait
@@ -213,7 +221,7 @@ export const SpeakerLayer: React.FC<{
           backgroundColor: "#0B0D14",
         };
   } else if (isCutout) {
-    // Transparent cutout portrait: strictly clamped inside [0, width] x [0, height] so edges never clip!
+    // Transparent cutout portrait: natural contain framing anchored cleanly inside canvas
     const clampedScale = Math.min(1.0, Math.max(0.28, curScale));
     const overScale = curScale > 1.0 ? curScale : 1.0;
     const boxW = Math.min(width, Math.round(width * clampedScale));
@@ -244,7 +252,9 @@ export const SpeakerLayer: React.FC<{
     innerZoom = overScale * driftZoom * punchZoom;
     objectPos = "center bottom";
   } else if (isFullCanvas) {
-    // Fullscreen editorial camera (clamped >= 1.0 so fullscreen never shows black borders)
+    // Fullscreen editorial camera:
+    // If portrait raw video on 16:9 widescreen, use blurred studio ambient fill + natural contain subject framing
+    // so head/shoulders stay naturally proportioned instead of zooming 3x into a giant cropped face!
     const panX = (curX - 50) * 0.45;
     const panY = (curY - 50) * 0.45;
     containerStyle = {
@@ -252,18 +262,25 @@ export const SpeakerLayer: React.FC<{
       inset: 0,
       overflow: "hidden",
     };
-    innerZoom = Math.max(1.0, curScale) * driftZoom * punchZoom;
-    objectPos = `${50 - panX}% ${44 - panY}%`;
+    innerZoom = useAmbientPortraitStage
+      ? Math.min(1.12, Math.max(1.0, curScale)) * driftZoom * punchZoom
+      : Math.max(1.0, curScale) * driftZoom * punchZoom;
+    objectPos = useAmbientPortraitStage ? "center bottom" : `${50 - panX}% ${44 - panY}%`;
   } else {
     // Floating free-position presenter card ("rounded" or "circle"), strictly inside canvas & above portrait subtitles
     const isCircle = resolvedShape === "circle";
     const baseSide = isPortrait ? width * 0.88 : height * 0.84;
+    // Use portrait 3:4 aspect box when raw speaker video is vertical so eyes + nose + mouth + chin are NEVER sliced off!
     const rawBoxW = isCircle
       ? Math.round(baseSide * curScale)
-      : Math.round((isPortrait ? width * 0.82 : width * 0.56) * curScale);
+      : speakerIsPortrait && !isPortrait
+        ? Math.round(height * 0.64 * curScale)
+        : Math.round((isPortrait ? width * 0.72 : width * 0.56) * curScale);
     const rawBoxH = isCircle
       ? rawBoxW
-      : Math.round((isPortrait ? height * 0.56 : height * 0.68) * curScale);
+      : speakerIsPortrait && !isPortrait
+        ? Math.round(height * 0.86 * curScale)
+        : Math.round((isPortrait ? height * 0.56 : height * 0.68) * curScale);
     const marginX = isPortrait ? 24 : 28;
     const marginTop = isPortrait ? 96 : 64;
     const boxW = Math.min(width - marginX * 2, Math.max(120, rawBoxW));
@@ -294,24 +311,66 @@ export const SpeakerLayer: React.FC<{
       transform: `scale(${popScale})`,
     };
     innerZoom = driftZoom * punchZoom;
-    objectPos = "center 20%";
+    objectPos = speakerIsPortrait ? "center 34%" : "center 24%";
   }
 
   const mediaUrl = resolveMediaSrc(src);
   const mediaNode = mediaUrl ? (
-    <OffthreadVideo
-      src={mediaUrl}
-      muted
-      transparent={realAlpha}
-      style={{
-        width: "100%",
-        height: "100%",
-        objectFit: isCutout ? "contain" : "cover",
-        objectPosition: objectPos,
-        transform: `scale(${innerZoom})`,
-        filter: speakerFilter,
-      }}
-    />
+    useAmbientPortraitStage ? (
+      <div style={{ position: "relative", width: "100%", height: "100%", overflow: "hidden" }}>
+        <OffthreadVideo
+          src={mediaUrl}
+          muted
+          style={{
+            position: "absolute",
+            inset: -32,
+            width: "calc(100% + 64px)",
+            height: "calc(100% + 64px)",
+            objectFit: "cover",
+            objectPosition: "center 30%",
+            filter: "blur(32px) brightness(0.42) saturate(1.12)",
+            transform: "scale(1.12)",
+            pointerEvents: "none",
+          }}
+        />
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            background: `radial-gradient(ellipse at 50% 48%, transparent 32%, rgba(9,10,16,0.72) 100%)`,
+            pointerEvents: "none",
+          }}
+        />
+        <OffthreadVideo
+          src={mediaUrl}
+          muted
+          style={{
+            position: "relative",
+            width: "100%",
+            height: "100%",
+            objectFit: "contain",
+            objectPosition: objectPos,
+            transform: `scale(${innerZoom})`,
+            transformOrigin: "center bottom",
+            filter: `${speakerFilter} drop-shadow(0 24px 48px rgba(0,0,0,0.68))`.trim(),
+          }}
+        />
+      </div>
+    ) : (
+      <OffthreadVideo
+        src={mediaUrl}
+        muted
+        transparent={realAlpha}
+        style={{
+          width: "100%",
+          height: "100%",
+          objectFit: isCutout ? "contain" : "cover",
+          objectPosition: objectPos,
+          transform: `scale(${innerZoom})`,
+          filter: speakerFilter,
+        }}
+      />
+    )
   ) : (
     <div
       style={{

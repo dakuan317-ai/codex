@@ -139,8 +139,8 @@ export const CutDeskHud: React.FC<{
                     display: "flex",
                     flexDirection: "column",
                     gap: 3,
-                    flex: "1 1 0",
-                    minWidth: 0,
+                    flex: "0 1 auto",
+                    minWidth: isPortrait ? 56 : 104,
                   }}
                 >
                   <div

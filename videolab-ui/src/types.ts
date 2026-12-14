@@ -292,10 +292,11 @@ export interface VideoLabSettingsInfo {
   openai_api_key_masked: string;
   openai_configured: boolean;
   openai_base_url: string;
-  llm_provider: "auto" | "antigravity_cli" | "openai_api" | "rules_only";
+  llm_provider: "auto" | "antigravity_cli" | "chatgpt_oauth" | "openai_api" | "rules_only";
   llm_model: string;
   vision_model: string;
   agy_model: string;
+  codex_model?: string;
   matting_provider: "auto" | "fal_bria" | "replicate_rvm" | "custom_http" | "local";
   fal_api_key_masked: string;
   fal_configured: boolean;
@@ -335,7 +336,7 @@ export interface VideoLabSettingsInfo {
   enable_multimodal_style: boolean;
   enable_multimodal_qa: boolean;
   enable_subtitle_polish_copy: boolean;
-  providers_status?: Record<string, { available: boolean; path?: string; base_url?: string; url?: string; model?: string; region?: string }>;
+  providers_status?: Record<string, { available: boolean; path?: string; base_url?: string; url?: string; model?: string; region?: string; email?: string }>;
   settings_file?: string;
 }
 

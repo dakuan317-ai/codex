@@ -24,6 +24,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
   const [llmModel, setLlmModel] = useState("gemini-2.5-flash");
   const [visionModel, setVisionModel] = useState("gemini-2.5-flash");
   const [agyModel, setAgyModel] = useState("gemini-4-neon-high");
+  const [codexModel, setCodexModel] = useState("gpt-5.3-codex");
 
   const [st1, setSt1] = useState(true);
   const [st2, setSt2] = useState(true);
@@ -114,6 +115,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
         setLlmModel(s.llm_model || "gemini-2.5-flash");
         setVisionModel(s.vision_model || "gemini-2.5-flash");
         setAgyModel(s.agy_model || "gemini-4-neon-high");
+        setCodexModel(s.codex_model || "gpt-5.3-codex");
         setSt1(s.enable_semantic_rough_cut);
         setSt2(s.enable_ai_director_broll);
         setSt3(s.enable_multimodal_style);
@@ -163,6 +165,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
       llm_model: llmModel.trim() || "gemini-2.5-flash",
       vision_model: visionModel.trim() || "gemini-2.5-flash",
       agy_model: agyModel.trim() || "gemini-4-neon-high",
+      codex_model: codexModel.trim() || "gpt-5.3-codex",
       matting_provider: mattingProvider,
       matting_custom_url: customMattingUrl.trim(),
       matting_segments_only: mattingSegmentsOnly,
@@ -333,26 +336,37 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
 
           {/* Section B: Unified LLM Director Engine */}
           <div className="rounded-lg border border-border bg-bg-2/70 p-3.5 space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="font-semibold text-fg flex items-center gap-1.5">
-                <Sparkles className="h-3.5 w-3.5 text-accent" /> B. 大模型导演引擎（兼容 Gemini / DeepSeek / OpenAI / 本机 agy）
+                <Sparkles className="h-3.5 w-3.5 text-accent" /> B. 大模型导演引擎（反重力 agy / Codex OAuth / OpenAI 兼容）
               </div>
               <span className="font-mono text-[10px] text-fg-3">
-                本机 agy: {info?.providers_status?.antigravity_cli?.available ? "可用" : "未检测到"}
+                反重力 agy:{" "}
+                <span className={info?.providers_status?.antigravity_cli?.available ? "text-emerald-400" : "text-fg-3"}>
+                  {info?.providers_status?.antigravity_cli?.available ? "可用" : "未检测到"}
+                </span>
+                {" · "}
+                Codex:{" "}
+                <span className={info?.providers_status?.chatgpt_oauth?.available ? "text-emerald-400" : "text-fg-3"}>
+                  {info?.providers_status?.chatgpt_oauth?.available
+                    ? info.providers_status.chatgpt_oauth.email || "已登录"
+                    : "未登录"}
+                </span>
               </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">路由策略</Label>
+                <Label className="text-[11px] text-fg-2">路由策略（可自由切反重力 agy / Codex / API）</Label>
                 <select
                   value={provider}
                   onChange={(e) => setProvider(e.target.value as VideoLabSettingsInfo["llm_provider"])}
                   className="h-8 w-full rounded-md border border-border bg-bg-1 px-2 text-xs text-fg"
                 >
-                  <option value="auto">自动（优先本机 agy → OAuth → OpenAI 兼容）</option>
+                  <option value="auto">自动（优先反重力 agy → Codex OAuth → OpenAI 兼容）</option>
+                  <option value="antigravity_cli">指定本机反重力 Antigravity CLI (agy)</option>
+                  <option value="chatgpt_oauth">指定本机 Codex (ChatGPT Plus OAuth)</option>
                   <option value="openai_api">指定 OpenAI 兼容 API（Gemini / DeepSeek / 中转）</option>
-                  <option value="antigravity_cli">强制使用本机 Antigravity CLI (agy)</option>
                   <option value="rules_only">纯本地规则引擎（零模型费用）</option>
                 </select>
               </div>
@@ -367,7 +381,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                   type="password"
                   value={openaiKey}
                   onChange={(e) => setOpenaiKey(e.target.value)}
-                  placeholder={info?.openai_configured ? `已保存 (${info.openai_api_key_masked})，留空不变` : "sk-...（留空可走本机 agy）"}
+                  placeholder={info?.openai_configured ? `已保存 (${info.openai_api_key_masked})，留空不变` : "sk-...（留空可走本机 agy 或 Codex）"}
                   className="h-8 bg-bg-1 border-border font-mono text-xs"
                 />
               </div>
@@ -399,11 +413,20 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 />
               </div>
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">本机 Antigravity CLI (agy) 模型</Label>
+                <Label className="text-[11px] text-fg-2">本机反重力 CLI (agy) 模型</Label>
                 <Input
                   value={agyModel}
                   onChange={(e) => setAgyModel(e.target.value)}
                   placeholder="gemini-4-neon-high"
+                  className="h-8 bg-bg-1 border-border font-mono text-xs"
+                />
+              </div>
+              <div className="space-y-1 sm:col-span-2">
+                <Label className="text-[11px] text-fg-2">本机 Codex (ChatGPT Plus OAuth) 模型（复用 codex login 凭证）</Label>
+                <Input
+                  value={codexModel}
+                  onChange={(e) => setCodexModel(e.target.value)}
+                  placeholder="gpt-5.3-codex"
                   className="h-8 bg-bg-1 border-border font-mono text-xs"
                 />
               </div>

@@ -139,8 +139,10 @@ const VideoLabStage: React.FC<{
       : sceneLayout === "pip_bottom_left"
         ? 15
         : 50;
-  const landscapeLeft = isSpeakerBehindCard ? 96 : effSpeakerX < 50 ? 440 : 64;
-  const landscapeRight = isSpeakerBehindCard ? 96 : effSpeakerX < 50 ? 64 : 440;
+  const isOutroSideBySide = scene.type === "outro_cta" && !isPortrait && !isSpeakerBehindCard;
+  const sideGap = isOutroSideBySide ? 480 : 440;
+  const landscapeLeft = isSpeakerBehindCard ? 96 : effSpeakerX < 50 ? sideGap : 64;
+  const landscapeRight = isSpeakerBehindCard ? 96 : effSpeakerX < 50 ? 64 : sideGap;
 
   const stageStyle: React.CSSProperties = isPortrait
     ? isSplitLayout
@@ -566,6 +568,8 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
             speakerScale={activeScene?.speaker_scale}
             speakerShape={resolvedShape}
             speakerOutline={Boolean(activeScene?.speaker_outline)}
+            speakerWidth={props.speaker_width}
+            speakerHeight={props.speaker_height}
             prevCamera={prevCamera}
           />
         </Sequence>
@@ -583,6 +587,8 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
           speakerScale={activeScene?.speaker_scale}
           speakerShape={resolvedShape}
           speakerOutline={Boolean(activeScene?.speaker_outline)}
+          speakerWidth={props.speaker_width}
+          speakerHeight={props.speaker_height}
           prevCamera={prevCamera}
         />
       )

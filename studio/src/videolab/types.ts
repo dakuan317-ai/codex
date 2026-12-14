@@ -68,6 +68,8 @@ export type VideoLabStoryboardProps = {
   duration_sec: number;
   speaker_src: string;
   speaker_has_alpha: boolean;
+  speaker_width?: number;
+  speaker_height?: number;
   sticker_src?: string;
   audio_src: string;
   theme: VideoLabTheme;

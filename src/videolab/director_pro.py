@@ -59,6 +59,9 @@ def _extract_salient_keywords(text: str) -> list[str]:
         # Reject lone single Chinese characters (e.g. '频', '您', '把', '剪', '视')
         if len(t) == 1 and "\u4e00" <= t <= "\u9fff":
             return
+        # Reject bare single/double digits without unit (e.g. '9' from '9:16' or '1')
+        if re.fullmatch(r"\d{1,2}", t):
+            return
         if len(t) > 8:
             t = t[:6]
         if t not in hits:
@@ -70,8 +73,8 @@ def _extract_salient_keywords(text: str) -> list[str]:
         if tok:
             _add(tok)
 
-    # 2. Numbers with units (e.g. 9:16, 100%, 两天, 3小时, 60fps)
-    for m in re.findall(r"\d+(?:[:.]\d+)?(?:%|倍|秒|帧|个|种|条|步|万|亿|天|小时|分钟|ms|fps|FPS|K|k)?", text):
+    # 2. Numbers with units or ratios (e.g. 9:16, 100%, 3小时, 60fps) — skip bare single digits
+    for m in re.findall(r"\d+(?:[:.]\d+)|\d+(?:\.\d+)?(?:%|倍|秒|帧|个|种|条|步|万|亿|天|小时|分钟|ms|fps|FPS|K|k)", text):
         if m:
             _add(m)
 
@@ -85,14 +88,17 @@ def _extract_salient_keywords(text: str) -> list[str]:
         if kw in text:
             _add(kw)
 
-    # 5. Fallback: extract clean 2-4 char Chinese noun/verb chunks from clauses
+    # 5. Fallback: extract clean 2-4 char Chinese noun/verb chunks from clauses without slicing mid-word prefixes
+    _DANGLING_TAIL = frozenset("自能把被给在从往向对跟和与或而但却只就也都还再又更最很太不没别让使令将以这那哪什怎的了")
     if not hits:
         clauses = [c.strip() for c in re.split(r"[，。！？、；：,.!?;:\s]+", text) if c.strip()]
         for cl in sorted(clauses, key=len, reverse=True):
-            cleaned = re.sub(r"^(因为|所以|但是|然后|而且|其实|我就|我直接|你看|大家|这个|那个|就是|把|从|给)+", "", cl)
+            cleaned = re.sub(r"^(因为|所以|但是|然后|而且|其实|甚至|我就|我直接|你看|大家|这个|那个|就是|把|从|给)+", "", cl)
             zh_runs = re.findall(r"[\u4e00-\u9fff]{2,4}", cleaned)
             for run in zh_runs:
-                if run not in _ZH_STOPWORDS:
+                while len(run) > 2 and run[-1] in _DANGLING_TAIL:
+                    run = run[:-1]
+                if len(run) >= 2 and run not in _ZH_STOPWORDS and run[-1] not in _DANGLING_TAIL:
                     _add(run)
                     if len(hits) >= 2:
                         break
@@ -469,6 +475,10 @@ def build_structured_scene_data(
     words: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build rich, script-derived component data with zero hardcoded generic boilerplate."""
+    txt = clean_asr_typos(txt)
+    headline = clean_asr_typos(headline)
+    trig_word = clean_asr_typos(trig_word)
+    topic_title = clean_asr_typos(topic_title)
     clauses = _split_clauses(txt)
     clean_topic = (topic_title or headline or "精选主题").strip()
     kws = _extract_salient_keywords(txt)
@@ -691,7 +701,13 @@ def build_structured_scene_data(
         derived_tags = list(dict.fromkeys([t for t in (tags or []) + [primary_kw] + kws if t and len(t) <= 10]))[:3]
         if not derived_tags:
             derived_tags = [clean_topic[:8] or "干货分享", "实用教程"]
-        cta_btn = clauses[-1][:16] if clauses else "点赞收藏 · 下期见"
+        cta_btn = "点赞 · 收藏 · 关注不迷路"
+        if any(k in txt for k in ("评论区", "评论", "留言")):
+            cta_btn = "评论区扣关键词 · 领取体验"
+        elif any(k in txt for k in ("私信", "主页")):
+            cta_btn = "关注主页 · 获取同款工具"
+        elif clauses and 3 <= len(clauses[-1]) <= 10 and any(k in clauses[-1] for k in ("点赞", "收藏", "关注", "一键三连", "下期见")):
+            cta_btn = clauses[-1]
         return {
             **base,
             "cta_main": cta_btn,
@@ -851,6 +867,30 @@ def planning_table_to_storyboard(
         except Exception:
             pass
 
+    # Auto-detect real VP9/ProRes alpha channel on eff_base_speaker if flag was dropped upstream
+    if not effective_alpha and eff_base_speaker and Path(eff_base_speaker).exists():
+        try:
+            from .matting import _probe_has_alpha
+
+            if _probe_has_alpha(Path(eff_base_speaker)):
+                effective_alpha = True
+        except Exception:
+            pass
+
+    # Probe natural speaker pixel dimensions so Remotion SpeakerLayer can frame portrait/landscape subjects naturally
+    speaker_w = 0
+    speaker_h = 0
+    probe_target = eff_base_speaker if (eff_base_speaker and Path(eff_base_speaker).exists()) else eff_raw_speaker
+    if probe_target and Path(probe_target).exists():
+        try:
+            from .timeline import probe_media_real_duration
+
+            sinfo = probe_media_real_duration(probe_target)
+            speaker_w = max(0, int(sinfo.width or 0))
+            speaker_h = max(0, int(sinfo.height or 0))
+        except Exception:
+            pass
+
     _MEDIA_LAYOUT_KEYS = frozenset({
         "media_src", "media_duration_sec", "display_style", "broll_query", "aspect",
         "accent", "theme", "badge", "badge_text", "callout", "caption", "camera_motion", "zoom_target",
@@ -922,6 +962,15 @@ def planning_table_to_storyboard(
         if eff_layout in ("pip_bottom_left", "pip_bottom_center") and eff_shape in ("circle", "rounded"):
             eff_scale = min(eff_scale, 0.46)
 
+        # Guard 0b: On 16:9 outro_cta with a visible speaker, pair speaker cleanly on left so CTA card sits on right (never covering face!)
+        if eff_comp == "outro_cta" and not is_portrait_tbl and eff_layout != "hidden":
+            if eff_layout == "fullscreen" or abs(eff_x - 50.0) < 16.0:
+                eff_layout = "custom"
+                eff_x = 22.0
+                eff_y = 56.0
+                eff_shape = "cutout" if scene_has_alpha else "rounded"
+                eff_scale = 0.72 if scene_has_alpha else 0.42
+
         # Guard 1: NEVER render an empty black "B-ROLL" placeholder box when no real media_src file exists!
         if eff_comp == "broll_stage":
             m_src = str((row.data or {}).get("media_src") or "").strip()
@@ -931,12 +980,16 @@ def planning_table_to_storyboard(
                 eff_x, eff_y, eff_scale = 50.0, 50.0, 1.06
                 eff_shape = "cutout" if scene_has_alpha else "full"
 
+        clean_title = clean_asr_typos(row.title)
+        clean_sub = clean_asr_typos(row.subtitle)
+        clean_tw = clean_asr_typos(row.trigger_word)
+
         # Ensure structured data is always populated (never falls back to generic boilerplate!)
         enriched_data = build_structured_scene_data(
             eff_comp,
-            row.subtitle or row.title,
-            row.title or row.trigger_word or table.title,
-            row.trigger_word,
+            clean_sub or clean_title,
+            clean_title or clean_tw or table.title,
+            clean_tw,
             idx,
             topic_title=table.title,
             role=str((row.data or {}).get("role", "")),
@@ -949,20 +1002,20 @@ def planning_table_to_storyboard(
         for rk, rv in raw_row_data.items():
             if rk in _MEDIA_LAYOUT_KEYS:
                 if rv is not None and rv != "":
-                    merged_data[rk] = rv
+                    merged_data[rk] = clean_asr_typos(rv) if isinstance(rv, str) and rk in ("headline", "body", "title", "cta_main", "cta_text", "backdrop_word", "big_text", "caption", "focus_text", "chapter_title") else rv
             elif rk not in merged_data:
                 merged_data[rk] = rv
         if (row.sticker_text or "").strip():
-            merged_data["sticker_text"] = row.sticker_text.strip()
+            merged_data["sticker_text"] = clean_asr_typos(row.sticker_text.strip())
 
         # Guard 2: Never render sparse 1-bubble chat or 1-step diagram floating in black void
         if eff_comp == "chat_bubble_flow" and len(merged_data.get("messages") or []) < 2:
             eff_comp = "typewriter_board"
-            tb_data = build_structured_scene_data("typewriter_board", row.subtitle or row.title, row.title or table.title, row.trigger_word, idx, topic_title=table.title)
+            tb_data = build_structured_scene_data("typewriter_board", clean_sub or clean_title, clean_title or table.title, clean_tw, idx, topic_title=table.title)
             merged_data = {**tb_data, **{k: v for k, v in raw_row_data.items() if k in _MEDIA_LAYOUT_KEYS and k not in ("messages", "nodes")}}
         elif eff_comp == "diagram_flow" and len(merged_data.get("nodes") or []) < 2:
             eff_comp = "typewriter_board"
-            tb_data = build_structured_scene_data("typewriter_board", row.subtitle or row.title, row.title or table.title, row.trigger_word, idx, topic_title=table.title)
+            tb_data = build_structured_scene_data("typewriter_board", clean_sub or clean_title, clean_title or table.title, clean_tw, idx, topic_title=table.title)
             merged_data = {**tb_data, **{k: v for k, v in raw_row_data.items() if k in _MEDIA_LAYOUT_KEYS and k not in ("messages", "nodes")}}
 
         scenes.append(
@@ -972,7 +1025,7 @@ def planning_table_to_storyboard(
                 texture=row.texture,
                 start=s_t,
                 end=e_t,
-                trigger_word=row.trigger_word,
+                trigger_word=clean_tw,
                 trigger_time=trig_t,
                 speaker_layout=eff_layout,
                 speaker_x=eff_x,
@@ -983,8 +1036,8 @@ def planning_table_to_storyboard(
                 speaker_override_src=ov_src,
                 speaker_override_has_alpha=bool(ov_src),
                 speaker_override_start_sec=round(ov_start, 3),
-                title=row.title,
-                subtitle=row.subtitle,
+                title=clean_title,
+                subtitle=clean_sub,
                 badge=row.roll_type.upper(),
                 sfx=row.sfx,
                 transition_in=row.transition_in,
@@ -1205,6 +1258,8 @@ def planning_table_to_storyboard(
         speaker_src=eff_speaker_src,
         raw_speaker_src=eff_raw_speaker_src,
         speaker_has_alpha=effective_alpha,
+        speaker_width=speaker_w,
+        speaker_height=speaker_h,
         sticker_src=sticker_src,
         audio_src=eff_audio_src,
         bgm_mood=table.bgm_mood,

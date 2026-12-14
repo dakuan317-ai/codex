@@ -44,7 +44,25 @@ export const OutroCta: React.FC<{
       <div style={{ fontFamily: MONO_STACK, fontSize: 20, fontWeight: 800, color: theme.accent, letterSpacing: 4, marginBottom: 14 }}>
         {handle}
       </div>
-      <div style={{ fontSize: isPortrait ? 66 : 74, fontWeight: 900, color: "#FFFFFF", lineHeight: 1.12 }}>{title}</div>
+      <div
+        style={{
+          fontSize:
+            title.length > 10
+              ? isPortrait
+                ? 54
+                : 58
+              : isPortrait
+                ? 66
+                : 70,
+          fontWeight: 900,
+          color: "#FFFFFF",
+          lineHeight: 1.18,
+          textWrap: "balance",
+          wordBreak: "keep-all",
+        }}
+      >
+        {title}
+      </div>
       {subtitle && (
         <div style={{ marginTop: 16, fontSize: isPortrait ? 32 : 30, color: theme.text_muted, fontWeight: 700 }}>
           {subtitle}

@@ -1503,15 +1503,28 @@ export const PlanningView: React.FC<Props> = ({
       const res = await videolabApi.draftDirectorRules({
         segments: segs,
         user_assets: userAssets,
-        planning_table: { ...tableRef.current, user_assets: userAssets },
+        planning_table: {
+          ...tableRef.current,
+          user_assets: userAssets,
+          speaker_src: alphaVideoPath && speakerHasAlpha ? alphaVideoPath : (ingestedSpeaker || tableRef.current.speaker_src || ""),
+          raw_speaker_src: rawCleanSpeaker || tableRef.current.raw_speaker_src || "",
+          speaker_has_alpha: Boolean(alphaVideoPath && speakerHasAlpha),
+        },
         style_rules: tableRef.current.style_rules || null,
         director_instruction: directorInstruction.trim(),
       });
       const rulesObj = (res.director_rules || {}) as VisualPlanningTable["director_rules"];
+      const rulesTrace = (res.trace || {}) as Record<string, unknown>;
+      const rulesErr = String(rulesTrace.error || rulesTrace.note || "").trim();
       onTableChange({ ...tableRef.current, director_rules: rulesObj });
-      onToast(
-        `🧠 AI 导演已根据本片口播与工作台素材清单制定《本片导演规则》（${rulesObj?.content_genre || "已就绪"}），审阅修改后点「✨ AI 全文导演策划」落地！`
-      );
+      if (rulesObj?.generated_by !== "llm" && rulesErr && String(rulesTrace.provider || "") !== "rules_only") {
+        setJobError(`⚠️ 大模型未成功响应（已回退本地规则制定）：${rulesErr}`);
+        onToast(`⚠️ 大模型调用失败，已用本地规则生成规则卡：${rulesErr}`);
+      } else {
+        onToast(
+          `🧠 AI 导演已根据本片口播与工作台素材清单制定《本片导演规则》（${rulesObj?.content_genre || "已就绪"}），审阅修改后点「✨ AI 全文导演策划」落地！`
+        );
+      }
     } catch (e) {
       const msg = String(e);
       setJobError(`生成本片导演规则失败：${msg}`);
@@ -1529,9 +1542,18 @@ export const PlanningView: React.FC<Props> = ({
     setJobError("");
     setBusy(reviseMode ? "ai_revise" : "ai_director");
     const snapshot = JSON.parse(JSON.stringify(tableRef.current)) as VisualPlanningTable;
+    const effSpeaker = alphaVideoPath && speakerHasAlpha ? alphaVideoPath : (ingestedSpeaker || tableRef.current.speaker_src || "");
+    const effRawSpeaker = rawCleanSpeaker || tableRef.current.raw_speaker_src || "";
+    const effAlpha = Boolean((alphaVideoPath && speakerHasAlpha) || tableRef.current.speaker_has_alpha);
     try {
       const res = await videolabApi.aiDirectorPlan({
-        planning_table: { ...tableRef.current, user_assets: userAssets },
+        planning_table: {
+          ...tableRef.current,
+          user_assets: userAssets,
+          speaker_src: effSpeaker,
+          raw_speaker_src: effRawSpeaker,
+          speaker_has_alpha: effAlpha,
+        },
         segments: ingestedSegments.length > 0 ? ingestedSegments : undefined,
         user_assets: userAssets,
         director_instruction: directorInstruction.trim(),
@@ -1540,7 +1562,12 @@ export const PlanningView: React.FC<Props> = ({
         auto_fetch_broll: autoFetchStockBroll,
       });
       setPreviousTable(snapshot);
-      onTableChange(res.planning_table);
+      onTableChange({
+        ...res.planning_table,
+        speaker_src: res.planning_table.speaker_src || effSpeaker,
+        raw_speaker_src: res.planning_table.raw_speaker_src || effRawSpeaker,
+        speaker_has_alpha: Boolean(res.planning_table.speaker_has_alpha || effAlpha),
+      });
       onPreflightChange(res.preflight);
       const trace = (res.trace || {}) as Record<string, unknown>;
       const changed = Array.isArray(trace.changed_row_ids)
@@ -1549,6 +1576,7 @@ export const PlanningView: React.FC<Props> = ({
       setChangedRowIds(changed);
       const llmUsed = Boolean(trace.llm_used);
       const provider = String(trace.provider || "rules");
+      const traceErr = String(trace.error || trace.note || "").trim();
       const assetUsed = Number(trace.user_assets_placed || 0);
       const stockUsed = Number(trace.broll_downloaded_rows || 0);
       const stockNote =
@@ -1557,6 +1585,9 @@ export const PlanningView: React.FC<Props> = ({
           : autoFetchStockBroll
             ? " · 外部空镜未命中（请确认已保存 Pixabay/Pexels Key 且网络畅通）"
             : "";
+      if (!llmUsed && provider !== "rules_only" && traceErr) {
+        setJobError(`⚠️ 大模型未成功执行（已回退本地规则 [${provider}]）：${traceErr}`);
+      }
       if (reviseMode) {
         onToast(
           `🎯 AI 局部修改完成 [${provider}]：精准调整了 ${changed.length} 个镜头（已绿色高亮）${stockUsed > 0 ? ` · ${stockUsed} 个外部空镜已补配` : ""}，不满意可点「一键撤销」`
@@ -1565,7 +1596,7 @@ export const PlanningView: React.FC<Props> = ({
         onToast(
           llmUsed
             ? `✨ AI 全文导演策划完成 [${provider}]：${res.planning_table.rows.length} 镜头 · ${assetUsed} 个专属素材已入镜${stockNote} · 去坑 ${res.preflight.score}/100`
-            : `✨ 规则导演策划完成（未配置大模型 Key，按防幻觉规则重排）：${res.planning_table.rows.length} 镜头${stockNote} · 去坑 ${res.preflight.score}/100`
+            : `⚠️ 已回退本地规则编排 [${provider}]（${traceErr || "未启用大模型"}）：${res.planning_table.rows.length} 镜头${stockNote} · 去坑 ${res.preflight.score}/100`
         );
       }
     } catch (e) {

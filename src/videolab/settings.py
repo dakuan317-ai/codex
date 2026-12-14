@@ -18,7 +18,7 @@ from typing import Any, Literal
 import httpx
 from pydantic import BaseModel, Field
 
-LLMProviderMode = Literal["auto", "antigravity_cli", "openai_api", "rules_only"]
+LLMProviderMode = Literal["auto", "antigravity_cli", "chatgpt_oauth", "openai_api", "rules_only"]
 MattingProviderMode = Literal["auto", "fal_bria", "replicate_rvm", "custom_http", "local"]
 TTSProviderMode = Literal["auto", "minimax", "elevenlabs", "local_edge"]
 AvatarProviderMode = Literal["fal_omnihuman", "fal_lipsync", "heygen", "custom_http", "local_demo"]
@@ -29,13 +29,14 @@ class VideoLabSettings(BaseModel):
     pexels_api_key: str = ""
     pixabay_api_key: str = ""
 
-    # Unified LLM Director Engine
+    # Unified LLM Director Engine (Antigravity CLI agy / Codex ChatGPT OAuth / OpenAI-compatible API)
     llm_provider: LLMProviderMode = "auto"
     openai_api_key: str = ""
     openai_base_url: str = ""
     llm_model: str = "gemini-2.5-flash"
     vision_model: str = "gemini-2.5-flash"
     agy_model: str = "gemini-4-neon-high"
+    codex_model: str = "gpt-5.3-codex"
 
     # Cloud Portrait Matting API ("字在人后" GPU Matting)
     matting_provider: MattingProviderMode = "auto"
@@ -312,6 +313,7 @@ def get_masked_settings(workspace_dir: str | Path | None = None) -> dict[str, An
         "llm_model": s.llm_model,
         "vision_model": s.vision_model,
         "agy_model": s.agy_model,
+        "codex_model": s.codex_model,
         "matting_provider": s.matting_provider,
         "fal_api_key_masked": _mask_secret(s.fal_api_key),
         "fal_configured": bool(s.fal_api_key.strip()),
@@ -487,6 +489,25 @@ def test_settings_connections(
         }
     except Exception:
         results["antigravity_cli"] = {"ok": False, "message": "未检测到 Antigravity CLI"}
+
+    # 4b. Codex / ChatGPT Plus OAuth check
+    try:
+        from autocut.codex_oauth import get_codex_status
+
+        cx = get_codex_status()
+        logged_in = bool(cx.get("logged_in"))
+        email = str(cx.get("email") or "").strip()
+        results["chatgpt_oauth"] = {
+            "ok": logged_in,
+            "email": email,
+            "message": (
+                f"已登录 Codex OAuth（{email or 'ChatGPT Plus'} · 模型 {s.codex_model or 'gpt-5.3-codex'}）"
+                if logged_in
+                else "本机未检测到 Codex OAuth 登录凭证（可在终端运行 codex login 登录后自动复用）"
+            ),
+        }
+    except Exception as exc:
+        results["chatgpt_oauth"] = {"ok": False, "message": f"Codex OAuth 检测失败：{exc}"}
 
     # 5. Cloud Matting API checks (fal.ai Bria VRMBG / Replicate RVM / Custom HTTP)
     if s.fal_api_key.strip():

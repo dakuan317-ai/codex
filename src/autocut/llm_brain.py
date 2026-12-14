@@ -296,6 +296,7 @@ def call_json_brain(
             prov_map = {
                 "rules_only": "rules",
                 "antigravity_cli": "antigravity",
+                "chatgpt_oauth": "chatgpt_oauth",
                 "openai_api": "openai_api",
                 "auto": "auto",
             }
@@ -306,7 +307,12 @@ def call_json_brain(
         or (getattr(vl_s, "agy_model", "") or "").strip()
         or os.getenv("VIDEOLAB_AGY_MODEL", "").strip()
     )
-    raw_codex_model = str(dir_cfg.get("codex_model", "gpt-5.3-codex")).strip()
+    raw_codex_model = (
+        str(dir_cfg.get("codex_model", "")).strip()
+        or (getattr(vl_s, "codex_model", "") or "").strip()
+        or os.getenv("VIDEOLAB_CODEX_MODEL", "").strip()
+        or "gpt-5.3-codex"
+    )
     codex_model = "gpt-5.3-codex" if not raw_codex_model or raw_codex_model == "gpt-5.2-codex" else raw_codex_model
 
     cfg_openai_model = str(dir_cfg.get("openai_model", "")).strip()

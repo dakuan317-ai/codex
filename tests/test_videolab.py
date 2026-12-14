@@ -2788,6 +2788,18 @@ def test_v131_fal_auth_check_and_pixabay_stock_broll_promotion(tmp_path: Path, m
             )
         return _MockResp(404, {})
 
+    sample_stock_mp4 = ws / "sample_stock.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=s=320x180:d=1",
+            "-c:v", "libx264", "-preset", "ultrafast",
+            str(sample_stock_mp4),
+        ],
+        check=True,
+    )
+    valid_mp4_bytes = sample_stock_mp4.read_bytes()
+
     class _MockStream:
         def __init__(self, url: str):
             self.url = url
@@ -2802,7 +2814,7 @@ def test_v131_fal_auth_check_and_pixabay_stock_broll_promotion(tmp_path: Path, m
             return None
 
         def iter_bytes(self):
-            yield b"0" * 2048
+            yield valid_mp4_bytes
 
     monkeypatch.setattr(httpx, "post", _mock_post)
     monkeypatch.setattr(httpx, "get", _mock_get)
@@ -3050,6 +3062,153 @@ def test_v140_ai_brain_manifest_segment_alpha_ai_cover_and_nle_sync(tmp_path: Pa
     v1_guarded = next(t for t in eng.load_project(nle_proj.project_id).tracks if t.id == "V1").clips[0]
     assert v1_guarded.trim_in_sec == 0.0
     assert abs(v1_guarded.start_sec - 1.0) < 0.05
+
+
+def test_v141_director_rules_codex_alpha_portrait_and_broll_guard(tmp_path: Path, monkeypatch):
+    """v1.4.1 regressions:
+    1. POST /api/videolab/ai/director-rules returns HTTP 200 (StyleRulePack imported at module level).
+    2. call_text_llm_json routes antigravity_cli & chatgpt_oauth (Codex) via director.provider + preserves error trace.
+    3. analyze_user_media_asset never marks vision_used=True on empty/placeholder responses.
+    4. ALPHA_GUARD preserves real VP9-alpha cutouts even when table.speaker_has_alpha was omitted.
+    5. download_broll_candidate rejects solid-black videos and accepts valid colorful clips.
+    6. planning_table_to_storyboard probes speaker_width/speaker_height, cleans typos (输品->竖屏),
+       emits clean outro_cta button (never raw misheard ASR), offsets 16:9 outro speaker left, and avoids bare-digit/broken highlights.
+    """
+    from PIL import Image
+    import autocut.llm_brain as lb
+    import videolab.ai_pipeline as aip
+    import videolab.server as srv
+    from videolab.director_pro import (
+        _extract_salient_keywords,
+        generate_planning_table,
+        planning_table_to_storyboard,
+    )
+    from videolab.preflight import preflight_planning_table
+    from videolab.settings import VideoLabSettings, save_settings, get_masked_settings
+
+    ws = tmp_path / "v141_ws"
+    ws.mkdir()
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    save_settings({"llm_provider": "rules_only", "codex_model": "gpt-5.3-codex"}, workspace_dir=ws)
+    pub = get_masked_settings(ws)
+    assert pub["codex_model"] == "gpt-5.3-codex"
+
+    # 1. POST /api/videolab/ai/director-rules -> HTTP 200 (was 500 PydanticUserError in v1.4.0)
+    client = TestClient(app)
+    r_rules = client.post(
+        "/api/videolab/ai/director-rules",
+        json={
+            "segments": [{"id": 1, "out_start": 0.0, "out_end": 4.0, "text": "横屏还是输品，AI工作台一键全自动出片"}],
+            "user_assets": [],
+            "director_instruction": "科技感强一点",
+        },
+    )
+    assert r_rules.status_code == 200, r_rules.text
+    assert "director_rules" in r_rules.json()
+
+    # 2. call_text_llm_json passes director.provider='antigravity' / 'chatgpt_oauth' and surfaces errors cleanly
+    seen_cfgs: list[dict] = []
+
+    def _fake_brain(*, stage, prompt, cfg):
+        seen_cfgs.append(cfg)
+        prov = (cfg.get("director") or {}).get("provider")
+        if prov == "chatgpt_oauth":
+            return {"ok": True, "via": "codex"}, lb.ModelCallTrace(
+                stage=stage, provider="chatgpt_oauth", model=(cfg.get("director") or {}).get("codex_model", ""), status="success"
+            )
+        return None, lb.ModelCallTrace(
+            stage=stage, provider="antigravity_cli", model="agy", status="fallback", error="agy CLI timed out"
+        )
+
+    monkeypatch.setattr(lb, "call_json_brain", _fake_brain)
+    parsed_cx, tr_cx = aip.call_text_llm_json(
+        "test_codex",
+        "return json",
+        settings=VideoLabSettings(llm_provider="chatgpt_oauth", codex_model="gpt-5.3-codex"),
+    )
+    assert parsed_cx == {"ok": True, "via": "codex"}
+    assert seen_cfgs[-1]["director"]["provider"] == "chatgpt_oauth"
+    assert seen_cfgs[-1]["director"]["codex_model"] == "gpt-5.3-codex"
+
+    parsed_agy, tr_agy = aip.call_text_llm_json(
+        "test_agy",
+        "return json",
+        settings=VideoLabSettings(llm_provider="antigravity_cli", agy_model="gemini-4-neon-high"),
+    )
+    assert parsed_agy is None
+    assert seen_cfgs[-1]["director"]["provider"] == "antigravity"
+    assert "agy CLI timed out" in (tr_agy.get("error") or "")
+
+    # 3. analyze_user_media_asset refuses fake green Vision badge when summary is empty/placeholder
+    img_p = tmp_path / "image.png"
+    Image.new("RGB", (640, 360), (40, 60, 120)).save(img_p)
+    monkeypatch.setattr(aip, "call_vision_llm_json", lambda stage, prompt, imgs, cfg=None: ({"summary": "", "label": ""}, {"provider": "openai_compat"}))
+    ua_info = aip.analyze_user_media_asset(img_p, workspace_dir=ws, settings=VideoLabSettings(llm_provider="openai_api", openai_api_key="sk-test"))
+    assert ua_info["vision_used"] is False
+    assert ua_info["vision_error"]
+
+    # 4. ALPHA_GUARD preserves real VP9-alpha cutout even if table.speaker_has_alpha=False
+    alpha_webm = tmp_path / "speaker_alpha.webm"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x2266aa:s=360x640:d=2",
+            "-vf", "format=yuva420p",
+            "-t", "2", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+            str(alpha_webm),
+        ],
+        check=True,
+    )
+    tbl = generate_planning_table(
+        [
+            {"out_start": 0.0, "out_end": 2.0, "text": "无论横屏还是输品，甚至能自动9分钟剪完"},
+            {"out_start": 2.0, "out_end": 4.0, "text": "第二段展示多轨时间轴工作流"},
+            {"out_start": 4.0, "out_end": 6.0, "text": "第三段自动配音和动效节奏"},
+            {"out_start": 6.0, "out_end": 8.0, "text": "想上手体验这套工具的评论区客客工作台"},
+        ],
+        duration_sec=8.0,
+        aspect="16:9",
+    )
+    tbl.speaker_src = str(alpha_webm)
+    tbl.speaker_has_alpha = False  # Simulate stale frontend flag
+    tbl.rows[0].component_type = "behind_head"
+    tbl.rows[0].speaker_shape = "cutout"
+    tbl.rows[-1].component_type = "outro_cta"
+    tbl.rows[-1].speaker_layout = "fullscreen"
+    tbl.rows[-1].speaker_x = 50.0
+
+    pf_rep = preflight_planning_table(tbl, auto_fix=True)
+    assert tbl.speaker_has_alpha is True
+    assert tbl.rows[0].speaker_shape == "cutout"
+    assert not any(iss.rule_id == "ALPHA_GUARD" for iss in pf_rep.issues)
+
+    # 5. download_broll_candidate rejects solid-black video clips and accepts colorful clips
+    black_mp4 = tmp_path / "black_broll.mp4"
+    color_mp4 = tmp_path / "color_broll.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=320x180:d=2", "-c:v", "libx264", "-preset", "ultrafast", str(black_mp4)],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:d=2", "-c:v", "libx264", "-preset", "ultrafast", str(color_mp4)],
+        check=True,
+    )
+    assert aip.download_broll_candidate({"local_path": str(black_mp4)}, ws / "broll_cache") is None
+    assert aip.download_broll_candidate({"local_path": str(color_mp4)}, ws / "broll_cache") == color_mp4.resolve()
+
+    # 6. Storyboard probes portrait speaker_width/height, cleans typos, clean outro CTA & side-by-side layout, clean keywords
+    sb = planning_table_to_storyboard(tbl, workspace_dir=ws)
+    assert sb.speaker_width == 360 and sb.speaker_height == 640
+    assert sb.speaker_has_alpha is True
+    assert "输品" not in sb.scenes[0].subtitle and "竖屏" in sb.scenes[0].subtitle
+    outro_sc = sb.scenes[-1]
+    assert outro_sc.type == "outro_cta"
+    assert "客客" not in str(outro_sc.data.get("cta_main", ""))
+    assert outro_sc.speaker_x < 40.0  # Side-by-side left placement on 16:9 so CTA card never covers face
+    kws = _extract_salient_keywords("甚至能自动把9秒口播剪成爆款")
+    assert "9" not in kws
+    assert all(not kw.endswith("自") for kw in kws)
+
 
 
 

@@ -388,6 +388,8 @@ class VideoLabStoryboard(BaseModel):
     speaker_src: str = ""
     raw_speaker_src: str = ""
     speaker_has_alpha: bool = False
+    speaker_width: int = 0
+    speaker_height: int = 0
     sticker_src: str = ""
     audio_src: str = ""
     bgm_mood: str = ""
