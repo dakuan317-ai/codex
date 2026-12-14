@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -821,15 +822,46 @@ def planning_table_to_storyboard(
         subtitle_style=table.subtitle_style,
     )
 
+    eff_base_speaker = (speaker_src or table.speaker_src or "").strip()
+    eff_raw_speaker = (table.raw_speaker_src or "").strip()
     effective_alpha = bool(speaker_has_alpha or table.speaker_has_alpha)
+    alpha_segments: list[dict[str, Any]] = [dict(x) for x in (table.alpha_segments or []) if isinstance(x, dict)]
+
+    # Auto-rescue: if speaker_src is a short single-segment matte (e.g. 6s) while raw_speaker_src is full-length (102s),
+    # NEVER let the 6s matte replace the 102s base video (causes 96s black screen!). Convert it to a segment alpha overlay!
+    est_total_dur = max(float(table.duration_sec or 0.0), max((float(r.end) for r in table.rows), default=0.0))
+    if (
+        eff_base_speaker
+        and eff_raw_speaker
+        and eff_base_speaker != eff_raw_speaker
+        and Path(eff_base_speaker).exists()
+        and Path(eff_raw_speaker).exists()
+        and est_total_dur >= 6.0
+    ):
+        try:
+            from .timeline import probe_media_real_duration
+
+            spk_dur = probe_media_real_duration(eff_base_speaker).duration
+            raw_dur = probe_media_real_duration(eff_raw_speaker).duration
+            if spk_dur > 0.3 and raw_dur > spk_dur + 1.5 and spk_dur < est_total_dur * 0.85:
+                if not any(str(seg.get("alpha_video", "")) == eff_base_speaker for seg in alpha_segments):
+                    alpha_segments.append({"start": 0.0, "end": round(spk_dur, 2), "alpha_video": eff_base_speaker})
+                eff_base_speaker = eff_raw_speaker
+                effective_alpha = False
+        except Exception:
+            pass
+
     _MEDIA_LAYOUT_KEYS = frozenset({
         "media_src", "media_duration_sec", "display_style", "broll_query", "aspect",
-        "accent", "theme", "badge", "callout", "caption", "camera_motion", "zoom_target",
+        "accent", "theme", "badge", "badge_text", "callout", "caption", "camera_motion", "zoom_target",
         "overlay_mode", "words", "role", "synced_from_nle", "clip_id",
         "bars", "items", "nodes", "messages", "steps", "left", "right",
         "left_title", "right_title", "left_desc", "right_desc", "left_items", "right_items",
-        "metric_value", "metric_label", "unit", "before_lines", "after_lines",
-        "code_lines", "notifications", "tags", "cta_text", "sticker_text",
+        "metric_value", "metric_label", "unit", "value", "suffix", "before_lines", "after_lines",
+        "code_lines", "notifications", "tags", "cta_text", "cta_main", "handle", "sticker_text", "sticker_id",
+        "big_text", "backdrop_word", "headline", "body", "stamp", "kicker", "focus_text", "sub_points",
+        "cards", "header", "footer", "lines", "highlight", "chapter_num", "chapter_title",
+        "alpha_overlay_src", "alpha_overlay_start", "alpha_overlay_end", "requires_matting",
     })
 
     scenes: list[VideoLabScene] = []
@@ -852,21 +884,40 @@ def planning_table_to_storyboard(
         eff_scale = row.speaker_scale
         eff_shape = row.speaker_shape
 
+        # Check for a segment-level alpha overlay covering this scene
+        ov_src = str((row.data or {}).get("alpha_overlay_src") or "").strip()
+        ov_start = float((row.data or {}).get("alpha_overlay_start", s_t) or s_t)
+        if not (ov_src and Path(ov_src).exists()):
+            ov_src = ""
+            for a_seg in alpha_segments:
+                a_path = str(a_seg.get("alpha_video") or "").strip()
+                if not a_path or not Path(a_path).exists():
+                    continue
+                a_s = float(a_seg.get("start", 0.0))
+                a_e = float(a_seg.get("end", 0.0))
+                overlap = max(0.0, min(e_t, a_e) - max(s_t, a_s))
+                if overlap >= max(0.3, (e_t - s_t) * 0.55):
+                    ov_src = a_path
+                    ov_start = a_s
+                    break
+
+        scene_has_alpha = bool(ov_src) or effective_alpha
+
         # Guard 0: Normalize PiP shape, default fullscreen coords, & degrade cutout whenever speaker has no real alpha channel
         is_portrait_tbl = table.height > table.width
         if eff_layout in ("pip_bottom_left", "pip_bottom_center"):
             if eff_shape == "full":
-                eff_shape = "cutout" if effective_alpha else "rounded"
+                eff_shape = "cutout" if scene_has_alpha else "rounded"
             if abs(eff_x - 50.0) < 1e-3 and abs(eff_y - 50.0) < 1e-3 and eff_scale >= 0.85:
                 if is_portrait_tbl:
-                    eff_x = 50.0 if (eff_layout == "pip_bottom_center" or effective_alpha) else 24.0
+                    eff_x = 50.0 if (eff_layout == "pip_bottom_center" or scene_has_alpha) else 24.0
                     eff_y = 68.0
-                    eff_scale = 0.62 if effective_alpha else 0.34
+                    eff_scale = 0.62 if scene_has_alpha else 0.34
                 else:
                     eff_x = 15.0 if eff_layout == "pip_bottom_left" else 50.0
                     eff_y = 76.0 if eff_layout == "pip_bottom_left" else 78.0
                     eff_scale = 0.32
-        if not effective_alpha and eff_shape == "cutout":
+        if not scene_has_alpha and eff_shape == "cutout":
             eff_shape = "full" if eff_layout == "fullscreen" else "rounded"
         if eff_layout in ("pip_bottom_left", "pip_bottom_center") and eff_shape in ("circle", "rounded"):
             eff_scale = min(eff_scale, 0.46)
@@ -878,7 +929,7 @@ def planning_table_to_storyboard(
                 eff_comp = "clean_talk"
                 eff_layout = "fullscreen"
                 eff_x, eff_y, eff_scale = 50.0, 50.0, 1.06
-                eff_shape = "cutout" if effective_alpha else "full"
+                eff_shape = "cutout" if scene_has_alpha else "full"
 
         # Ensure structured data is always populated (never falls back to generic boilerplate!)
         enriched_data = build_structured_scene_data(
@@ -892,12 +943,13 @@ def planning_table_to_storyboard(
             visual_cue=row.visual_action,
             words=(row.data or {}).get("words") if isinstance((row.data or {}).get("words"), list) else None,
         )
-        # Preserve whitelisted media/layout/structured keys without letting stale headline/lines overwrite edited row text
+        # Preserve whitelisted media/layout/AI-authored structured keys
         raw_row_data = dict(row.data or {})
         merged_data = dict(enriched_data)
         for rk, rv in raw_row_data.items():
             if rk in _MEDIA_LAYOUT_KEYS:
-                merged_data[rk] = rv
+                if rv is not None and rv != "":
+                    merged_data[rk] = rv
             elif rk not in merged_data:
                 merged_data[rk] = rv
         if (row.sticker_text or "").strip():
@@ -928,6 +980,9 @@ def planning_table_to_storyboard(
                 speaker_scale=eff_scale,
                 speaker_shape=eff_shape,
                 speaker_outline=row.speaker_outline,
+                speaker_override_src=ov_src,
+                speaker_override_has_alpha=bool(ov_src),
+                speaker_override_start_sec=round(ov_start, 3),
                 title=row.title,
                 subtitle=row.subtitle,
                 badge=row.roll_type.upper(),
@@ -1137,8 +1192,8 @@ def planning_table_to_storyboard(
                 )
                 sub_id += 1
 
-    eff_speaker_src = speaker_src or table.speaker_src
-    eff_raw_speaker_src = table.raw_speaker_src or eff_speaker_src
+    eff_speaker_src = eff_base_speaker
+    eff_raw_speaker_src = eff_raw_speaker or eff_base_speaker
     eff_audio_src = audio_src or table.audio_src
 
     return VideoLabStoryboard(
@@ -1353,6 +1408,94 @@ def _hex_to_rgb(hex_str: str, default: tuple[int, int, int] = (245, 197, 24)) ->
     return default
 
 
+def _call_fal_flux_image(
+    prompt: str,
+    *,
+    width: int,
+    height: int,
+    api_key: str,
+    model_id: str = "fal-ai/flux/schnell",
+    timeout_sec: int = 65,
+) -> tuple[Image.Image | None, str]:
+    """Call fal.ai Flux image generation synchronously via httpx and return (PIL RGBA Image, error_or_empty)."""
+    import io
+    import httpx
+
+    key = (api_key or "").strip()
+    if not key:
+        return None, "missing_fal_api_key"
+    if width > height:
+        img_size: Any = "landscape_16_9"
+    elif height / max(1, width) >= 1.6:
+        img_size = "portrait_16_9"
+    else:
+        img_size = "portrait_4_3"
+
+    url = f"https://fal.run/{model_id.strip('/')}"
+    payload: dict[str, Any] = {
+        "prompt": prompt,
+        "image_size": img_size,
+        "num_inference_steps": 4 if "schnell" in model_id else 24,
+        "num_images": 1,
+        "enable_safety_checker": False,
+    }
+    headers = {
+        "Authorization": f"Key {key}",
+        "Content-Type": "application/json",
+        "User-Agent": "VideoLab-Pro/1.4",
+    }
+    try:
+        r = httpx.post(url, json=payload, headers=headers, timeout=timeout_sec)
+        if r.status_code >= 400:
+            return None, f"fal HTTP {r.status_code}: {r.text[:160]}"
+        data = r.json() if r.content else {}
+        imgs = data.get("images") if isinstance(data, dict) else None
+        img_url = ""
+        if isinstance(imgs, list) and imgs and isinstance(imgs[0], dict):
+            img_url = str(imgs[0].get("url") or "").strip()
+        elif isinstance(data, dict) and isinstance(data.get("image"), dict):
+            img_url = str(data["image"].get("url") or "").strip()
+        if not img_url:
+            return None, "fal returned no image url"
+        ir = httpx.get(img_url, headers={"User-Agent": "VideoLab-Pro/1.4"}, timeout=45, follow_redirects=True)
+        if ir.status_code >= 400 or not ir.content:
+            return None, f"fal image download HTTP {ir.status_code}"
+        im = Image.open(io.BytesIO(ir.content)).convert("RGBA")
+        im_fit = ImageOps.fit(im, (width, height), method=Image.Resampling.LANCZOS)
+        return im_fit, ""
+    except Exception as exc:
+        return None, str(exc)[:180]
+
+
+def _build_cover_ai_prompt(
+    title: str,
+    subtitle: str,
+    *,
+    aspect: str,
+    style_preset: StylePresetId,
+    custom_prompt: str = "",
+    has_portrait_overlay: bool = True,
+) -> str:
+    if custom_prompt and custom_prompt.strip():
+        return custom_prompt.strip()
+    style_moods = {
+        "magazine_collage": "luxury editorial studio photography backdrop, deep navy and warm gold volumetric rim lighting, subtle magazine paper texture, dramatic bokeh depth of field, modern commercial poster aesthetic",
+        "cyber_desk": "sleek dark obsidian futuristic AI tech lab studio backdrop, glowing cyan and electric amber volumetric light beams, glassmorphic geometric bokeh, ultra crisp 8k cinematic lighting",
+        "hyperframes_minimal": "refined Apple keynote stage studio backdrop, soft charcoal gradient with sculptural blue-white rim light and atmospheric mist, ultra clean minimal design",
+        "cinema_shader": "warm cinematic 35mm film studio backdrop, dramatic amber and violet aurora chiaroscuro rim lighting, tactile film grain bokeh, prestige documentary aesthetic",
+    }
+    mood = style_moods.get(style_preset, style_moods["magazine_collage"])
+    comp = (
+        "clean unobstructed upper third dark negative space for bold headline typography, dramatic glowing key light behind center-bottom subject zone"
+        if aspect != "16:9"
+        else "clean dark negative space on left half for headline typography, warm sculptural studio spotlight glow on right half"
+    )
+    no_text = "no text, no letters, no watermark, no split screen line, no collage frame, seamless full-bleed composition"
+    if has_portrait_overlay:
+        return f"Cinematic commercial YouTube and Douyin cover background art inspired by topic '{title[:40]}', {mood}, {comp}, {no_text}"
+    return f"Award-winning cinematic commercial key visual poster artwork for topic '{title[:40]} {subtitle[:30]}', {mood}, {comp}, dramatic hero visual centerpiece, {no_text}"
+
+
 def generate_viral_cover_png(
     title: str,
     subtitle: str,
@@ -1363,9 +1506,18 @@ def generate_viral_cover_png(
     badge_text: str = "干货实测",
     style_preset: StylePresetId = "magazine_collage",
     author_tag: str = "",
+    mode: str = "auto",
+    ai_prompt: str = "",
+    workspace_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Generate a high-CTR commercial cover PNG (9:16 Douyin / 3:4 Xiaohongshu / 16:9 Bilibili)
-    combining editorial halftone palette, portrait cutout (via real alpha / chromakey), bold CJK headline, and punch stamp.
+    """Generate a high-CTR commercial cover PNG (9:16 Douyin / 3:4 Xiaohongshu / 16:9 Bilibili).
+
+    Modes:
+    - 'auto': uses fal.ai Flux AI cinematic backdrop + full-height portrait cutout + crisp CJK typography
+              when fal_api_key is configured; otherwise falls back to redesigned full-bleed studio editorial.
+    - 'ai_bg_composite': explicitly invokes fal.ai Flux for full-bleed AI backdrop + portrait + CJK text.
+    - 'ai_direct': invokes fal.ai Flux for full-bleed AI key visual artwork + CJK typography (no portrait paste).
+    - 'local_editorial': pure local full-bleed studio spotlight design (no external API call).
     """
     dims = {"9:16": (1080, 1920), "3:4": (1080, 1440), "16:9": (1920, 1080)}
     W, H = dims.get(aspect, (1080, 1920))
@@ -1374,35 +1526,80 @@ def generate_viral_cover_png(
     ac_rgb = _hex_to_rgb(preset.palette.accent, (245, 197, 24))
     dn_rgb = _hex_to_rgb(preset.palette.danger, (225, 29, 72))
 
-    # 1. Editorial gradient + subtle halftone grid backdrop
-    yy, xx = np.mgrid[0:H, 0:W]
-    grad = np.clip((yy / float(H)) * 0.45 + (xx / float(W)) * 0.2, 0.0, 1.0)
-    bg_arr = np.zeros((H, W, 3), dtype=np.uint8)
-    for c in range(3):
-        bg_arr[:, :, c] = np.clip(bg_rgb[c] * (1.15 - 0.45 * grad), 0, 255).astype(np.uint8)
-    # Subtle halftone grid dots
-    dot_mask = ((xx % 28) < 3) & ((yy % 28) < 3)
-    bg_arr[dot_mask] = np.clip(bg_arr[dot_mask].astype(np.int32) + 18, 0, 255).astype(np.uint8)
-    canvas = Image.fromarray(bg_arr, mode="RGB").convert("RGBA")
+    req_mode = (mode or "auto").strip().lower()
+    if req_mode not in ("auto", "ai_bg_composite", "ai_direct", "local_editorial"):
+        req_mode = "auto"
 
-    # Diagonal / lower accent glow band via proper alpha compositing (never solid overwrite!)
-    band = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    bdraw = ImageDraw.Draw(band)
-    if aspect == "16:9":
-        bdraw.polygon([(int(W * 0.56), 0), (W, 0), (W, H), (int(W * 0.44), H)], fill=(*ac_rgb, 34))
-        bdraw.line([(int(W * 0.56), 0), (int(W * 0.44), H)], fill=(*ac_rgb, 220), width=6)
-    else:
-        bdraw.rectangle([0, int(H * 0.46), W, H], fill=(*ac_rgb, 26))
-        bdraw.rectangle([0, int(H * 0.46), W, int(H * 0.46) + 6], fill=(*ac_rgb, 240))
-    canvas = Image.alpha_composite(canvas, band)
-    draw = ImageDraw.Draw(canvas)
+    # Load fal_api_key from settings / env
+    fal_key = ""
+    try:
+        from .settings import load_settings
+        st = load_settings(workspace_dir)
+        fal_key = (st.fal_api_key or "").strip()
+    except Exception:
+        fal_key = (os.environ.get("FAL_KEY") or "").strip()
+
+    use_portrait = req_mode != "ai_direct" and bool(portrait_media and Path(portrait_media).exists())
+    prompt_used = _build_cover_ai_prompt(
+        title,
+        subtitle,
+        aspect=aspect,
+        style_preset=style_preset,
+        custom_prompt=ai_prompt,
+        has_portrait_overlay=use_portrait,
+    )
+
+    canvas: Image.Image | None = None
+    engine = "local_editorial"
+    ai_note = ""
+
+    # 1. Try fal.ai Flux full-bleed AI visual when requested or in auto mode with key available
+    if req_mode in ("auto", "ai_bg_composite", "ai_direct") and fal_key:
+        ai_img, ai_err = _call_fal_flux_image(
+            prompt_used,
+            width=W,
+            height=H,
+            api_key=fal_key,
+            model_id="fal-ai/flux/schnell",
+        )
+        if ai_img is not None:
+            canvas = ai_img
+            engine = "fal_ai_direct" if req_mode == "ai_direct" else "fal_ai_bg_composite"
+        else:
+            ai_note = f"AI生图回退到本地电影级排版 ({ai_err})"
+    elif req_mode in ("ai_bg_composite", "ai_direct") and not fal_key:
+        ai_note = "未配置 fal.ai Key，已回退到本地电影级全幅排版"
+
+    # 1b. Redesigned full-bleed cinematic studio backdrop fallback (ZERO 50/50 split line!)
+    if canvas is None:
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        ny = yy / float(H)
+        nx = xx / float(W)
+        # Deep base gradient
+        bg_arr = np.zeros((H, W, 3), dtype=np.float32)
+        for c in range(3):
+            bg_arr[:, :, c] = bg_rgb[c] * (0.55 + 0.55 * (1.0 - ny * 0.65))
+        # Sculptural radial studio key spotlight behind subject (center-lower for vertical, right-center for 16:9)
+        cx = 0.72 if aspect == "16:9" else 0.50
+        cy = 0.54 if aspect == "16:9" else 0.62
+        rad = np.sqrt(((nx - cx) / 0.58) ** 2 + ((ny - cy) / 0.46) ** 2)
+        glow = np.clip(1.0 - rad, 0.0, 1.0) ** 2.1
+        # Secondary rim light top-left/bottom-right
+        rad2 = np.sqrt(((nx - (0.18 if aspect == "16:9" else 0.84)) / 0.50) ** 2 + ((ny - 0.18) / 0.42) ** 2)
+        glow2 = np.clip(1.0 - rad2, 0.0, 1.0) ** 2.6
+        for c in range(3):
+            bg_arr[:, :, c] += ac_rgb[c] * glow * 0.42 + dn_rgb[c] * glow2 * 0.24
+        # Ultra-subtle film micro-dot grid (never harsh)
+        dot_mask = ((xx.astype(np.int32) % 32) < 2) & ((yy.astype(np.int32) % 32) < 2)
+        bg_arr[dot_mask] += 12.0
+        canvas = Image.fromarray(np.clip(bg_arr, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
 
     out_path = Path(out_png).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # 2. Optional portrait cutout composited cleanly on right (16:9) or lower half (9:16 / 3:4)
+    # 2. Full-bleed portrait cutout composited seamlessly (bottom-anchored, 70-88% height, NO split bar!)
     has_portrait = False
-    if portrait_media and Path(portrait_media).exists():
+    if use_portrait and portrait_media and Path(portrait_media).exists():
         try:
             src = Path(portrait_media)
             raw_frame = out_path.with_suffix(".covraw.png")
@@ -1423,41 +1620,64 @@ def generate_viral_cover_png(
             p_img = Image.open(raw_frame).convert("RGBA")
             mask_img, _ = _extract_subject_alpha(p_img, has_real_source_alpha=has_real_alpha)
             p_img.putalpha(mask_img)
-            target_h = int(H * (0.86 if aspect == "16:9" else 0.50))
+            # Full-height hero portrait framing (never squished into a bottom box)
+            target_h = int(H * (0.90 if aspect == "16:9" else (0.68 if aspect == "9:16" else 0.72)))
             scale = target_h / max(1, p_img.height)
             p_resized = p_img.resize((max(1, int(p_img.width * scale)), target_h), Image.Resampling.LANCZOS)
-            # Crisp white cutout rim behind speaker
-            rim_mask = p_resized.split()[3].filter(ImageFilter.MaxFilter(11))
-            rim = Image.new("RGBA", p_resized.size, (255, 255, 255, 235))
-            rim.putalpha(rim_mask)
-            px = int(W * 0.56) if aspect == "16:9" else (W - p_resized.width) // 2
+            # Soft studio rim aura behind portrait silhouette (subtle glowing halo, not crude cartoon sticker)
+            aura_mask = p_resized.split()[3].filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(14))
+            aura = Image.new("RGBA", p_resized.size, (*ac_rgb, 175))
+            aura.putalpha(aura_mask)
+            px = int(W * 0.54) if aspect == "16:9" else (W - p_resized.width) // 2
             py = H - p_resized.height
-            canvas.paste(rim, (px, py), rim)
+            canvas.paste(aura, (px, py), aura)
             canvas.paste(p_resized, (px, py), p_resized)
             raw_frame.unlink(missing_ok=True)
             has_portrait = True
         except Exception:
             pass
 
-    # 3. High-CTR Magazine Headline Typography Block
+    # 3. Seamless cinematic dark gradient scrim over typography zone (ensures razor-sharp legibility over AI art!)
+    scrim = np.zeros((H, W, 4), dtype=np.uint8)
+    if aspect == "16:9":
+        # Smooth left-to-right vignette for left headline column
+        x_t = np.linspace(0.0, 1.0, W, dtype=np.float32)[None, :]
+        alpha_x = np.clip((0.64 - x_t) / 0.64, 0.0, 1.0) ** 1.4 * 205.0
+        scrim[:, :, 0] = 8
+        scrim[:, :, 1] = 11
+        scrim[:, :, 2] = 20
+        scrim[:, :, 3] = np.broadcast_to(alpha_x, (H, W)).astype(np.uint8)
+    else:
+        # Smooth top vignette for headline + soft bottom anchor vignette
+        y_t = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, None]
+        top_v = np.clip((0.46 - y_t) / 0.46, 0.0, 1.0) ** 1.35 * 215.0
+        bot_v = np.clip((y_t - 0.78) / 0.22, 0.0, 1.0) ** 1.5 * 145.0
+        scrim[:, :, 0] = 8
+        scrim[:, :, 1] = 11
+        scrim[:, :, 2] = 20
+        scrim[:, :, 3] = np.broadcast_to(np.clip(top_v + bot_v, 0, 225), (H, W)).astype(np.uint8)
+    canvas = Image.alpha_composite(canvas, Image.fromarray(scrim, mode="RGBA"))
+    draw = ImageDraw.Draw(canvas)
+
+    # 4. High-CTR Magazine Headline Typography Block
     pad_x = 76 if aspect == "16:9" else 64
-    top_y = 110 if aspect == "16:9" else (140 if aspect == "9:16" else 96)
-    max_text_w = int(W * 0.52) if aspect == "16:9" else (W - pad_x * 2)
+    top_y = 104 if aspect == "16:9" else (112 if aspect == "9:16" else 84)
+    max_text_w = int(W * 0.54) if aspect == "16:9" else (W - pad_x * 2)
 
     # Top kicker badge
     f_badge = _load_cjk_font(38 if aspect == "16:9" else 36)
     badge_clean = (badge_text or "深度实测").strip()[:10]
     b_box = draw.textbbox((0, 0), badge_clean, font=f_badge)
     bw = (b_box[2] - b_box[0]) + 48
-    bh = (b_box[3] - b_box[1]) + 28
-    draw.rounded_rectangle([pad_x, top_y, pad_x + bw, top_y + bh], radius=12, fill=(*dn_rgb, 255), outline=(255, 255, 255, 255), width=4)
-    draw.text((pad_x + 24, top_y + 10), badge_clean, font=f_badge, fill=(255, 255, 255, 255))
+    bh = (b_box[3] - b_box[1]) + 26
+    draw.rounded_rectangle([pad_x, top_y, pad_x + bw, top_y + bh], radius=12, fill=(*dn_rgb, 245), outline=(255, 255, 255, 235), width=3)
+    draw.text((pad_x + 24, top_y + 9), badge_clean, font=f_badge, fill=(255, 255, 255, 255))
 
     if author_tag.strip():
         f_auth = _load_cjk_font(28)
-        draw.text((pad_x + bw + 24, top_y + 16), author_tag.strip()[:20], font=f_auth, fill=(*ac_rgb, 240))
+        draw.text((pad_x + bw + 24, top_y + 16), author_tag.strip()[:20], font=f_auth, fill=(*ac_rgb, 245))
 
-    # Smart semantic wrapping (split on VS / punctuation first so words like 智能 aren't split mid-word!)
+    # Smart semantic wrapping (split on VS / punctuation first)
     clean_title = (title or "爆款干货实测").strip()
     chars_per_line = 9 if aspect != "16:9" else 10
     vs_m = re.search(r"([Vv][Ss])", clean_title)
@@ -1468,18 +1688,35 @@ def generate_viral_cover_png(
         if 2 <= len(punct_parts) <= 3 and all(len(p) <= chars_per_line + 2 for p in punct_parts):
             lines = punct_parts
         else:
-            lines = [clean_title[i : i + chars_per_line] for i in range(0, min(len(clean_title), chars_per_line * 3), chars_per_line)]
+            capped = clean_title[: chars_per_line * 3]
+            if len(capped) <= chars_per_line:
+                lines = [capped]
+            elif len(capped) <= chars_per_line * 2:
+                # Balanced 2-line split so we NEVER get an ugly 1-2 char orphan on line 2!
+                mid = (len(capped) + 1) // 2
+                lines = [capped[:mid], capped[mid:]]
+            else:
+                # Balanced 3-line split
+                step = (len(capped) + 2) // 3
+                lines = [capped[i : i + step] for i in range(0, len(capped), step) if capped[i : i + step]]
 
-    f_title = _load_cjk_font(104 if aspect == "16:9" else (98 if aspect == "9:16" else 92))
-    cur_y = top_y + bh + 44
+    f_title = _load_cjk_font(106 if aspect == "16:9" else (100 if aspect == "9:16" else 92))
+    cur_y = top_y + bh + 42
     for li, ln in enumerate(lines):
-        # Hard drop shadow + highlight yellow on second line for maximum feed CTR
         color = (*ac_rgb, 255) if li == 1 else (255, 255, 255, 255)
-        draw.text((pad_x + 6, cur_y + 8), ln, font=f_title, fill=(0, 0, 0, 230))
-        draw.text((pad_x, cur_y), ln, font=f_title, fill=color)
-        cur_y += int((104 if aspect == "16:9" else 108) * 1.18)
+        # Subtle multi-layer cinema shadow + stroke for crisp feed visibility over any AI background
+        draw.text((pad_x + 6, cur_y + 9), ln, font=f_title, fill=(0, 0, 0, 215))
+        draw.text(
+            (pad_x, cur_y),
+            ln,
+            font=f_title,
+            fill=color,
+            stroke_width=4,
+            stroke_fill=(8, 12, 22, 235),
+        )
+        cur_y += int((106 if aspect == "16:9" else 110) * 1.18)
 
-    # Subtitle strip inside crisp high-contrast banner (auto-shrink font so text never overflows box)
+    # Subtitle strip inside crisp high-contrast banner
     clean_sub = (subtitle or "").strip()[:30]
     if clean_sub:
         sub_font_sz = 40 if aspect == "16:9" else 38
@@ -1494,11 +1731,9 @@ def generate_viral_cover_png(
             s_box = draw.textbbox((0, 0), clean_sub, font=f_sub)
         sw = min(max_text_w, (s_box[2] - s_box[0]) + 44)
         sh = (s_box[3] - s_box[1]) + 28
-        draw.rounded_rectangle([pad_x, cur_y + 18, pad_x + sw, cur_y + 18 + sh], radius=12, fill=(*ac_rgb, 255), outline=(15, 23, 42, 255), width=4)
-        draw.text((pad_x + 22, cur_y + 28), clean_sub, font=f_sub, fill=(15, 23, 42, 255))
+        draw.rounded_rectangle([pad_x, cur_y + 18, pad_x + sw, cur_y + 18 + sh], radius=12, fill=(*ac_rgb, 250), outline=(15, 23, 42, 255), width=3)
+        draw.text((pad_x + 22, cur_y + 27), clean_sub, font=f_sub, fill=(15, 23, 42, 255))
 
-    out_path = Path(out_png).resolve()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     canvas.convert("RGB").save(out_path, format="PNG", optimize=True)
     return {
         "cover_png": str(out_path),
@@ -1506,4 +1741,7 @@ def generate_viral_cover_png(
         "width": W,
         "height": H,
         "has_portrait": has_portrait,
+        "engine": engine,
+        "ai_prompt_used": prompt_used,
+        "ai_note": ai_note,
     }

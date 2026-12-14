@@ -301,10 +301,27 @@ def search_broll_hub(
     orientation: str = "landscape",
     count: int = 6,
     local_dir: str | Path = "assets/broll",
+    *,
+    pexels_key: str = "",
+    pixabay_key: str = "",
 ) -> list[dict[str, Any]]:
     """Search B-roll across Pexels API, Pixabay API, and local asset vault."""
     results: list[dict[str, Any]] = []
     q = query.strip() or "technology workspace"
+    target_count = max(1, int(count))
+
+    # Build progressively broader query fallbacks so multi-word queries never silently return 0 hits
+    q_tokens = [tok for tok in q.split() if tok]
+    query_attempts: list[str] = [q]
+    if len(q_tokens) > 2:
+        query_attempts.append(" ".join(q_tokens[:2]))
+    if len(q_tokens) > 1:
+        query_attempts.append(q_tokens[0])
+    if "technology" not in q.lower():
+        query_attempts.append("technology workspace")
+    query_attempts = list(dict.fromkeys(query_attempts))
+
+    ua_headers = {"User-Agent": "VideoLabPro/1.3 (+https://github.com/dakuan317-ai/codex)"}
 
     # 1. Local vault matches first
     ldir = Path(local_dir)
@@ -323,64 +340,99 @@ def search_broll_hub(
                         }
                     )
 
-    # 2. Pexels API (when PEXELS_API_KEY configured)
-    pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
-    if pexels_key and len(results) < count:
+    # Resolve keys from explicit args -> env -> saved videolab_settings.json
+    px_key = (pexels_key or os.getenv("PEXELS_API_KEY", "")).strip()
+    pb_key = (pixabay_key or os.getenv("PIXABAY_API_KEY", "")).strip()
+    if not px_key and not pb_key:
         try:
-            resp = httpx.get(
-                "https://api.pexels.com/videos/search",
-                headers={"Authorization": pexels_key},
-                params={"query": q, "orientation": orientation, "per_page": count},
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                for v in resp.json().get("videos", []):
-                    files = v.get("video_files", [])
-                    best = next((f for f in files if f.get("quality") == "hd"), files[0] if files else None)
-                    if best:
-                        results.append(
-                            {
-                                "source": "pexels",
-                                "title": f"Pexels #{v.get('id')} ({q})",
-                                "media_type": "video",
-                                "duration": v.get("duration", 0),
-                                "preview_url": v.get("image", ""),
-                                "download_url": best.get("link", ""),
-                                "local_path": "",
-                            }
-                        )
+            from .settings import load_settings
+
+            cfg = load_settings()
+            px_key = px_key or cfg.pexels_api_key.strip()
+            pb_key = pb_key or cfg.pixabay_api_key.strip()
         except Exception:
             pass
 
-    # 3. Pixabay API (when PIXABAY_API_KEY configured)
-    pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
-    if pixabay_key and len(results) < count:
-        try:
-            resp = httpx.get(
-                "https://pixabay.com/api/videos/",
-                params={"key": pixabay_key, "q": q, "per_page": count},
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                for hit in resp.json().get("hits", []):
-                    vid = hit.get("videos", {}).get("medium") or hit.get("videos", {}).get("small")
-                    if vid:
-                        results.append(
-                            {
-                                "source": "pixabay",
-                                "title": f"Pixabay #{hit.get('id')} ({hit.get('tags', q)[:24]})",
-                                "media_type": "video",
-                                "duration": hit.get("duration", 0),
-                                "preview_url": "",
-                                "download_url": vid.get("url", ""),
-                                "local_path": "",
-                            }
+    # 2. Pexels API (when PEXELS_API_KEY configured)
+    if px_key and len(results) < target_count:
+        for attempt_q in query_attempts:
+            if len(results) >= target_count:
+                break
+            try:
+                resp = httpx.get(
+                    "https://api.pexels.com/videos/search",
+                    headers={"Authorization": px_key, **ua_headers},
+                    params={"query": attempt_q, "orientation": orientation, "per_page": max(3, min(80, target_count))},
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    added = 0
+                    for v in resp.json().get("videos", []):
+                        files = v.get("video_files", [])
+                        best = next((f for f in files if f.get("quality") == "hd" and f.get("link")), None) or next(
+                            (f for f in files if f.get("link")), None
                         )
-        except Exception:
-            pass
+                        if best:
+                            results.append(
+                                {
+                                    "source": "pexels",
+                                    "title": f"Pexels #{v.get('id')} ({attempt_q})",
+                                    "media_type": "video",
+                                    "duration": v.get("duration", 0),
+                                    "preview_url": v.get("image", ""),
+                                    "download_url": best.get("link", ""),
+                                    "local_path": "",
+                                }
+                            )
+                            added += 1
+                    if added > 0:
+                        break
+            except Exception:
+                break
+
+    # 3. Pixabay API (when PIXABAY_API_KEY configured; Pixabay requires per_page in [3, 200]!)
+    if pb_key and len(results) < target_count:
+        pb_per_page = max(3, min(200, target_count))
+        for attempt_q in query_attempts:
+            if len(results) >= target_count:
+                break
+            try:
+                resp = httpx.get(
+                    "https://pixabay.com/api/videos/",
+                    headers=ua_headers,
+                    params={"key": pb_key, "q": attempt_q, "per_page": pb_per_page},
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    added = 0
+                    for hit in resp.json().get("hits", []):
+                        vids = hit.get("videos") or {}
+                        chosen = None
+                        for sz in ("medium", "large", "small", "tiny"):
+                            cand = vids.get(sz)
+                            if isinstance(cand, dict) and str(cand.get("url") or "").startswith(("http://", "https://")):
+                                chosen = cand
+                                break
+                        if chosen:
+                            results.append(
+                                {
+                                    "source": "pixabay",
+                                    "title": f"Pixabay #{hit.get('id')} ({str(hit.get('tags', attempt_q))[:24]})",
+                                    "media_type": "video",
+                                    "duration": hit.get("duration", 0),
+                                    "preview_url": str(chosen.get("thumbnail") or ""),
+                                    "download_url": str(chosen.get("url") or ""),
+                                    "local_path": "",
+                                }
+                            )
+                            added += 1
+                    if added > 0:
+                        break
+            except Exception:
+                break
 
     # 4. Always offer procedural offline B-roll presets so B-roll works 100% without API keys
-    if len(results) < count:
+    if len(results) < target_count:
         for theme_id, label in (
             ("tech_grid", f"程序化科技网格空镜 · {q}"),
             ("aurora_wave", f"程序化极光渐变空镜 · {q}"),
@@ -399,7 +451,7 @@ def search_broll_hub(
                 }
             )
 
-    return results[:count]
+    return results[:target_count]
 
 
 def generate_procedural_broll(

@@ -129,6 +129,10 @@ export const NleWorkspaceView: React.FC<Props> = ({
   const [busy, setBusy] = useState("");
 
   const [clipTextDraft, setClipTextDraft] = useState("");
+  const [clipStartDraft, setClipStartDraft] = useState("0.00");
+  const [clipDurDraft, setClipDurDraft] = useState("3.00");
+  const [clipVolumeDraft, setClipVolumeDraft] = useState(1.0);
+  const [videoNaturalAspect, setVideoNaturalAspect] = useState<number | null>(null);
   const [coordX, setCoordX] = useState(-0.25);
   const [coordY, setCoordY] = useState(0.0);
   const [coordW, setCoordW] = useState(0.5);
@@ -162,6 +166,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
   const monitorBoxRef = useRef<HTMLDivElement | null>(null);
   const timelineTracksRef = useRef<HTMLDivElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const lastPlayedA2Ref = useRef<string>("");
 
   const allClips = useMemo(
     () => (project ? project.tracks.flatMap((t) => t.clips) : []),
@@ -172,16 +177,29 @@ export const NleWorkspaceView: React.FC<Props> = ({
     [allClips, selectedClipId]
   );
 
+  const selectClipAndReveal = (clip: TimelineClip) => {
+    setSelectedClipId(clip.id);
+    setCoordX(clip.rect.x);
+    setCoordY(clip.rect.y);
+    setCoordW(clip.rect.width);
+    setCoordH(clip.rect.height);
+    window.requestAnimationFrame(() => {
+      const el = timelineTracksRef.current?.querySelector(`[data-clip-id="${clip.id}"]`) as HTMLElement | null;
+      el?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+    });
+  };
+
   const activePreset = presets.find((p) => p.id === stylePreset);
   const palette = styleRules?.palette || activePreset?.palette;
   const totalSec = Math.max(project?.duration_sec || 0, table.duration_sec || 12, 6);
 
-  // Active multi-track clips at current playhead for real-time synchronized V1+V2+V3+V4+A1+A3 playback
+  // Active multi-track clips at current playhead for real-time synchronized V1+V2+V3+V4+A1+A2+A3 playback
   const v1Track = useMemo(() => project?.tracks.find((t) => t.id === "V1"), [project]);
   const v2Track = useMemo(() => project?.tracks.find((t) => t.id === "V2"), [project]);
   const v3Track = useMemo(() => project?.tracks.find((t) => t.id === "V3"), [project]);
   const v4Track = useMemo(() => project?.tracks.find((t) => t.id === "V4"), [project]);
   const a1Track = useMemo(() => project?.tracks.find((t) => t.id === "A1"), [project]);
+  const a2Track = useMemo(() => project?.tracks.find((t) => t.id === "A2"), [project]);
   const a3Track = useMemo(() => project?.tracks.find((t) => t.id === "A3"), [project]);
 
   const activeV1Clip = useMemo(() => {
@@ -249,7 +267,17 @@ export const NleWorkspaceView: React.FC<Props> = ({
     return videolabApi.mediaStreamUrl(raw);
   }, [activeV2Clip]);
 
+  const activeV3StickerUrl = useMemo(() => {
+    const raw = activeV3Clip?.source_path || "";
+    if (!raw || !/\.(svg|png|jpe?g|webp|gif)$/i.test(raw)) return "";
+    return videolabApi.mediaStreamUrl(raw);
+  }, [activeV3Clip]);
+
   const isPortraitCanvas = (project?.height || table.height || 1080) > (project?.width || table.width || 1920);
+  const videoAspectMismatch = Boolean(
+    videoNaturalAspect !== null &&
+      ((isPortraitCanvas && videoNaturalAspect > 1.15) || (!isPortraitCanvas && videoNaturalAspect < 0.85))
+  );
 
   // Extract real audio waveform peaks & filmstrip frames directly in browser from local MP4
   const extractLocalMediaVisuals = (file: File, objectUrl: string) => {
@@ -369,7 +397,7 @@ export const NleWorkspaceView: React.FC<Props> = ({
   const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
   const v2VideoRef = useRef<HTMLVideoElement | null>(null);
 
-  // Sync Inspector text editor draft AND canvas coordinates whenever selected clip changes
+  // Sync Inspector text, time, volume, texture, AND canvas coordinates whenever selected clip changes
   useEffect(() => {
     if (!selectedClip) {
       setClipTextDraft("");
@@ -379,7 +407,13 @@ export const NleWorkspaceView: React.FC<Props> = ({
     setCoordY(selectedClip.rect.y);
     setCoordW(selectedClip.rect.width);
     setCoordH(selectedClip.rect.height);
+    setClipStartDraft(selectedClip.start_sec.toFixed(2));
+    setClipDurDraft(Math.max(0.1, selectedClip.end_sec - selectedClip.start_sec).toFixed(2));
+    setClipVolumeDraft(typeof selectedClip.volume === "number" ? selectedClip.volume : 1.0);
     const meta = (selectedClip.metadata || {}) as Record<string, unknown>;
+    if (typeof meta.texture === "string" && ["2d_canvas", "spring_ui", "camera_3d", "shader_fx"].includes(meta.texture)) {
+      setInspectorTex(meta.texture as MotionTexture);
+    }
     if (selectedClip.track_id === "V4" || selectedClip.track_id === "V3") {
       setClipTextDraft(String(meta.text || selectedClip.label || selectedClip.name || ""));
     } else if (selectedClip.track_id === "V2") {
@@ -388,6 +422,23 @@ export const NleWorkspaceView: React.FC<Props> = ({
       setClipTextDraft(selectedClip.name || "");
     }
   }, [selectedClip]);
+
+  // Audition A2 SFX clips live when playhead crosses them during playback
+  useEffect(() => {
+    if (!isPlaying || !isActive || !a2Track || a2Track.muted) {
+      if (!isPlaying) lastPlayedA2Ref.current = "";
+      return;
+    }
+    const hit = a2Track.clips.find((c) => !c.muted && playheadSec >= c.start_sec && playheadSec <= c.start_sec + 0.16);
+    if (hit && lastPlayedA2Ref.current !== hit.id) {
+      lastPlayedA2Ref.current = hit.id;
+      const meta = (hit.metadata || {}) as Record<string, unknown>;
+      const sfxId = String(meta.sfx_id || hit.label || hit.source_path || "pop");
+      if (sfxId && sfxId !== "none") {
+        playSynthSfx(sfxId);
+      }
+    }
+  }, [isPlaying, isActive, a2Track, playheadSec]);
 
   // Synchronize V2 screen-recording <video> preview with playhead
   useEffect(() => {
@@ -753,23 +804,33 @@ export const NleWorkspaceView: React.FC<Props> = ({
     window.addEventListener("blur", onCancel);
   };
 
-  const startMonitorOverlayDrag = (e: React.PointerEvent, mode: "move" | "resize") => {
+  const startMonitorOverlayDrag = (
+    e: React.PointerEvent,
+    mode: "move" | "resize",
+    targetClipOverride?: TimelineClip
+  ) => {
+    const clip = targetClipOverride || selectedClip;
+    if (!clip) return;
     e.stopPropagation();
     e.preventDefault();
+    selectClipAndReveal(clip);
     const box = monitorBoxRef.current?.getBoundingClientRect();
     if (!box || box.width <= 1 || box.height <= 1) return;
     const startX = e.clientX;
     const startY = e.clientY;
-    const origX = coordX;
-    const origY = coordY;
-    const origW = coordW;
-    const origH = coordH;
+    const origX = clip.rect.x;
+    const origY = clip.rect.y;
+    const origW = clip.rect.width;
+    const origH = clip.rect.height;
     let curX = origX;
     let curY = origY;
     let curW = origW;
     let curH = origH;
+    let didDrag = false;
 
     const onMove = (mv: PointerEvent) => {
+      if (!didDrag && Math.hypot(mv.clientX - startX, mv.clientY - startY) < 3) return;
+      didDrag = true;
       const dx = (mv.clientX - startX) / box.width;
       const dy = (mv.clientY - startY) / box.height;
       if (mode === "move") {
@@ -778,8 +839,8 @@ export const NleWorkspaceView: React.FC<Props> = ({
         setCoordX(curX);
         setCoordY(curY);
       } else {
-        curW = Number(Math.max(0.12, Math.min(0.95, origW + dx * 1.4)).toFixed(2));
-        curH = Number(Math.max(0.1, Math.min(0.9, origH + dy * 1.4)).toFixed(2));
+        curW = Number(Math.max(0.12, Math.min(1.0, origW + dx * 1.4)).toFixed(2));
+        curH = Number(Math.max(0.1, Math.min(1.0, origH + dy * 1.4)).toFixed(2));
         setCoordW(curW);
         setCoordH(curH);
       }
@@ -798,20 +859,21 @@ export const NleWorkspaceView: React.FC<Props> = ({
 
     const onUp = async () => {
       cleanup();
-      if (project && selectedClip) {
+      if (!didDrag) return;
+      if (project) {
         try {
-          const res = await videolabApi.updateClip(project.project_id, selectedClip.id, {
+          const res = await videolabApi.updateClip(project.project_id, clip.id, {
             x: curX,
             y: curY,
             width: curW,
             height: curH,
           });
           onProjectChange(res.project);
+          onToast(`已更新 [${clip.track_id}] 画布位置 (${curX.toFixed(2)}, ${curY.toFixed(2)}) · ${Math.round(curW * 100)}%`);
         } catch (err) {
           onToast(`保存画布坐标失败：${String(err)}`);
         }
       }
-      onToast(`画布坐标已更新：(${curX.toFixed(2)}, ${curY.toFixed(2)}) · ${Math.round(curW * 100)}%`);
     };
 
     window.addEventListener("pointermove", onMove);
@@ -1058,11 +1120,27 @@ export const NleWorkspaceView: React.FC<Props> = ({
   };
 
   const handleSplitAtPlayhead = async () => {
-    if (!project || !selectedClip) return;
+    if (!project) return;
+    // Smart Split: if selectedClip doesn't span playhead, auto-pick the unlocked clip directly under playhead!
+    const spans = (c?: TimelineClip | null) =>
+      Boolean(c && playheadSec > c.start_sec + 0.04 && playheadSec < c.end_sec - 0.04);
+    const unlocked = (c?: TimelineClip | null) =>
+      Boolean(c && !project.tracks.find((t) => t.id === c.track_id)?.locked);
+    const target =
+      (spans(selectedClip) && unlocked(selectedClip) ? selectedClip : null) ||
+      [activeV1Clip, activeV2Clip, activeV4Clip, activeV3Clip, activeA1Clip].find(
+        (c) => spans(c) && unlocked(c)
+      ) ||
+      selectedClip;
+    if (!target) {
+      onToast("当前播放头位置下没有可切分的片段");
+      return;
+    }
     try {
-      const res = await videolabApi.splitClip(project.project_id, selectedClip.id, playheadSec);
+      const res = await videolabApi.splitClip(project.project_id, target.id, playheadSec);
       onProjectChange(res.project);
-      onToast(`已在 ${playheadSec.toFixed(2)}s 整数帧边界无损切分「${selectedClip.name}」`);
+      setSelectedClipId(target.id);
+      onToast(`已在 ${playheadSec.toFixed(2)}s 整数帧边界无损切分 [${target.track_id}]「${target.name}」`);
     } catch (e) {
       onToast(`切分提示：${String(e)}`);
     }
@@ -1301,6 +1379,62 @@ export const NleWorkspaceView: React.FC<Props> = ({
       onToast(`${trackId} 轨道已${nextMuted ? "静音/隐藏" : "开启"}`);
     } catch (e) {
       onToast(`切换轨道状态失败：${String(e)}`);
+    }
+  };
+
+  const handleToggleTrackLock = async (trackId: string, nextLocked: boolean) => {
+    if (!project) return;
+    try {
+      const res = await videolabApi.updateTrack(project.project_id, trackId, { locked: nextLocked });
+      onProjectChange(res.project);
+      onToast(`${trackId} 轨道已${nextLocked ? "锁定 🔒" : "解锁 🔓"}`);
+    } catch (e) {
+      onToast(`切换轨道锁定失败：${String(e)}`);
+    }
+  };
+
+  const handleSaveClipTiming = async () => {
+    if (!project || !selectedClip) return;
+    const s = Math.max(0, Number(clipStartDraft));
+    const d = Math.max(0.1, Number(clipDurDraft));
+    if (!Number.isFinite(s) || !Number.isFinite(d)) {
+      onToast("请输入有效的起止时间数字");
+      return;
+    }
+    try {
+      const res = await videolabApi.updateClip(project.project_id, selectedClip.id, {
+        start_sec: Number(s.toFixed(2)),
+        duration_sec: Number(d.toFixed(2)),
+      });
+      onProjectChange(res.project);
+      onToast(`✅ 已更新 [${selectedClip.track_id}] 时间：${s.toFixed(2)}s（时长 ${d.toFixed(2)}s）`);
+    } catch (e) {
+      onToast(`更新时间失败：${String(e)}`);
+    }
+  };
+
+  const handleSaveClipVolume = async (nextVol: number) => {
+    setClipVolumeDraft(nextVol);
+    if (!project || !selectedClip) return;
+    try {
+      const res = await videolabApi.updateClip(project.project_id, selectedClip.id, { volume: nextVol });
+      onProjectChange(res.project);
+    } catch (e) {
+      onToast(`调整音量失败：${String(e)}`);
+    }
+  };
+
+  const handleSaveClipTexture = async (tex: MotionTexture) => {
+    setInspectorTex(tex);
+    if (!project || !selectedClip) return;
+    try {
+      const res = await videolabApi.updateClip(project.project_id, selectedClip.id, {
+        metadata: { ...(selectedClip.metadata || {}), texture: tex },
+      });
+      onProjectChange(res.project);
+      onToast(`✅ 已将 [${selectedClip.track_id}] 质感设为 ${tex}`);
+    } catch (e) {
+      onToast(`保存质感失败：${String(e)}`);
     }
   };
 
@@ -1784,12 +1918,30 @@ export const NleWorkspaceView: React.FC<Props> = ({
                 )}
                 {effectiveVideoUrl && (
                   <>
+                    {/* Soft blurred ambient backdrop when portrait video sits inside 16:9 canvas (prevents head cropping!) */}
+                    {videoAspectMismatch && (
+                      <div
+                        className="pointer-events-none absolute inset-0 bg-gradient-to-br from-slate-900 via-slate-950 to-slate-900 opacity-95"
+                      />
+                    )}
                     <video
                       ref={localVideoRef}
                       src={effectiveVideoUrl}
                       preload="auto"
                       playsInline
                       muted={Boolean(effectiveAudioUrl ? !a1Track?.muted : v1Track?.muted)}
+                      onLoadedMetadata={(e) => {
+                        const v = e.currentTarget;
+                        if (v.videoWidth > 0 && v.videoHeight > 0) {
+                          setVideoNaturalAspect(v.videoWidth / v.videoHeight);
+                        }
+                      }}
+                      onClick={(e) => {
+                        if (activeV1Clip) {
+                          e.stopPropagation();
+                          selectClipAndReveal(activeV1Clip);
+                        }
+                      }}
                       style={
                         activeV1Clip
                           ? {
@@ -1801,13 +1953,16 @@ export const NleWorkspaceView: React.FC<Props> = ({
                             }
                           : undefined
                       }
-                      className={`absolute object-cover bg-black transition-[opacity] duration-75 ${
+                      className={`absolute ${videoAspectMismatch ? "object-contain" : "object-cover"} bg-black transition-[opacity] duration-75 cursor-pointer ${
+                        activeV1Clip && selectedClip?.id === activeV1Clip.id ? "ring-2 ring-sky-400/80 ring-inset" : ""
+                      } ${
                         (v1Track?.clips.length || 0) > 0 && !activeV1Clip
                           ? "opacity-0 pointer-events-none inset-0 w-full h-full"
                           : activeV1Clip
                             ? "opacity-100"
                             : "inset-0 w-full h-full opacity-100"
                       }`}
+                      title={activeV1Clip ? `点击选中 V1 轨道片段「${activeV1Clip.name}」` : undefined}
                     />
                     {(v1Track?.clips.length || 0) > 0 && !activeV1Clip && (
                       <div className="absolute inset-0 bg-black/90 flex items-center justify-center z-10 pointer-events-none">
@@ -1831,61 +1986,153 @@ export const NleWorkspaceView: React.FC<Props> = ({
                   </>
                 )}
 
-                {/* Real-time V2 Active Shot / User Asset Preview Overlay (updates dynamically with playhead!) */}
-                {activeV2Clip && (
-                  <div className="pointer-events-none absolute inset-x-3 top-10 z-20 flex flex-col items-center gap-1.5">
-                    {activeV2MediaUrl && (activeV2Clip.media_type === "image" || activeV2Clip.media_type === "video") ? (
-                      <div className="w-[88%] rounded-lg overflow-hidden border-2 border-amber-400/80 bg-slate-950/90 shadow-2xl">
-                        {activeV2Clip.media_type === "video" ? (
-                          <video
-                            ref={v2VideoRef}
-                            src={activeV2MediaUrl}
-                            muted
-                            playsInline
-                            preload="auto"
-                            className="w-full max-h-[180px] object-cover bg-black"
-                          />
+                {/* Real-time V2 Active Shot / User Asset Interactive Overlay (click to select on V2 track, drag to reposition!) */}
+                {activeV2Clip &&
+                  (activeV2MediaUrl ||
+                    String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || "") !== "clean_talk") && (() => {
+                    const isV2Selected = selectedClip?.id === activeV2Clip.id;
+                    const effX = isV2Selected ? coordX : activeV2Clip.rect.x;
+                    const effY = isV2Selected ? coordY : activeV2Clip.rect.y;
+                    const effW = isV2Selected ? coordW : activeV2Clip.rect.width;
+                    const isDefaultFull = Math.abs(effX) < 0.01 && Math.abs(effY) < 0.01 && effW >= 0.95;
+                    return (
+                      <div
+                        onPointerDown={(e) => startMonitorOverlayDrag(e, "move", activeV2Clip)}
+                        style={
+                          isDefaultFull
+                            ? { left: "50%", top: "28%", width: "86%", transform: "translate(-50%, -50%)" }
+                            : {
+                                left: `${(effX + 0.5) * 100}%`,
+                                top: `${(effY + 0.5) * 100}%`,
+                                width: `${Math.max(20, Math.min(94, effW * 100))}%`,
+                                transform: "translate(-50%, -50%)",
+                              }
+                        }
+                        className={`absolute z-20 cursor-grab active:cursor-grabbing select-none rounded-lg transition-shadow ${
+                          isV2Selected
+                            ? "ring-2 ring-amber-300 shadow-[0_0_20px_rgba(251,191,36,0.35)]"
+                            : "hover:ring-1 hover:ring-amber-300/70"
+                        }`}
+                        title="点击选中 V2 轨道对应片段，按住直接拖动位置"
+                      >
+                        {activeV2MediaUrl && (activeV2Clip.media_type === "image" || activeV2Clip.media_type === "video") ? (
+                          <div className="w-full rounded-lg overflow-hidden border-2 border-amber-400/80 bg-slate-950/90 shadow-2xl">
+                            {activeV2Clip.media_type === "video" ? (
+                              <video
+                                ref={v2VideoRef}
+                                src={activeV2MediaUrl}
+                                muted
+                                playsInline
+                                preload="auto"
+                                className="w-full max-h-[180px] object-contain bg-black pointer-events-none"
+                              />
+                            ) : (
+                              <img src={activeV2MediaUrl} alt={activeV2Clip.name} className="w-full max-h-[180px] object-contain bg-black pointer-events-none" />
+                            )}
+                            <div className="px-2 py-0.5 text-[10px] font-mono text-amber-200 bg-black/80 flex justify-between">
+                              <span className="truncate">{activeV2Clip.media_type === "video" ? "🎞️" : "🖼️"} V2 {activeV2Clip.name}</span>
+                              <span className="shrink-0 ml-2">{String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || activeV2Clip.label)}</span>
+                            </div>
+                          </div>
                         ) : (
-                          <img src={activeV2MediaUrl} alt={activeV2Clip.name} className="w-full max-h-[180px] object-cover" />
+                          <div className="w-full rounded-md border border-amber-400/70 bg-slate-950/80 backdrop-blur-sm px-2.5 py-1.5 text-center shadow-xl">
+                            <div className="text-[9px] font-mono uppercase tracking-wider text-amber-300">
+                              V2 动效 · {String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || activeV2Clip.label)}
+                            </div>
+                            <div className="text-xs font-bold text-white truncate">
+                              {String((activeV2Clip.metadata as Record<string, unknown>)?.title || activeV2Clip.name)}
+                            </div>
+                          </div>
                         )}
-                        <div className="px-2 py-0.5 text-[10px] font-mono text-amber-200 bg-black/80 flex justify-between">
-                          <span className="truncate">{activeV2Clip.media_type === "video" ? "🎞️" : "🖼️"} V2 {activeV2Clip.name}</span>
-                          <span className="shrink-0 ml-2">{String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || activeV2Clip.label)}</span>
-                        </div>
+                        {isV2Selected && (
+                          <div
+                            onPointerDown={(e) => startMonitorOverlayDrag(e, "resize", activeV2Clip)}
+                            className="absolute -right-1.5 -bottom-1.5 h-3.5 w-3.5 rounded-sm bg-amber-400 border border-slate-950 cursor-nwse-resize z-30"
+                            title="拖拽缩放 V2 叠加层宽度"
+                          />
+                        )}
                       </div>
-                    ) : String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || "") !== "clean_talk" ? (
-                      <div className="max-w-[90%] rounded-md border border-amber-400/60 bg-slate-950/78 backdrop-blur-sm px-2.5 py-1.5 text-center shadow-xl">
-                        <div className="text-[9px] font-mono uppercase tracking-wider text-amber-300">
-                          V2 动效 · {String((activeV2Clip.metadata as Record<string, unknown>)?.component_type || activeV2Clip.label)}
-                        </div>
-                        <div className="text-xs font-bold text-white truncate max-w-[260px]">
-                          {String((activeV2Clip.metadata as Record<string, unknown>)?.title || activeV2Clip.name)}
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                )}
+                    );
+                  })()}
 
-                {/* Real-time V3 Active Keyword Sticker Pill */}
-                {activeV3Clip && (
-                  <div className="pointer-events-none absolute right-3 top-10 z-25 rounded bg-amber-400 text-slate-950 font-black text-xs px-2 py-0.5 shadow-lg border border-slate-950">
-                    {String((activeV3Clip.metadata as Record<string, unknown>)?.text || activeV3Clip.name)}
-                  </div>
-                )}
-
-                {/* Real-time V4 Active Subtitle Bar (tracks playheadSec live!) */}
-                {(activeV4Clip || activeRow?.subtitle) && (
-                  <div className="pointer-events-none absolute inset-x-3 bottom-3 z-25 flex justify-center">
-                    <div className="rounded bg-black/80 border border-white/15 px-3 py-1 text-center text-xs font-bold text-white shadow-lg max-w-[94%] line-clamp-2">
-                      {String(
-                        (activeV4Clip?.metadata as Record<string, unknown> | undefined)?.text ||
-                          activeV4Clip?.name ||
-                          activeRow?.subtitle ||
-                          ""
+                {/* Real-time V3 Active Sticker / Keyword Badge (renders real SVG/PNG when attached, directly clickable & draggable!) */}
+                {activeV3Clip && (() => {
+                  const isV3Selected = selectedClip?.id === activeV3Clip.id;
+                  const effX = isV3Selected ? coordX : activeV3Clip.rect.x;
+                  const effY = isV3Selected ? coordY : activeV3Clip.rect.y;
+                  const effW = isV3Selected ? coordW : activeV3Clip.rect.width;
+                  const isDefaultFull = Math.abs(effX) < 0.01 && Math.abs(effY) < 0.01 && effW >= 0.95;
+                  return (
+                    <div
+                      onPointerDown={(e) => startMonitorOverlayDrag(e, "move", activeV3Clip)}
+                      style={
+                        isDefaultFull
+                          ? { right: "12px", top: "40px" }
+                          : {
+                              left: `${(effX + 0.5) * 100}%`,
+                              top: `${(effY + 0.5) * 100}%`,
+                              width: activeV3StickerUrl ? `${Math.max(14, Math.min(60, effW * 100))}%` : undefined,
+                              transform: "translate(-50%, -50%)",
+                            }
+                      }
+                      className={`absolute z-30 cursor-grab active:cursor-grabbing select-none rounded transition-shadow ${
+                        isV3Selected ? "ring-2 ring-rose-400 shadow-[0_0_16px_rgba(251,113,133,0.45)]" : "hover:ring-1 hover:ring-rose-300"
+                      }`}
+                      title="点击选中 V3 轨道贴纸/红章片段，按住拖动位置"
+                    >
+                      {activeV3StickerUrl ? (
+                        <img
+                          src={activeV3StickerUrl}
+                          alt={activeV3Clip.name}
+                          className="w-full h-auto max-h-28 object-contain drop-shadow-lg pointer-events-none"
+                        />
+                      ) : (
+                        <div className="rounded bg-amber-400 text-slate-950 font-black text-xs px-2.5 py-1 shadow-lg border border-slate-950 whitespace-nowrap">
+                          {String((activeV3Clip.metadata as Record<string, unknown>)?.text || activeV3Clip.name)}
+                        </div>
+                      )}
+                      {isV3Selected && (
+                        <div
+                          onPointerDown={(e) => startMonitorOverlayDrag(e, "resize", activeV3Clip)}
+                          className="absolute -right-1.5 -bottom-1.5 h-3 w-3 rounded-sm bg-rose-400 border border-slate-950 cursor-nwse-resize"
+                          title="拖拽缩放贴纸大小"
+                        />
                       )}
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
+
+                {/* Real-time V4 Active Subtitle Bar (clickable to select V4 subtitle clip & edit text immediately!) */}
+                {(activeV4Clip || activeRow?.subtitle) && (() => {
+                  const isV4Selected = Boolean(activeV4Clip && selectedClip?.id === activeV4Clip.id);
+                  return (
+                    <div
+                      onClick={(e) => {
+                        if (activeV4Clip) {
+                          e.stopPropagation();
+                          selectClipAndReveal(activeV4Clip);
+                        }
+                      }}
+                      className="absolute inset-x-3 bottom-3 z-30 flex justify-center pointer-events-auto"
+                    >
+                      <div
+                        className={`rounded bg-black/80 px-3 py-1 text-center text-xs font-bold text-white shadow-lg max-w-[94%] line-clamp-2 cursor-pointer transition-all ${
+                          isV4Selected
+                            ? "border-2 border-violet-400 ring-2 ring-violet-400/40"
+                            : "border border-white/15 hover:border-violet-300/70"
+                        }`}
+                        title={activeV4Clip ? "点击选中 V4 字幕轨道并在右侧直接改错别字" : undefined}
+                      >
+                        {String(
+                          (activeV4Clip?.metadata as Record<string, unknown> | undefined)?.text ||
+                            activeV4Clip?.name ||
+                            activeRow?.subtitle ||
+                            ""
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
                 {showSafeZone && (
                   <div
                     className={`pointer-events-none absolute border-2 border-dashed rounded transition-colors z-20 ${
@@ -1936,37 +2183,6 @@ export const NleWorkspaceView: React.FC<Props> = ({
                       </div>
                     )}
                   </div>
-                )}
-
-                {/* Draggable & Corner-Resizable Interactive Overlay Handle (only when paused & visual overlay selected) */}
-                {!isPlaying && selectedClip && (selectedClip.track_id === "V2" || selectedClip.track_id === "V3") && (
-                <div
-                  onPointerDown={(e) => startMonitorOverlayDrag(e, "move")}
-                  style={{
-                    left: `${(coordX + 0.5) * 100}%`,
-                    top: `${(coordY + 0.5) * 100}%`,
-                    width: `${Math.max(14, Math.min(72, coordW * 100))}%`,
-                    transform: "translate(-50%, -50%)",
-                  }}
-                  className={`absolute z-30 cursor-grab active:cursor-grabbing rounded-md border-2 px-2.5 py-1.5 text-center shadow-2xl select-none ${
-                    overlayCollidesFace
-                      ? "border-rose-400 bg-rose-600/90 text-white"
-                      : "border-emerald-300 bg-slate-950/85 text-amber-300"
-                  }`}
-                  title="鼠标按住拖动位置，拖右下角手柄缩放大小"
-                >
-                  <div className="text-[10px] font-mono opacity-80">
-                    ✥ 拖放叠加层 ({coordX.toFixed(2)}, {coordY.toFixed(2)})
-                  </div>
-                  <div className="text-xs font-black truncate">
-                    {selectedClip ? selectedClip.name : "核心痛点 · 贴纸/画中画"}
-                  </div>
-                  <div
-                    onPointerDown={(e) => startMonitorOverlayDrag(e, "resize")}
-                    className="absolute -right-1.5 -bottom-1.5 h-3.5 w-3.5 rounded-sm bg-emerald-400 border border-slate-950 cursor-nwse-resize"
-                    title="拖拽缩放尺寸"
-                  />
-                </div>
                 )}
 
                 {!effectiveVideoUrl && (
@@ -2100,14 +2316,66 @@ export const NleWorkspaceView: React.FC<Props> = ({
                 </Button>
               </div>
             )}
+            {selectedClip && (
+              <div className="space-y-2 rounded-md border border-border bg-bg-2/70 p-2.5">
+                <div className="text-[11px] font-semibold text-fg-2 flex items-center justify-between">
+                  <span>⏱ 精确起止时间 (秒)</span>
+                  <span className="font-mono text-[10px] text-cyan-300">{selectedClip.track_id}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <label className="text-[10px] text-fg-3">
+                    开始 (s)
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      value={clipStartDraft}
+                      onChange={(e) => setClipStartDraft(e.target.value)}
+                      className="h-6 mt-0.5 px-1.5 font-mono text-[11px] bg-bg-1 border-border"
+                    />
+                  </label>
+                  <label className="text-[10px] text-fg-3">
+                    时长 (s)
+                    <Input
+                      type="number"
+                      step="0.1"
+                      min="0.1"
+                      value={clipDurDraft}
+                      onChange={(e) => setClipDurDraft(e.target.value)}
+                      className="h-6 mt-0.5 px-1.5 font-mono text-[11px] bg-bg-1 border-border"
+                    />
+                  </label>
+                </div>
+                <Button size="sm" variant="outline" className="h-6 w-full text-[11px]" onClick={() => void handleSaveClipTiming()} disabled={!project}>
+                  应用精确时间
+                </Button>
+                {(selectedClip.media_type === "audio" || selectedClip.media_type === "video") && (
+                  <div className="pt-1 border-t border-border/60 space-y-1">
+                    <div className="flex items-center justify-between text-[10px] text-fg-3">
+                      <span>🔊 片段音量</span>
+                      <span className="font-mono text-fg">{Math.round(clipVolumeDraft * 100)}%</span>
+                    </div>
+                    <Slider
+                      value={[clipVolumeDraft]}
+                      min={0}
+                      max={2}
+                      step={0.05}
+                      onValueChange={([v]) => setClipVolumeDraft(v)}
+                      onValueCommit={([v]) => void handleSaveClipVolume(v)}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="space-y-2">
-              <div className="text-[11px] font-semibold text-fg-2">比例坐标系 [-0.5, 0.5] (支持画布直接拖拽)</div>
+              <div className="text-[11px] font-semibold text-fg-2">比例坐标系 [-0.5, 0.5] (松手自动保存)</div>
               {(
                 [
-                  { label: "X", val: coordX, set: setCoordX, min: -0.5, max: 0.5 },
-                  { label: "Y", val: coordY, set: setCoordY, min: -0.5, max: 0.5 },
-                  { label: "W", val: coordW, set: setCoordW, min: 0.1, max: 1.0 },
-                  { label: "H", val: coordH, set: setCoordH, min: 0.1, max: 1.0 },
+                  { label: "X", key: "x" as const, val: coordX, set: setCoordX, min: -0.5, max: 0.5 },
+                  { label: "Y", key: "y" as const, val: coordY, set: setCoordY, min: -0.5, max: 0.5 },
+                  { label: "W", key: "width" as const, val: coordW, set: setCoordW, min: 0.1, max: 1.0 },
+                  { label: "H", key: "height" as const, val: coordH, set: setCoordH, min: 0.1, max: 1.0 },
                 ] as const
               ).map((item) => (
                 <div key={item.label} className="grid grid-cols-[20px_1fr_58px] items-center gap-2">
@@ -2118,6 +2386,14 @@ export const NleWorkspaceView: React.FC<Props> = ({
                     max={item.max}
                     step={0.05}
                     onValueChange={([v]) => item.set(v)}
+                    onValueCommit={([v]) => {
+                      if (project && selectedClip) {
+                        void videolabApi
+                          .updateClip(project.project_id, selectedClip.id, { [item.key]: v })
+                          .then((res) => onProjectChange(res.project))
+                          .catch(() => {});
+                      }
+                    }}
                   />
                   <Input
                     value={item.val.toFixed(2)}
@@ -2129,13 +2405,13 @@ export const NleWorkspaceView: React.FC<Props> = ({
             </div>
 
             <div className="space-y-1.5 pt-2 border-t border-border">
-              <div className="text-[11px] font-semibold text-fg-2">Vibe Motion 四质感选择</div>
+              <div className="text-[11px] font-semibold text-fg-2">Vibe Motion 四质感选择 (写入选中片段)</div>
               <div className="grid grid-cols-2 gap-1.5">
                 {(["2d_canvas", "spring_ui", "camera_3d", "shader_fx"] as MotionTexture[]).map((tex) => (
                   <button
                     key={tex}
                     type="button"
-                    onClick={() => setInspectorTex(tex)}
+                    onClick={() => void handleSaveClipTexture(tex)}
                     className={`rounded border px-2 py-1.5 font-mono text-[11px] ${
                       inspectorTex === tex
                         ? "border-accent bg-selected text-accent font-semibold"
@@ -2317,6 +2593,17 @@ export const NleWorkspaceView: React.FC<Props> = ({
                         <span className={`truncate flex-1 ml-1 ${tr.muted ? "text-fg-3/60" : "text-fg-3"}`}>{tr.role}</span>
                         <button
                           type="button"
+                          onClick={() => void handleToggleTrackLock(tr.id, !("locked" in tr && tr.locked))}
+                          disabled={!project}
+                          className={`rounded px-1 py-0.5 text-[10px] shrink-0 ${
+                            "locked" in tr && tr.locked ? "bg-amber-500/20 text-amber-300" : "text-fg-3 hover:bg-bg-2 hover:text-fg"
+                          }`}
+                          title={"locked" in tr && tr.locked ? "解锁此轨道" : "锁定此轨道防止误操作"}
+                        >
+                          {"locked" in tr && tr.locked ? "🔒" : "🔓"}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => void handleToggleTrackMute(tr.id, !tr.muted)}
                           disabled={!project}
                           className={`rounded px-1 py-0.5 text-[10px] shrink-0 ${
@@ -2341,9 +2628,11 @@ export const NleWorkspaceView: React.FC<Props> = ({
                           const isSel = selectedClip?.id === cl.id;
                           const isSnappedLive = Boolean(live && snapGuide);
                           const barCount = Math.min(48, Math.max(12, Math.round(widthPct * 0.7)));
+                          const showResizeHandles = widthPct >= 3.5 || isSel;
                           return (
                             <div
                               key={cl.id}
+                              data-clip-id={cl.id}
                               onPointerDown={(e) => startClipDrag(e, cl, "move")}
                               style={{ left: `${leftPct}%`, width: `${Math.min(100 - leftPct, widthPct)}%` }}
                               className={`group absolute top-1 bottom-1 rounded border overflow-hidden px-2 text-left text-[11px] font-medium text-white truncate flex items-center cursor-grab active:cursor-grabbing select-none ${
@@ -2374,15 +2663,19 @@ export const NleWorkspaceView: React.FC<Props> = ({
                                   })}
                                 </div>
                               )}
-                              <div
-                                onPointerDown={(e) => startClipDrag(e, cl, "resize-l")}
-                                className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 group-hover:bg-white/60 rounded-l z-10"
-                              />
+                              {showResizeHandles && (
+                                <div
+                                  onPointerDown={(e) => startClipDrag(e, cl, "resize-l")}
+                                  className="absolute left-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 group-hover:bg-white/60 rounded-l z-10"
+                                />
+                              )}
                               <span className="relative z-10 truncate pointer-events-none drop-shadow">{cl.name}</span>
-                              <div
-                                onPointerDown={(e) => startClipDrag(e, cl, "resize-r")}
-                                className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 group-hover:bg-white/60 rounded-r z-10"
-                              />
+                              {showResizeHandles && (
+                                <div
+                                  onPointerDown={(e) => startClipDrag(e, cl, "resize-r")}
+                                  className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize bg-white/0 group-hover:bg-white/60 rounded-r z-10"
+                                />
+                              )}
                             </div>
                           );
                         })}

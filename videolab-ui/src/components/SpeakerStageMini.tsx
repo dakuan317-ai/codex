@@ -20,9 +20,28 @@ export const SpeakerStageMini: React.FC<Props> = ({ row, isPortrait, hasAlpha, o
   const layout = row.speaker_layout || "fullscreen";
   const isHidden = layout === "hidden";
   const shape = row.speaker_shape || (hasAlpha && layout !== "split" ? "cutout" : layout === "fullscreen" ? "full" : "rounded");
-  const spkX = typeof row.speaker_x === "number" ? row.speaker_x : 50;
-  const spkY = typeof row.speaker_y === "number" ? row.speaker_y : 50;
-  const spkScale = typeof row.speaker_scale === "number" ? row.speaker_scale : layout === "fullscreen" ? 1.0 : 0.4;
+  const rawX = typeof row.speaker_x === "number" ? row.speaker_x : 50;
+  const rawY = typeof row.speaker_y === "number" ? row.speaker_y : 50;
+  const rawScale = typeof row.speaker_scale === "number" ? row.speaker_scale : layout === "fullscreen" ? 1.0 : 0.4;
+  const isDefaultCoords = rawX === 50 && rawY === 50 && Math.abs(rawScale - 1.0) < 0.01;
+  const spkX =
+    isDefaultCoords && layout === "pip_bottom_left"
+      ? 24
+      : isDefaultCoords && layout === "pip_bottom_right"
+        ? 77
+        : rawX;
+  const spkY =
+    isDefaultCoords && (layout === "pip_bottom_left" || layout === "pip_bottom_right")
+      ? 68
+      : isDefaultCoords && layout === "split"
+        ? 74
+        : rawY;
+  const spkScale =
+    isDefaultCoords && (layout === "pip_bottom_left" || layout === "pip_bottom_right")
+      ? 0.36
+      : isDefaultCoords && layout === "split"
+        ? 0.55
+        : rawScale;
   const spkOutline = Boolean(row.speaker_outline);
 
   const updatePosFromEvent = (clientX: number, clientY: number) => {

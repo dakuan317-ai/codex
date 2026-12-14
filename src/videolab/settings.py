@@ -490,16 +490,33 @@ def test_settings_connections(
 
     # 5. Cloud Matting API checks (fal.ai Bria VRMBG / Replicate RVM / Custom HTTP)
     if s.fal_api_key.strip():
+        fal_key = s.fal_api_key.strip()
         try:
-            r = httpx.get(
-                "https://rest.alpha.fal.ai/tokens/current",
-                headers={"Authorization": f"Key {s.fal_api_key.strip()}"},
+            r = httpx.post(
+                "https://rest.alpha.fal.ai/storage/auth/token",
+                params={"storage_type": "fal-cdn-v3"},
+                headers={"Authorization": f"Key {fal_key}", "Content-Type": "application/json"},
+                json={},
                 timeout=8,
             )
+            if r.status_code in (404, 405):
+                r = httpx.get(
+                    "https://api.fal.ai/v1/models",
+                    params={"limit": 1},
+                    headers={"Authorization": f"Key {fal_key}"},
+                    timeout=8,
+                )
+            ok_fal = r.status_code == 200
+            if ok_fal:
+                fal_msg = "fal.ai 密钥有效（云端抠像 Bria 3.0 & 数字人可用）"
+            elif r.status_code in (401, 403):
+                fal_msg = f"fal.ai 密钥无效或已吊销 (HTTP {r.status_code})，请检查 FAL_KEY 是否完整"
+            else:
+                fal_msg = f"fal.ai 响应 HTTP {r.status_code}"
             results["fal_bria"] = {
-                "ok": r.status_code == 200,
+                "ok": ok_fal,
                 "status_code": r.status_code,
-                "message": "fal.ai Bria VRMBG 3.0 密钥有效" if r.status_code == 200 else f"fal.ai 响应 HTTP {r.status_code}",
+                "message": fal_msg,
             }
         except Exception as exc:
             results["fal_bria"] = {"ok": False, "message": f"fal.ai 网络不可达：{exc}"}

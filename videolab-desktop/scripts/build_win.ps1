@@ -141,10 +141,26 @@ Copy-Item -Force "package.json" "$ResDir\studio\package.json"
 if (Test-Path "remotion.config.ts") {
   Copy-Item -Force "remotion.config.ts" "$ResDir\studio\remotion.config.ts"
 }
+if (Test-Path "tsconfig.json") {
+  Copy-Item -Force "tsconfig.json" "$ResDir\studio\tsconfig.json"
+}
 New-Item -ItemType Directory -Force -Path "$ResDir\studio\public" | Out-Null
 if (Test-Path "public\grain_256.png") {
   Copy-Item -Force "public\grain_256.png" "$ResDir\studio\public\grain_256.png"
 }
+Pop-Location
+
+Write-Host "=== 5b. Smoke-testing packaged Remotion Studio still render on Windows ==="
+$SmokeStill = Join-Path $env:TEMP "videolab-smoke-still.png"
+if (Test-Path $SmokeStill) { Remove-Item -Force $SmokeStill }
+Push-Location "$ResDir\studio"
+& "$ResDir\node\node.exe" "$ResDir\studio\node_modules\@remotion\cli\remotion-cli.js" still "$ResDir\studio\dist-bundle" VideoLabPortrait "$SmokeStill" --frame 15
+Assert-LastExit "packaged remotion still smoke test"
+if (-not (Test-Path $SmokeStill) -or ((Get-Item $SmokeStill).Length -lt 5000)) {
+  throw "Packaged Remotion still smoke test produced missing or empty PNG!"
+}
+Remove-Item -Force $SmokeStill -ErrorAction SilentlyContinue
+Write-Host "SMOKE REMOTION STILL OK!"
 Pop-Location
 
 Write-Host "=== 6. Build Electron NSIS Windows Installer (.exe) ==="

@@ -1229,11 +1229,50 @@ async def upload_and_analyze_user_asset(file: UploadFile = File(...)) -> dict[st
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+class DirectorRulesReq(BaseModel):
+    segments: list[dict[str, Any]] = Field(default_factory=list)
+    user_assets: list[dict[str, Any]] = Field(default_factory=list)
+    planning_table: VisualPlanningTable | None = None
+    style_rules: StyleRulePack | None = None
+    director_instruction: str = ""
+
+
+@app.get("/api/videolab/studio/manifest")
+def get_studio_manifest_endpoint() -> dict[str, Any]:
+    """Return the live Studio Capability & Asset Manifest so frontend & AI Brain share one source of truth."""
+    from .ai_pipeline import build_studio_manifest
+
+    settings = load_settings(VIDEOLAB_ROOT)
+    return build_studio_manifest(workspace_dir=VIDEOLAB_ROOT, settings=settings)
+
+
+@app.post("/api/videolab/ai/director-rules")
+def ai_director_rules_endpoint(req: DirectorRulesReq) -> dict[str, Any]:
+    """Step 3a: AI Brain reads the full polished script + Studio Manifest and drafts editable per-video Director Rules."""
+    try:
+        from .ai_pipeline import draft_director_rules
+
+        settings = load_settings(VIDEOLAB_ROOT)
+        rules, trace = draft_director_rules(
+            segments=req.segments or None,
+            user_assets=req.user_assets or (req.planning_table.user_assets if req.planning_table else None),
+            table=req.planning_table,
+            style_rules=req.style_rules,
+            director_instruction=req.director_instruction,
+            workspace_dir=VIDEOLAB_ROOT,
+            settings=settings,
+        )
+        return {"director_rules": rules, "trace": trace}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 class DirectorPlanReq(BaseModel):
     planning_table: VisualPlanningTable
     segments: list[dict[str, Any]] = Field(default_factory=list)
     user_assets: list[dict[str, Any]] = Field(default_factory=list)
     director_instruction: str = ""
+    director_rules: dict[str, Any] = Field(default_factory=dict)
     revise_mode: bool = False
     auto_fetch_broll: bool = True
 
@@ -1249,6 +1288,7 @@ def ai_director_plan_endpoint(req: DirectorPlanReq) -> dict[str, Any]:
             segments=req.segments or None,
             user_assets=req.user_assets or req.planning_table.user_assets,
             director_instruction=req.director_instruction,
+            director_rules=req.director_rules or req.planning_table.director_rules or None,
             revise_mode=req.revise_mode,
             auto_fetch_broll=req.auto_fetch_broll,
             workspace_dir=VIDEOLAB_ROOT,
@@ -1385,6 +1425,9 @@ def matte_portrait_endpoint(req: PortraitMattingReq) -> dict[str, Any]:
         )
         rel = out_webm.relative_to(VIDEOLAB_ROOT).as_posix()
         res["download_url"] = _files_url(rel)
+        res["start_sec"] = float(req.start_sec or 0.0)
+        res["end_sec"] = float(req.end_sec or 0.0)
+        res["is_partial_segment"] = bool((req.end_sec or 0.0) > (req.start_sec or 0.0) + 0.05)
         return res
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
@@ -1915,7 +1958,7 @@ class PreviewFrameReq(BaseModel):
 
 @app.post("/api/videolab/planning/preview-frame")
 def preview_planning_frame(req: PreviewFrameReq) -> dict[str, Any]:
-    """Render a 3-second WYSIWYG single PNG frame of any Planning Table row via `remotion still`."""
+    """Render a fast WYSIWYG single PNG frame of any Planning Table row via `remotion still`."""
     from .render_bridge import render_videolab_still
 
     try:
@@ -1928,16 +1971,23 @@ def preview_planning_frame(req: PreviewFrameReq) -> dict[str, Any]:
             sticker_src=sticker_src,
             workspace_dir=VIDEOLAB_ROOT,
         )
-        target_row = next((r for r in req.table.rows if r.row_id == req.row_id), req.table.rows[0] if req.table.rows else None)
-        if target_row:
-            mid_t = (
-                target_row.trigger_time + 0.25
-                if (target_row.trigger_time > target_row.start and target_row.trigger_time + 0.25 < target_row.end)
-                else (target_row.start + target_row.end) / 2.0
-            )
+        # Resolve exact snapped scene from sb.scenes matching req.row_id so preview frame NEVER lands on adjacent scene!
+        row_idx = next((i for i, r in enumerate(req.table.rows) if r.row_id == req.row_id), 0)
+        target_scene = sb.scenes[row_idx] if 0 <= row_idx < len(sb.scenes) else (sb.scenes[0] if sb.scenes else None)
+        target_row = req.table.rows[row_idx] if 0 <= row_idx < len(req.table.rows) else None
+        if target_scene:
+            sc_s = float(target_scene.start)
+            sc_e = float(target_scene.end)
+            trig_t = float(target_row.trigger_time) if target_row else sc_s
+            if sc_s + 0.1 < trig_t + 0.25 < sc_e - 0.1:
+                mid_t = trig_t + 0.25
+            else:
+                mid_t = sc_s + (sc_e - sc_s) * 0.5
+            min_f = int(round(sc_s * sb.fps))
+            max_f = max(min_f, int(round(sc_e * sb.fps)) - 1)
+            frame_idx = max(min_f, min(max_f, int(round(mid_t * sb.fps))))
         else:
-            mid_t = 0.6
-        frame_idx = max(0, int(round(mid_t * sb.fps)))
+            frame_idx = 18
         run_id = uuid.uuid4().hex[:8]
         work_dir = VIDEOLAB_ROOT / "previews" / run_id
         out_png = work_dir / f"row_{req.row_id}.png"
@@ -1960,6 +2010,8 @@ class CoverGenerateReq(BaseModel):
     badge_text: str = "干货实测"
     style_preset: StylePresetId = "magazine_collage"
     author_tag: str = ""
+    mode: str = "auto"  # auto | ai_bg_composite | ai_direct | local_editorial
+    ai_prompt: str = ""
 
     @field_validator('portrait_media', mode="before")
     @classmethod
@@ -1969,7 +2021,7 @@ class CoverGenerateReq(BaseModel):
 
 @app.post("/api/videolab/cover/generate")
 def generate_cover_endpoint(req: CoverGenerateReq) -> dict[str, Any]:
-    """One-click viral cover PNG generator (9:16 Douyin / 3:4 Xiaohongshu / 16:9 Bilibili)."""
+    """One-click viral AI cover PNG generator (9:16 Douyin / 3:4 Xiaohongshu / 16:9 Bilibili)."""
     from .director_pro import generate_viral_cover_png
 
     try:
@@ -1986,6 +2038,9 @@ def generate_cover_endpoint(req: CoverGenerateReq) -> dict[str, Any]:
             badge_text=req.badge_text,
             style_preset=req.style_preset,
             author_tag=req.author_tag or cfg.brand_author_tag,
+            mode=req.mode,
+            ai_prompt=req.ai_prompt,
+            workspace_dir=VIDEOLAB_ROOT,
         )
         rel = out_png.relative_to(VIDEOLAB_ROOT).as_posix()
         res["download_url"] = _files_url(rel)
@@ -2201,6 +2256,9 @@ def matte_portrait_async(req: PortraitMattingReq) -> dict[str, Any]:
         rel = out_webm.relative_to(VIDEOLAB_ROOT).as_posix()
         res["download_url"] = _files_url(rel)
         res["has_real_alpha"] = bool(out_webm.exists() and _probe_has_alpha(out_webm))
+        res["start_sec"] = float(req.start_sec or 0.0)
+        res["end_sec"] = float(req.end_sec or 0.0)
+        res["is_partial_segment"] = bool((req.end_sec or 0.0) > (req.start_sec or 0.0) + 0.05)
         preview_png = VIDEOLAB_ROOT / "matting" / f"portrait_{run_id}_preview.png"
         try:
             subprocess.run(

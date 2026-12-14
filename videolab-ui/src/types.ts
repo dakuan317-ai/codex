@@ -152,6 +152,29 @@ export interface PlanningRow {
   data: Record<string, unknown>;
 }
 
+export interface AlphaSegment {
+  start: number;
+  end: number;
+  alpha_video: string;
+  preview_url?: string;
+  provider?: string;
+}
+
+export interface DirectorRules {
+  content_genre?: string;
+  visual_tone?: string;
+  recommended_style_preset?: string;
+  recommended_bgm_mood?: string;
+  pacing_strategy?: string;
+  matting_plan?: string;
+  broll_strategy?: string;
+  cover_art_direction?: string;
+  allowed_components?: string[];
+  avoid_components?: string[];
+  rules_summary?: string;
+  generated_by?: string;
+}
+
 export interface VisualPlanningTable {
   title: string;
   fps: number;
@@ -171,6 +194,8 @@ export interface VisualPlanningTable {
   face_box?: FaceSafeZone | null;
   style_rules?: StyleRulePack | null;
   director_plan_summary?: string;
+  director_rules?: DirectorRules | null;
+  alpha_segments?: AlphaSegment[];
   chapters?: string[];
   user_assets?: UserMediaAsset[];
   /** v1.2.1: media + mix persisted on the table so tab switches never lose voice/speaker */
@@ -472,6 +497,7 @@ export interface FaceSafeZone {
 export interface MattingResult {
   alpha_video: string;
   download_url: string;
+  preview_url?: string;
   engine_used: string;
   cloud_provider?: string;
   fallback_reason?: string;
@@ -480,8 +506,12 @@ export interface MattingResult {
   height: number;
   fps: number;
   has_alpha: boolean;
+  has_real_alpha?: boolean;
   frame_count: number;
   sliced_segment?: [number, number] | null;
+  start_sec?: number;
+  end_sec?: number;
+  is_partial_segment?: boolean;
   billed_duration_sec?: number;
   cost_saved_pct?: number;
 }

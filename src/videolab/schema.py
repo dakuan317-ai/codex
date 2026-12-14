@@ -250,9 +250,11 @@ class VisualPlanningTable(BaseModel):
     subtitle_style: Literal["stroke", "pill", "magazine"] = "stroke"
     face_box: dict[str, Any] | None = None
     style_rules: StyleRulePack | None = None
+    director_rules: dict[str, Any] | None = None
     director_plan_summary: str = ""
     chapters: list[str] = Field(default_factory=list)
     user_assets: list[dict[str, Any]] = Field(default_factory=list)
+    alpha_segments: list[dict[str, Any]] = Field(default_factory=list)
     speaker_src: str = ""
     raw_speaker_src: str = ""
     audio_src: str = ""
@@ -337,6 +339,9 @@ class VideoLabScene(BaseModel):
     speaker_scale: float = 1.0
     speaker_shape: SpeakerShape = "full"
     speaker_outline: bool = False
+    speaker_override_src: str = ""
+    speaker_override_has_alpha: bool = False
+    speaker_override_start_sec: float = 0.0
     title: str = ""
     subtitle: str = ""
     badge: str = ""

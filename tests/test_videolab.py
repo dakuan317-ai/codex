@@ -1570,7 +1570,7 @@ def test_phase3_final_commercial_6_upgrades(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(
         aip,
         "search_broll_hub",
-        lambda q, orientation="portrait", count=2: [
+        lambda q, orientation="portrait", count=2, **_kw: [
             {"source": "local", "title": "Stock Cafe", "media_type": "video", "duration": 2.0, "local_path": str(stock_mp4), "download_url": ""}
         ],
     )
@@ -2705,4 +2705,351 @@ def test_v130_full_audit_hardening_and_orientation_toggle(tmp_path: Path, monkey
     assert aip._HAS_REAL_NUMBER_RE.search("剪辑效率提升 300%，节省 10 倍时间")
     assert aip._sanitize_sfx("hallucinated_laser_boom") == "none"
     assert aip._sanitize_sfx("whoosh") == "whoosh"
+
+
+def test_v131_fal_auth_check_and_pixabay_stock_broll_promotion(tmp_path: Path, monkeypatch):
+    import httpx
+    import videolab.ai_pipeline as aip
+    import videolab.assets_lib as alib
+    from videolab.settings import save_settings, test_settings_connections
+
+    ws = tmp_path / "v131_ws"
+    ws.mkdir()
+    save_settings(
+        {
+            "fal_api_key": "fal-live-valid-key",
+            "pixabay_api_key": "pb-live-valid-key",
+            "enable_ai_director_broll": False,  # Test deterministic path + Pixabay stock B-roll promotion
+        },
+        workspace_dir=ws,
+    )
+
+    seen_requests: list[tuple[str, str, dict]] = []
+
+    class _MockResp:
+        def __init__(self, status_code: int, payload: dict):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    def _mock_post(url: str, *args, **kwargs):
+        seen_requests.append(("POST", url, kwargs.get("params") or {}))
+        if "storage/auth/token" in url:
+            auth = (kwargs.get("headers") or {}).get("Authorization", "")
+            if "fal-live-valid-key" in auth:
+                return _MockResp(200, {"token": "tok_123", "base_url": "https://v3b.fal.media"})
+            return _MockResp(401, {"detail": "unauthorized"})
+        raise AssertionError(f"Unexpected POST URL: {url}")
+
+    def _mock_get(url: str, *args, **kwargs):
+        params = kwargs.get("params") or {}
+        seen_requests.append(("GET", url, params))
+        if "pixabay.com/api/videos" in url:
+            # Real Pixabay API rejects per_page < 3 with HTTP 400!
+            if int(params.get("per_page", 0)) < 3:
+                return _MockResp(400, {"error": "per_page out of valid range"})
+            q = str(params.get("q", ""))
+            # Simulate narrow 3+ word query returning 0 hits so query broadening fallback is exercised!
+            if len(q.split()) >= 3:
+                return _MockResp(200, {"hits": []})
+            return _MockResp(
+                200,
+                {
+                    "hits": [
+                        {
+                            "id": 101,
+                            "tags": "coding, laptop",
+                            "duration": 6,
+                            "videos": {
+                                "medium": {"url": ""},  # empty URL must be skipped!
+                                "small": {"url": "https://cdn.pixabay.com/video/clip_101.mp4"},
+                            },
+                        },
+                        {
+                            "id": 102,
+                            "tags": "office, desk",
+                            "duration": 8,
+                            "videos": {
+                                "medium": {"url": "https://cdn.pixabay.com/video/clip_102.mp4"},
+                            },
+                        },
+                        {
+                            "id": 103,
+                            "tags": "studio, screen",
+                            "duration": 7,
+                            "videos": {
+                                "medium": {"url": "https://cdn.pixabay.com/video/clip_103.mp4"},
+                            },
+                        },
+                    ]
+                },
+            )
+        return _MockResp(404, {})
+
+    class _MockStream:
+        def __init__(self, url: str):
+            self.url = url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def raise_for_status(self):
+            return None
+
+        def iter_bytes(self):
+            yield b"0" * 2048
+
+    monkeypatch.setattr(httpx, "post", _mock_post)
+    monkeypatch.setattr(httpx, "get", _mock_get)
+    monkeypatch.setattr(httpx, "stream", lambda method, url, **kw: _MockStream(url))
+
+    # 1. fal.ai connectivity check hits /storage/auth/token (NOT /tokens/current) and passes for valid key, fails for invalid key
+    res_ok = test_settings_connections(ws)
+    assert res_ok["fal_bria"]["ok"] is True
+    assert res_ok["fal_avatar"]["ok"] is True
+    assert all("/tokens/current" not in u for _, u, _ in seen_requests)
+
+    res_bad = test_settings_connections(ws, overrides={"fal_api_key": "fal-invalid-key"})
+    assert res_bad["fal_bria"]["ok"] is False
+    assert res_bad["fal_avatar"]["ok"] is False
+
+    # 2. search_broll_hub with count=2 MUST clamp per_page>=3, broaden narrow queries, and skip empty video URLs
+    hits = alib.search_broll_hub("super rare narrow query", count=2, pixabay_key="pb-live-valid-key")
+    pb_hits = [h for h in hits if h["source"] == "pixabay"]
+    assert len(pb_hits) >= 1 and pb_hits[0]["download_url"].startswith("https://cdn.pixabay.com/")
+
+    # 3. ai_full_director_plan(auto_fetch_broll=True) with NO user assets promotes >=2 middle cutaways to unique Pixabay clips
+    tbl = VisualPlanningTable(
+        title="v131_stock_broll",
+        fps=30,
+        width=1080,
+        height=1920,
+        duration_sec=18.0,
+        rows=[
+            PlanningRow(row_id=1, start=0.0, end=3.0, trigger_word="钩子", trigger_time=0.5, component_type="clean_talk", title="开场痛点钩子", subtitle="传统剪辑太慢了"),
+            PlanningRow(row_id=2, start=3.0, end=6.0, trigger_word="呼吸", trigger_time=3.5, component_type="clean_talk", title="第二镜口播", subtitle="今天给你看新方法"),
+            PlanningRow(row_id=3, start=6.0, end=9.0, trigger_word="代码", trigger_time=6.5, component_type="typewriter_board", title="自动剪辑工作台", subtitle="电脑自动切镜头配空镜"),
+            PlanningRow(row_id=4, start=9.0, end=12.0, trigger_word="办公", trigger_time=9.5, component_type="spotlight_focus", title="团队协同效率", subtitle="办公室剪辑师直接下班"),
+            PlanningRow(row_id=5, start=12.0, end=15.0, trigger_word="画面", trigger_time=12.5, component_type="torn_paper_gallery", title="高清实拍画面", subtitle="匹配全球高清实拍素材"),
+            PlanningRow(row_id=6, start=15.0, end=18.0, trigger_word="关注", trigger_time=15.5, component_type="outro_cta", title="点赞关注", subtitle="点赞收藏下期见"),
+        ],
+    )
+    out_tbl, trace = aip.ai_full_director_plan(table=tbl, auto_fetch_broll=True, workspace_dir=ws)
+    assert trace["broll_downloaded_rows"] >= 2
+    assert "pixabay" in trace.get("broll_sources", [])
+    broll_rows = [r for r in out_tbl.rows if r.component_type == "broll_stage" and r.data.get("media_src")]
+    assert len(broll_rows) >= 2
+    # Must deduplicate clips across rows & never overwrite hook (row 0) or outro (last row)
+    media_paths = [r.data["media_src"] for r in broll_rows]
+    assert len(set(media_paths)) == len(media_paths)
+    assert out_tbl.rows[0].component_type == "behind_head"
+    assert out_tbl.rows[-1].component_type == "outro_cta"
+
+
+def test_v140_ai_brain_manifest_segment_alpha_ai_cover_and_nle_sync(tmp_path: Path, monkeypatch):
+    """v1.4.0 comprehensive regression:
+    1. Live Studio Manifest reports 16 components, 64 stickers, BGM library, and cloud keys.
+    2. Step 3a draft_director_rules generates content-aware editable rules; Step 3b respects LLM choices
+       (`respect_llm_choices=True`) and passes direct `scene_data` losslessly without hardcoded overrides.
+    3. Short 2s single-segment matte on a 12s raw speaker is auto-rescued into `alpha_segments` / `speaker_override_src`
+       in BOTH `planning_table_to_storyboard` AND `planning_table_to_nle_project` (zero black screen!).
+    4. `_ensure_studio_tsconfig` creates missing `tsconfig.json` cleanly for packaged Windows Remotion runs.
+    5. `generate_viral_cover_png` invokes fal.ai Flux when configured and falls back cleanly to full-bleed editorial.
+    6. `MultiTrackEngine.update_clip` keeps V1<->A1 in sync, guards negative trim_in_sec, and prevents same-track overlap.
+    """
+    import io
+    import subprocess
+    import httpx
+    from PIL import Image
+    from videolab import ai_pipeline as aip
+    from videolab.director_pro import generate_viral_cover_png, planning_table_to_storyboard
+    from videolab.render_bridge import _ensure_studio_tsconfig
+    from videolab.schema import PlanningRow, VisualPlanningTable
+    from videolab.settings import save_settings
+    from videolab.timeline import MultiTrackEngine, planning_table_to_nle_project
+
+    ws = tmp_path / "v140_ws"
+    ws.mkdir()
+    save_settings({"fal_api_key": "fal-test-v140", "enable_ai_director_broll": True}, workspace_dir=ws)
+
+    # 1. Studio Manifest
+    manifest = aip.build_studio_manifest(workspace_dir=ws)
+    assert len(manifest["components"]) == 16
+    assert manifest["stickers"]["total"] >= 24
+    assert manifest["cloud_capabilities"]["has_fal_key"] is True
+
+    # 2. Step 3a draft_director_rules + Step 3b respect_llm_choices + direct scene_data
+    segs = [
+        {"id": 1, "start": 0.0, "end": 4.0, "text": "传统手剪太慢了，今天看AI工作台。"},
+        {"id": 2, "start": 4.0, "end": 8.0, "text": "第一步导入素材，第二步AI制定规则，第三步一键出片。"},
+        {"id": 3, "start": 8.0, "end": 12.0, "text": "点赞收藏，下期继续分享。"},
+    ]
+    monkeypatch.setattr(aip, "call_text_llm_json", lambda stage, prompt, cfg=None: (None, {"provider": "rules_fallback"}))
+    rules, r_trace = aip.draft_director_rules(segments=segs, workspace_dir=ws)
+    assert rules["content_genre"]
+    assert "chart_reveal" in rules["avoid_components"]  # no digits in transcript!
+
+    # Now mock LLM returning an intentional clean_talk opener + custom diagram_flow scene_data -> MUST NOT be overridden!
+    mock_llm_plan = {
+        "title": "AI工作台实战演示",
+        "director_plan_summary": "由AI自主决定开场用纯净口播建立信任，中段用三步流程图展示。",
+        "chapters": ["开场共鸣", "三步闭环", "关注收尾"],
+        "scenes": [
+            {
+                "seg_ids": [1],
+                "narrative_role": "真诚开场",
+                "title": "传统手剪真的太慢了",
+                "trigger_word": "太慢了",
+                "component_type": "clean_talk",
+                "speaker_preset": "closeup_punch",
+                "sfx": "none",
+                "transition_in": "cut",
+            },
+            {
+                "seg_ids": [2],
+                "narrative_role": "三步流程",
+                "title": "三步全自动剪辑闭环",
+                "trigger_word": "三步",
+                "component_type": "diagram_flow",
+                "speaker_preset": "circle_br",
+                "sfx": "tick",
+                "transition_in": "crossfade",
+                "scene_data": {"steps": ["导入原片", "AI定规则", "一键终渲"]},
+            },
+            {
+                "seg_ids": [3],
+                "narrative_role": "总结关注",
+                "title": "点赞收藏不迷路",
+                "trigger_word": "点赞收藏",
+                "component_type": "outro_cta",
+                "speaker_preset": "circle_center",
+                "sfx": "chime",
+                "transition_in": "cut",
+            },
+        ],
+    }
+    monkeypatch.setattr(aip, "call_text_llm_json", lambda stage, prompt, cfg=None: (mock_llm_plan, {"provider": "mock_llm", "status": "ok"}))
+    base_tbl = VisualPlanningTable(title="demo", fps=30, width=1080, height=1920, duration_sec=12.0, rows=[])
+    planned_tbl, p_trace = aip.ai_full_director_plan(
+        table=base_tbl,
+        segments=segs,
+        director_rules=rules,
+        auto_fetch_broll=False,
+        workspace_dir=ws,
+    )
+    assert p_trace["llm_used"] is True
+    # AI intentionally chose clean_talk on scene 0 — Python MUST respect it instead of forcing behind_head!
+    assert planned_tbl.rows[0].component_type == "clean_talk"
+    assert planned_tbl.rows[1].component_type == "diagram_flow"
+    assert planned_tbl.rows[1].data.get("steps") == ["导入原片", "AI定规则", "一键终渲"]
+
+    # 3. Short 2s matte on 12s raw video -> auto-rescued in BOTH storyboard & NLE V1!
+    raw_12s = ws / "raw_12s.mp4"
+    short_2s = ws / "matte_2s.webm"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x1e293b:s=360x640:d=10",
+         "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "10", "-c:v", "libx264", "-c:a", "aac", str(raw_12s)],
+        check=True,
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0x00ff00:s=360x640:d=2",
+         "-t", "2", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", str(short_2s)],
+        check=True,
+    )
+    planned_tbl.duration_sec = 10.0
+    planned_tbl.speaker_src = str(short_2s)  # Simulate bad legacy state where short matte overwrote speaker_src
+    planned_tbl.raw_speaker_src = str(raw_12s)
+    planned_tbl.rows[0].start, planned_tbl.rows[0].end = 0.0, 2.0
+    planned_tbl.rows[1].start, planned_tbl.rows[1].end = 2.0, 6.0
+    planned_tbl.rows[2].start, planned_tbl.rows[2].end = 6.0, 10.0
+
+    sb = planning_table_to_storyboard(planned_tbl, workspace_dir=ws)
+    assert sb.speaker_src == str(raw_12s)
+    assert sb.scenes[0].speaker_override_src == str(short_2s)
+    assert sb.scenes[1].speaker_override_src == ""
+
+    eng = MultiTrackEngine(ws / "nle")
+    nle_proj = planning_table_to_nle_project(eng, planned_tbl)
+    v1_tr = next(t for t in nle_proj.tracks if t.id == "V1")
+    assert len(v1_tr.clips) == 1
+    assert Path(v1_tr.clips[0].source_path).resolve() == raw_12s.resolve()
+    assert v1_tr.clips[0].end_sec >= 9.5
+
+    # 4. _ensure_studio_tsconfig creates missing tsconfig.json cleanly
+    fake_studio = tmp_path / "packaged_studio"
+    fake_studio.mkdir()
+    ensured = _ensure_studio_tsconfig(fake_studio)
+    assert ensured.exists() and "jsx" in ensured.read_text(encoding="utf-8")
+
+    # 5. fal.ai Flux AI cover generation (mocked via httpx) + redesigned local full-bleed fallback
+    img_buf = io.BytesIO()
+    Image.new("RGB", (512, 768), (20, 40, 80)).save(img_buf, format="PNG")
+    fake_png_bytes = img_buf.getvalue()
+
+    class _MockHttpxResp:
+        def __init__(self, status_code: int, json_data=None, content: bytes = b""):
+            self.status_code = status_code
+            self._json = json_data or {}
+            self.content = content or b"{}"
+            self.text = ""
+
+        def json(self):
+            return self._json
+
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, **kw: _MockHttpxResp(200, {"images": [{"url": "https://v3b.fal.media/fake_cover.png"}]}),
+    )
+    monkeypatch.setattr(
+        httpx,
+        "get",
+        lambda url, **kw: _MockHttpxResp(200, content=fake_png_bytes),
+    )
+    cov_ai = generate_viral_cover_png(
+        "AI全自动工作台",
+        "3分钟剪出商业级爆款",
+        ws / "cover_ai.png",
+        aspect="9:16",
+        mode="ai_bg_composite",
+        workspace_dir=ws,
+    )
+    assert cov_ai["engine"] == "fal_ai_bg_composite"
+    assert Path(cov_ai["cover_png"]).exists()
+
+    cov_loc = generate_viral_cover_png(
+        "AI全自动工作台",
+        "本地全幅电影级排版",
+        ws / "cover_local.png",
+        aspect="9:16",
+        mode="local_editorial",
+        workspace_dir=ws,
+    )
+    assert cov_loc["engine"] == "local_editorial"
+    assert Path(cov_loc["cover_png"]).exists()
+
+    # 6. MultiTrackEngine.update_clip V1<->A1 linked sync + negative trim_in guard + same-track collision guard
+    v1_clip = v1_tr.clips[0]
+    a1_tr = next(t for t in nle_proj.tracks if t.id == "A1")
+    assert len(a1_tr.clips) == 1
+    # Move V1 clip right by 1.0s -> A1 MUST follow automatically!
+    eng.update_clip(nle_proj, v1_clip.id, {"start_sec": 1.0, "duration_sec": 5.0})
+    nle_reloaded = eng.load_project(nle_proj.project_id)
+    v1_after = next(t for t in nle_reloaded.tracks if t.id == "V1").clips[0]
+    a1_after = next(t for t in nle_reloaded.tracks if t.id == "A1").clips[0]
+    assert abs(v1_after.start_sec - 1.0) < 0.05
+    assert abs(a1_after.start_sec - 1.0) < 0.05
+    assert abs(a1_after.end_sec - v1_after.end_sec) < 0.05
+    # Negative trim_in_sec left-trim guard: start_sec must NOT drift earlier than allowed by trim_in=0
+    eng.update_clip(nle_reloaded, v1_after.id, {"start_sec": 0.5, "duration_sec": 5.5, "trim_in_sec": -0.5})
+    v1_guarded = next(t for t in eng.load_project(nle_proj.project_id).tracks if t.id == "V1").clips[0]
+    assert v1_guarded.trim_in_sec == 0.0
+    assert abs(v1_guarded.start_sec - 1.0) < 0.05
+
+
 

@@ -1627,8 +1627,21 @@ export const videolabApi = {
     badge_text?: string;
     style_preset?: StylePresetId;
     author_tag?: string;
+    mode?: "auto" | "ai_bg_composite" | "ai_direct" | "local_editorial";
+    ai_prompt?: string;
   }) =>
-    tryFetchJson<{ cover_png: string; preview_url: string; download_url: string; aspect: string; width: number; height: number; has_portrait: boolean }>(
+    tryFetchJson<{
+      cover_png: string;
+      preview_url: string;
+      download_url: string;
+      aspect: string;
+      width: number;
+      height: number;
+      has_portrait: boolean;
+      engine?: string;
+      ai_prompt_used?: string;
+      ai_note?: string;
+    }>(
       "/api/videolab/cover/generate",
       { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
       () => {
@@ -1840,11 +1853,45 @@ export const videolabApi = {
     );
   },
 
+  getStudioManifest: () =>
+    tryFetchJson<Record<string, unknown>>(
+      "/api/videolab/studio/manifest",
+      undefined,
+      () => ({ components: [], stickers: { total: 64 }, cloud_capabilities: {} })
+    ),
+
+  draftDirectorRules: (body: {
+    segments?: Array<Record<string, unknown>>;
+    user_assets?: UserMediaAsset[];
+    planning_table?: VisualPlanningTable | null;
+    style_rules?: StyleRulePack | null;
+    director_instruction?: string;
+  }) =>
+    tryFetchJson<{
+      director_rules: Record<string, unknown>;
+      trace: Record<string, unknown>;
+    }>(
+      "/api/videolab/ai/director-rules",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      () => ({
+        director_rules: {
+          content_genre: "商业口播干货",
+          rules_summary: "当前为离线预览模式，连接本地后端后可由 AI 通读口播自主生成本片导演规则。",
+        },
+        trace: { provider: "offline" },
+      })
+    ),
+
   aiDirectorPlan: (body: {
     planning_table: VisualPlanningTable;
     segments?: Array<Record<string, unknown>>;
     user_assets?: UserMediaAsset[];
     director_instruction?: string;
+    director_rules?: Record<string, unknown>;
     revise_mode?: boolean;
     auto_fetch_broll?: boolean;
   }) =>

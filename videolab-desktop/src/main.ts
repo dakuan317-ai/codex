@@ -245,7 +245,10 @@ async function createWindow() {
   wc.session.on("will-download", (_ev, item) => {
     const dir = app.getPath("downloads");
     const safeName = path.basename(item.getFilename()) || "download";
-    item.setSavePath(path.join(dir, safeName));
+    item.setSaveDialogOptions({
+      title: "保存 VideoLab Pro 导出文件",
+      defaultPath: path.join(dir, safeName),
+    });
   });
   wc.on("dom-ready", () => {
     void wc.executeJavaScript(

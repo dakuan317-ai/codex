@@ -447,33 +447,85 @@ class MultiTrackEngine:
         self._push_history(project)
 
         fps = project.fps
-        if "trim_in_sec" in updates and updates["trim_in_sec"] is not None:
-            new_trim = max(0.0, float(updates["trim_in_sec"]))
-            if target_clip.source_duration_sec > 0 and not (target_clip.metadata or {}).get("loop"):
-                max_trim = max(0.0, target_clip.source_duration_sec - 1.0 / fps)
-                new_trim = min(new_trim, max_trim)
-            target_clip.trim_in_sec = round(new_trim, 4)
+        old_sf = target_clip.start_frame
+        old_ef = target_clip.end_frame
+        old_trim = float(target_clip.trim_in_sec)
 
         is_loopable = bool(
             (target_clip.metadata or {}).get("loop")
             or target_clip.media_type == "image"
             or target_clip.track_id == "A3"
         )
+
+        # Guard left-edge trim from causing A/V drift when requested trim_in_sec < 0
+        req_start = updates.get("start_sec")
+        req_dur = updates.get("duration_sec")
+        req_trim = updates.get("trim_in_sec")
+        if req_trim is not None and float(req_trim) < 0.0 and req_start is not None and req_dur is not None:
+            excess = -float(req_trim)
+            req_trim = 0.0
+            req_start = float(req_start) + excess
+            req_dur = max(1.0 / fps, float(req_dur) - excess)
+
+        if req_trim is not None:
+            new_trim = max(0.0, float(req_trim))
+            if target_clip.source_duration_sec > 0 and not is_loopable:
+                max_trim = max(0.0, target_clip.source_duration_sec - 1.0 / fps)
+                new_trim = min(new_trim, max_trim)
+            target_clip.trim_in_sec = round(new_trim, 4)
+
         dur = target_clip.end_sec - target_clip.start_sec
-        if "duration_sec" in updates and updates["duration_sec"] is not None:
-            dur = max(1.0 / fps, float(updates["duration_sec"]))
+        if req_dur is not None:
+            dur = max(1.0 / fps, float(req_dur))
             if target_clip.source_duration_sec > 0 and not is_loopable:
                 avail = max(1.0 / fps, target_clip.source_duration_sec - target_clip.trim_in_sec)
                 dur = min(dur, avail)
-        if "start_sec" in updates and updates["start_sec"] is not None:
-            sf = sec_to_frames(max(0.0, float(updates["start_sec"])), fps)
+        if req_start is not None:
+            sf = sec_to_frames(max(0.0, float(req_start)), fps)
         else:
             sf = target_clip.start_frame
-        ef = sf + max(1, sec_to_frames(dur, fps))
+        dur_frames = max(1, sec_to_frames(dur, fps))
+        ef = sf + dur_frames
+
+        # Resolve target track and prevent same-track clip overlap on time changes
+        dest_track = (
+            self._get_track(project, str(updates["track_id"]))
+            if ("track_id" in updates and updates["track_id"] and updates["track_id"] != target_track.id)
+            else target_track
+        )
+        time_changed = (sf != old_sf) or (ef != old_ef) or (dest_track.id != target_track.id)
+        if time_changed:
+            others = sorted([c for c in dest_track.clips if c.id != target_clip.id], key=lambda c: c.start_frame)
+            for other in others:
+                if sf < other.end_frame and ef > other.start_frame:
+                    if sf >= other.start_frame:
+                        sf = other.end_frame
+                        ef = sf + dur_frames
+                    else:
+                        if other.start_frame > sf:
+                            ef = other.start_frame
+                        else:
+                            sf = other.end_frame
+                            ef = sf + dur_frames
+
         target_clip.start_frame = sf
-        target_clip.end_frame = ef
-        target_clip.start_sec = frames_to_sec(sf, fps)
-        target_clip.end_sec = frames_to_sec(ef, fps)
+        target_clip.end_frame = max(sf + 1, ef)
+        target_clip.start_sec = frames_to_sec(target_clip.start_frame, fps)
+        target_clip.end_sec = frames_to_sec(target_clip.end_frame, fps)
+
+        # Keep companion A1 audio clip locked in sync when moving/trimming a V1 speaker clip
+        if target_track.id == "V1" and dest_track.id == "V1" and (sf != old_sf or ef != old_ef or abs(target_clip.trim_in_sec - old_trim) > 1e-4):
+            a1_tr = next((t for t in project.tracks if t.id == "A1"), None)
+            if a1_tr and not a1_tr.locked:
+                for a_cl in a1_tr.clips:
+                    if abs(a_cl.start_frame - old_sf) <= 2 and abs(a_cl.end_frame - old_ef) <= 2:
+                        a_cl.start_frame = target_clip.start_frame
+                        a_cl.end_frame = target_clip.end_frame
+                        a_cl.start_sec = target_clip.start_sec
+                        a_cl.end_sec = target_clip.end_sec
+                        a_cl.trim_in_sec = max(0.0, round(a_cl.trim_in_sec + (target_clip.trim_in_sec - old_trim), 4))
+                        a1_tr.clips.sort(key=lambda c: c.start_frame)
+                        break
 
         for coord, lo, hi in (("x", -0.5, 0.5), ("y", -0.5, 0.5), ("width", 0.05, 1.0), ("height", 0.05, 1.0)):
             if coord in updates and updates[coord] is not None:
@@ -500,8 +552,7 @@ class MultiTrackEngine:
         if "metadata" in updates and isinstance(updates["metadata"], dict):
             target_clip.metadata.update(updates["metadata"])
 
-        if "track_id" in updates and updates["track_id"] and updates["track_id"] != target_track.id:
-            dest_track = self._get_track(project, str(updates["track_id"]))
+        if dest_track.id != target_track.id:
             target_track.clips = [c for c in target_track.clips if c.id != target_clip.id]
             target_clip.track_id = dest_track.id
             dest_track.clips.append(target_clip)
@@ -1552,6 +1603,8 @@ def sync_project_to_planning_table(
         face_box=getattr(existing_table, "face_box", None) or meta_sidecar.get("face_box"),
         style_rules=getattr(existing_table, "style_rules", None) or meta_sidecar.get("style_rules"),
         director_plan_summary=str(getattr(existing_table, "director_plan_summary", "") or meta_sidecar.get("director_plan_summary") or ""),
+        director_rules=dict(getattr(existing_table, "director_rules", None) or meta_sidecar.get("director_rules") or {}),
+        alpha_segments=list(getattr(existing_table, "alpha_segments", None) or meta_sidecar.get("alpha_segments") or []),
         chapters=list(getattr(existing_table, "chapters", None) or meta_sidecar.get("chapters") or []),
         user_assets=list(getattr(existing_table, "user_assets", None) or meta_sidecar.get("user_assets") or []),
         speaker_src=speaker_src or str(getattr(existing_table, "speaker_src", "") or meta_sidecar.get("speaker_src") or ""),
@@ -1591,8 +1644,8 @@ def planning_table_to_nle_project(
     """Materialize a VisualPlanningTable into a real 7-track editable NLE project (V1-V4, A1-A3).
 
     Preserves every row's AI director metadata (camera layout, shape, user media_src,
-    display_style, SFX, chapters, director notes) so editing in the NLE timeline and
-    clicking '同步到编排表 / Remotion 终渲' round-trips losslessly.
+    display_style, SFX, chapters, director notes, alpha_segments, director_rules) so editing
+    in the NLE timeline and clicking '同步到编排表 / Remotion 终渲' round-trips losslessly.
     """
     from .matting import _probe_has_alpha
 
@@ -1610,9 +1663,30 @@ def planning_table_to_nle_project(
         max((float(r.end) for r in table.rows), default=0.0),
     )
 
-    eff_speaker = speaker_src or table.speaker_src
+    eff_speaker = (speaker_src or table.speaker_src or "").strip()
+    raw_speaker = (getattr(table, "raw_speaker_src", "") or "").strip()
     eff_audio = audio_src or table.audio_src
     eff_bgm = bgm_path or table.bgm_path
+    alpha_segments = list(getattr(table, "alpha_segments", None) or [])
+
+    # Rescue short single-segment matte (e.g. 6.27s) so V1 ALWAYS gets the full-length raw speaker video!
+    if (
+        eff_speaker
+        and raw_speaker
+        and eff_speaker != raw_speaker
+        and Path(eff_speaker).exists()
+        and Path(raw_speaker).exists()
+        and total_dur >= 6.0
+    ):
+        try:
+            spk_dur = probe_media_real_duration(eff_speaker).duration
+            raw_dur = probe_media_real_duration(raw_speaker).duration
+            if spk_dur > 0.3 and raw_dur > spk_dur + 1.5 and spk_dur < total_dur * 0.85:
+                if not any(str(seg.get("alpha_video", "")) == eff_speaker for seg in alpha_segments):
+                    alpha_segments.append({"start": 0.0, "end": round(spk_dur, 2), "alpha_video": eff_speaker})
+                eff_speaker = raw_speaker
+        except Exception:
+            pass
 
     has_spk = bool(eff_speaker and Path(eff_speaker).exists())
     has_aud = bool(eff_audio and Path(eff_audio).exists())
@@ -1625,7 +1699,7 @@ def planning_table_to_nle_project(
         "bgm_volume": float(table.bgm_volume),
         "sfx_volume": float(table.sfx_volume),
         "speaker_src": eff_speaker,
-        "raw_speaker_src": table.raw_speaker_src or eff_speaker,
+        "raw_speaker_src": raw_speaker or eff_speaker,
         "audio_src": eff_audio,
         "speaker_has_alpha": real_alpha,
         "brand_author_tag": table.brand_author_tag,
@@ -1638,6 +1712,8 @@ def planning_table_to_nle_project(
         "face_box": table.face_box,
         "style_rules": table.style_rules.model_dump() if table.style_rules else None,
         "director_plan_summary": table.director_plan_summary,
+        "director_rules": dict(getattr(table, "director_rules", None) or {}),
+        "alpha_segments": alpha_segments,
         "chapters": table.chapters,
         "user_assets": table.user_assets,
     }

@@ -267,7 +267,18 @@ export const PlanningView: React.FC<Props> = ({
   const [expandedRowId, setExpandedRowId] = useState<number | null>(null);
   const [stillPreview, setStillPreview] = useState<{ rowId: number; url: string; timestamp: number; comp: string } | null>(null);
   const [coverAspect, setCoverAspect] = useState<"9:16" | "3:4" | "16:9">("9:16");
-  const [coverResult, setCoverResult] = useState<{ preview_url: string; download_url: string; aspect: string; width: number; height: number } | null>(null);
+  const [coverMode, setCoverMode] = useState<"auto" | "ai_bg_composite" | "ai_direct" | "local_editorial">("auto");
+  const [coverAiPrompt, setCoverAiPrompt] = useState<string>("");
+  const [coverResult, setCoverResult] = useState<{
+    cover_png?: string;
+    preview_url: string;
+    download_url: string;
+    aspect: string;
+    width: number;
+    height: number;
+    engine?: string;
+    ai_note?: string;
+  } | null>(null);
   const [packaging, setPackaging] = useState<PackagingResult | null>(null);
   const [busy, setBusy] = useState<string>("");
   const [activeJobId, setActiveJobId] = useState<string>("");
@@ -1095,18 +1106,99 @@ export const PlanningView: React.FC<Props> = ({
       frame_count?: number;
       cost_saved_pct?: number;
       fallback_reason?: string;
+      start_sec?: number;
+      end_sec?: number;
+      is_partial_segment?: boolean;
+      sliced_segment?: [number, number] | null;
+      billed_duration_sec?: number;
     };
     if (!res?.alpha_video) return;
-    setAlphaVideoPath(res.alpha_video);
+    const latestTbl = tableRef.current;
+    const totalDur = Math.max(
+      Number(latestTbl.duration_sec || 0),
+      ...latestTbl.rows.map((r) => Number(r.end || 0)),
+      0
+    );
+    const segStart =
+      typeof res.start_sec === "number"
+        ? res.start_sec
+        : Array.isArray(res.sliced_segment)
+          ? Number(res.sliced_segment[0] || 0)
+          : 0;
+    const segEnd =
+      typeof res.end_sec === "number" && res.end_sec > segStart + 0.05
+        ? res.end_sec
+        : Array.isArray(res.sliced_segment) && Number(res.sliced_segment[1] || 0) > segStart + 0.05
+          ? Number(res.sliced_segment[1])
+          : typeof res.billed_duration_sec === "number" && res.billed_duration_sec > 0.2
+            ? segStart + res.billed_duration_sec
+            : 0;
+    const isPartial =
+      Boolean(res.is_partial_segment) ||
+      (segEnd > segStart + 0.05 && totalDur > 0 && segEnd - segStart < totalDur * 0.85);
+
     if (res.preview_url) setAlphaPreviewUrl(res.preview_url);
+    const fullRawSpk = rawCleanSpeaker || latestTbl.raw_speaker_src || fallbackRawSpeaker || ingestedSpeaker || latestTbl.speaker_src || "";
+
+    if (isPartial) {
+      // Segment-level alpha matting: NEVER overwrite full-length speaker_src (prevents 96s black screen!).
+      const existingSegs = Array.isArray(latestTbl.alpha_segments) ? [...latestTbl.alpha_segments] : [];
+      const nextSegs = [
+        ...existingSegs.filter((s) => !(Math.abs(s.start - segStart) < 0.2 && Math.abs(s.end - segEnd) < 0.2)),
+        {
+          start: Number(segStart.toFixed(2)),
+          end: Number((segEnd || Math.min(totalDur, segStart + 6)).toFixed(2)),
+          alpha_video: res.alpha_video,
+          preview_url: res.preview_url,
+          provider: res.engine_used,
+        },
+      ];
+      let upgraded = 0;
+      const nextRows = latestTbl.rows.map((r) => {
+        const overlaps = r.start < (segEnd || segStart + 6) - 0.15 && r.end > segStart + 0.15;
+        if (!overlaps) return r;
+        upgraded += 1;
+        return {
+          ...r,
+          speaker_shape: "cutout" as const,
+          speaker_outline: true,
+          data: {
+            ...(r.data || {}),
+            alpha_overlay_src: res.alpha_video,
+            alpha_overlay_start: Number(segStart.toFixed(2)),
+            alpha_overlay_end: Number((segEnd || Math.min(totalDur, segStart + 6)).toFixed(2)),
+          },
+        };
+      });
+      onTableChange({
+        ...latestTbl,
+        speaker_src: fullRawSpk || latestTbl.speaker_src || "",
+        raw_speaker_src: fullRawSpk || latestTbl.raw_speaker_src || "",
+        audio_src: ingestedAudio || latestTbl.audio_src || "",
+        alpha_segments: nextSegs,
+        rows: nextRows,
+      });
+      const saveTip = res.cost_saved_pct ? ` · 省费 ${res.cost_saved_pct}%` : "";
+      setRenderProg({
+        running: false,
+        progress: 100,
+        step: `✅ 分段透明抠像完成 [${segStart.toFixed(1)}s-${(segEnd || segStart + 6).toFixed(1)}s] · 已精准挂载至 ${upgraded} 个镜头（全片其余镜头保留完整原视频）`,
+      });
+      onToast(
+        `分段透明人像已生成 [${segStart.toFixed(1)}s-${(segEnd || segStart + 6).toFixed(1)}s${saveTip}]，已自动挂载到对应 ${upgraded} 个高光镜头，全片其余镜头保持原画无黑屏！`
+      );
+      return;
+    }
+
+    // Full-video alpha matting
+    setAlphaVideoPath(res.alpha_video);
     setIngestedSpeaker(res.alpha_video);
     setSpeakerHasAlpha(true);
-    const latestTbl = tableRef.current;
     const baseTbl: VisualPlanningTable = {
       ...latestTbl,
       speaker_has_alpha: true,
       speaker_src: res.alpha_video,
-      raw_speaker_src: rawCleanSpeaker || latestTbl.raw_speaker_src || fallbackRawSpeaker || "",
+      raw_speaker_src: fullRawSpk,
       audio_src: ingestedAudio || latestTbl.audio_src || "",
     };
     const { next, upgraded } = upgradeRowsForAlpha(baseTbl);
@@ -1248,15 +1340,18 @@ export const PlanningView: React.FC<Props> = ({
   };
 
   const handlePreviewRow = async (rowId: number) => {
+    setJobError("");
     setBusy(`still_${rowId}`);
     try {
-      const hasRealAlpha = Boolean(alphaVideoPath && speakerHasAlpha);
-      const effSpk = hasRealAlpha ? alphaVideoPath : ingestedSpeaker || table.speaker_src || demoMedia?.before_video || "";
+      const hasFullAlpha = Boolean(alphaVideoPath && speakerHasAlpha);
+      const effSpk = hasFullAlpha
+        ? alphaVideoPath
+        : table.speaker_src || rawCleanSpeaker || ingestedSpeaker || demoMedia?.before_video || "";
       const res = await videolabApi.previewPlanningFrame({
-        table: { ...table, speaker_has_alpha: hasRealAlpha },
+        table: { ...table, speaker_has_alpha: hasFullAlpha },
         row_id: rowId,
         speaker_src: effSpk,
-        speaker_has_alpha: hasRealAlpha,
+        speaker_has_alpha: hasFullAlpha,
         sticker_src: stickerPath,
       });
       setStillPreview({
@@ -1267,7 +1362,9 @@ export const PlanningView: React.FC<Props> = ({
       });
       onToast(`已秒级渲染第 #${rowId} 镜头真实 Remotion 单帧预览 (@${res.timestamp_sec}s)`);
     } catch (e) {
-      onToast(`单帧预览失败：${String(e)}`);
+      const msg = String(e);
+      setJobError(`单帧预览失败（镜头 #${rowId}）：${msg}`);
+      onToast(`单帧预览失败：${msg}`);
     } finally {
       setBusy("");
     }
@@ -1277,20 +1374,33 @@ export const PlanningView: React.FC<Props> = ({
     const useAspect = overrideAspect || coverAspect;
     const useTitle = (overrideTitle || table.title || table.rows[0]?.title || "爆款干货实测").trim();
     const useSub = table.rows[0]?.subtitle?.slice(0, 22) || "";
+    setJobError("");
     setBusy("cover");
     try {
       const res = await videolabApi.generateViralCover({
         title: useTitle,
         subtitle: useSub,
         aspect: useAspect,
-        portrait_media: ingestedSpeaker || refVideoPath.trim() || demoMedia?.before_video || "",
+        portrait_media: alphaVideoPath || rawCleanSpeaker || ingestedSpeaker || table.speaker_src || refVideoPath.trim() || demoMedia?.before_video || "",
         badge_text: table.rows[0]?.trigger_word?.slice(0, 8) || "深度实测",
         style_preset: stylePreset,
+        mode: coverMode,
+        ai_prompt: coverAiPrompt.trim() || String(table.director_rules?.cover_art_direction || ""),
       });
       setCoverResult({ ...res, preview_url: `${res.preview_url}?t=${Date.now()}` });
-      onToast(`已生成 ${useAspect} (${res.width}×${res.height}) 高清商业封面 PNG${res.has_portrait ? "（含透明人像抠图）" : ""}`);
+      const engLabel =
+        res.engine === "fal_ai_bg_composite"
+          ? "fal.ai Flux AI 背景 + 人像合成"
+          : res.engine === "fal_ai_direct"
+            ? "fal.ai Flux AI 直出视觉"
+            : "本地电影级全幅排版";
+      onToast(
+        `已生成 ${useAspect} (${res.width}×${res.height}) 封面 PNG [${engLabel}]${res.ai_note ? ` · ${res.ai_note}` : ""}`
+      );
     } catch (e) {
-      onToast(`封面生成失败：${String(e)}`);
+      const msg = String(e);
+      setJobError(`封面生成失败：${msg}`);
+      onToast(`封面生成失败：${msg}`);
     } finally {
       setBusy("");
     }
@@ -1377,11 +1487,46 @@ export const PlanningView: React.FC<Props> = ({
     syncUserAssets(next);
   };
 
+  const handleDraftDirectorRules = async () => {
+    setJobError("");
+    setBusy("ai_rules");
+    try {
+      const segs =
+        ingestedSegments.length > 0
+          ? ingestedSegments
+          : tableRef.current.rows.map((r) => ({
+              id: r.row_id,
+              out_start: r.start,
+              out_end: r.end,
+              text: r.subtitle || r.title,
+            }));
+      const res = await videolabApi.draftDirectorRules({
+        segments: segs,
+        user_assets: userAssets,
+        planning_table: { ...tableRef.current, user_assets: userAssets },
+        style_rules: tableRef.current.style_rules || null,
+        director_instruction: directorInstruction.trim(),
+      });
+      const rulesObj = (res.director_rules || {}) as VisualPlanningTable["director_rules"];
+      onTableChange({ ...tableRef.current, director_rules: rulesObj });
+      onToast(
+        `🧠 AI 导演已根据本片口播与工作台素材清单制定《本片导演规则》（${rulesObj?.content_genre || "已就绪"}），审阅修改后点「✨ AI 全文导演策划」落地！`
+      );
+    } catch (e) {
+      const msg = String(e);
+      setJobError(`生成本片导演规则失败：${msg}`);
+      onToast(`生成本片导演规则失败：${msg}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
   const handleAiDirectorPlan = async (reviseMode = false) => {
     if (reviseMode && !directorInstruction.trim()) {
       onToast("请先在导演指令输入框里写明修改要求（例如：第3镜改用3D透视展示我的录屏、减少红章）");
       return;
     }
+    setJobError("");
     setBusy(reviseMode ? "ai_revise" : "ai_director");
     const snapshot = JSON.parse(JSON.stringify(tableRef.current)) as VisualPlanningTable;
     try {
@@ -1390,6 +1535,7 @@ export const PlanningView: React.FC<Props> = ({
         segments: ingestedSegments.length > 0 ? ingestedSegments : undefined,
         user_assets: userAssets,
         director_instruction: directorInstruction.trim(),
+        director_rules: (tableRef.current.director_rules || undefined) as Record<string, unknown> | undefined,
         revise_mode: reviseMode,
         auto_fetch_broll: autoFetchStockBroll,
       });
@@ -1404,19 +1550,28 @@ export const PlanningView: React.FC<Props> = ({
       const llmUsed = Boolean(trace.llm_used);
       const provider = String(trace.provider || "rules");
       const assetUsed = Number(trace.user_assets_placed || 0);
+      const stockUsed = Number(trace.broll_downloaded_rows || 0);
+      const stockNote =
+        stockUsed > 0
+          ? ` · ${stockUsed} 个外部实拍空镜已补配`
+          : autoFetchStockBroll
+            ? " · 外部空镜未命中（请确认已保存 Pixabay/Pexels Key 且网络畅通）"
+            : "";
       if (reviseMode) {
         onToast(
-          `🎯 AI 局部修改完成 [${provider}]：精准调整了 ${changed.length} 个镜头（已绿色高亮），不满意可点「一键撤销」`
+          `🎯 AI 局部修改完成 [${provider}]：精准调整了 ${changed.length} 个镜头（已绿色高亮）${stockUsed > 0 ? ` · ${stockUsed} 个外部空镜已补配` : ""}，不满意可点「一键撤销」`
         );
       } else {
         onToast(
           llmUsed
-            ? `✨ AI 全文通读导演策划完成 [${provider}]：${res.planning_table.rows.length} 镜头 · ${assetUsed} 个专属素材已入镜 · 去坑 ${res.preflight.score}/100`
-            : `✨ 规则导演策划完成（未配置大模型 Key，按防幻觉炫酷规则重排）：${res.planning_table.rows.length} 镜头 · 去坑 ${res.preflight.score}/100`
+            ? `✨ AI 全文导演策划完成 [${provider}]：${res.planning_table.rows.length} 镜头 · ${assetUsed} 个专属素材已入镜${stockNote} · 去坑 ${res.preflight.score}/100`
+            : `✨ 规则导演策划完成（未配置大模型 Key，按防幻觉规则重排）：${res.planning_table.rows.length} 镜头${stockNote} · 去坑 ${res.preflight.score}/100`
         );
       }
     } catch (e) {
-      onToast(`AI 导演策划失败：${String(e)}`);
+      const msg = String(e);
+      setJobError(`AI 导演策划失败：${msg}`);
+      onToast(`AI 导演策划失败：${msg}`);
     } finally {
       setBusy("");
     }
@@ -1482,14 +1637,14 @@ export const PlanningView: React.FC<Props> = ({
   const handleImportToNle = async () => {
     setBusy("to_nle");
     try {
-      const spk = ingestedSpeaker || table.speaker_src || demoMedia?.before_video || "";
+      const spk = rawCleanSpeaker || table.raw_speaker_src || ingestedSpeaker || table.speaker_src || demoMedia?.before_video || "";
       const aud = ingestedAudio || table.audio_src || "";
       const res = await videolabApi.planningToNle({
         planning_table: {
           ...table,
           user_assets: userAssets,
-          speaker_src: spk,
-          raw_speaker_src: rawCleanSpeaker || table.raw_speaker_src || "",
+          speaker_src: table.speaker_src || spk,
+          raw_speaker_src: rawCleanSpeaker || table.raw_speaker_src || spk,
           audio_src: aud,
           bgm_path: selectedBgmPath,
           bgm_volume: bgmVolume,
@@ -1543,22 +1698,67 @@ export const PlanningView: React.FC<Props> = ({
   const handleAiPolishPackaging = async () => {
     setBusy("ai_pack");
     try {
-      const segs = table.rows.map((r) => ({
-        id: r.row_id,
-        out_start: r.start,
-        out_end: r.end,
-        text: r.subtitle || r.title,
-      }));
+      // Polish the full transcript segments (ingestedSegments if available, else current table rows)
+      const useIngested = ingestedSegments.length > 0;
+      const segs = useIngested
+        ? ingestedSegments.map((s, idx) => ({
+            id: Number(s.id ?? idx + 1),
+            out_start: Number(s.out_start ?? s.start ?? 0),
+            out_end: Number(s.out_end ?? s.end ?? 2),
+            text: String(s.text ?? ""),
+            words: s.words,
+          }))
+        : table.rows.map((r) => ({
+            id: r.row_id,
+            out_start: r.start,
+            out_end: r.end,
+            text: r.subtitle || r.title,
+          }));
       const res = await videolabApi.aiPolishPackaging(segs, table.title);
       setPackaging(res);
-      if (Array.isArray(res.segments) && res.segments.length === table.rows.length) {
-        const updatedRows = table.rows.map((r, i) => ({
-          ...r,
-          subtitle: String(res.segments[i]?.text || r.subtitle),
-        }));
-        onTableChange({ ...table, rows: updatedRows });
+      let polishedCount = 0;
+      if (Array.isArray(res.segments) && res.segments.length > 0) {
+        if (useIngested && res.segments.length === ingestedSegments.length) {
+          // 1. Update ingestedSegments in place so subsequent AI Director planning uses polished text!
+          const nextSegs: Array<Record<string, unknown>> = ingestedSegments.map((s, i) => ({
+            ...s,
+            text: String(res.segments[i]?.text || s.text || ""),
+          }));
+          setIngestedSegments(nextSegs);
+          // 2. Also sync polished text into matching Planning Table rows by timestamp overlap!
+          const updatedRows = table.rows.map((r) => {
+            const matched = nextSegs.filter((s) => {
+              const ss = Number(s.out_start ?? s.start ?? 0);
+              const se = Number(s.out_end ?? s.end ?? ss + 1);
+              return ss < r.end - 0.08 && se > r.start + 0.08;
+            });
+            if (matched.length === 0) return r;
+            const joined = matched.map((m) => String(m.text || "").trim()).filter(Boolean).join("，");
+            if (!joined) return r;
+            polishedCount += 1;
+            return {
+              ...r,
+              subtitle: joined,
+              title: r.title === r.subtitle?.slice(0, r.title.length) ? joined.slice(0, 14) : r.title,
+            };
+          });
+          onTableChange({ ...table, rows: updatedRows });
+        } else if (res.segments.length === table.rows.length) {
+          const updatedRows = table.rows.map((r, i) => {
+            const txt = String(res.segments[i]?.text || r.subtitle || "").trim();
+            if (txt && txt !== r.subtitle) polishedCount += 1;
+            return {
+              ...r,
+              subtitle: txt || r.subtitle,
+              title: r.title === r.subtitle?.slice(0, r.title.length) ? txt.slice(0, 14) : r.title,
+            };
+          });
+          onTableChange({ ...table, rows: updatedRows });
+        }
       }
-      onToast(`字幕精校 + 爆款包装完成：已生成 ${res.cover_titles.length} 版封面标题与 ${res.hashtags.length} 个话题标签`);
+      onToast(
+        `✅ 字幕精校 + 爆款包装完成：已同步更新 ${polishedCount || res.segments?.length || 0} 条编排表与口播稿字幕，并生成 ${res.cover_titles.length} 版封面标题`
+      );
     } catch (e) {
       onToast(`字幕精校失败：${String(e)}`);
     } finally {
@@ -2006,7 +2206,18 @@ export const PlanningView: React.FC<Props> = ({
                     ? "🎙️ 将从口播视频中自动提取人声"
                     : "⚠️ 尚未载入口播视频/人声"}
               </span>
-              <div className="flex items-center gap-1.5 ml-auto">
+              <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+                <select
+                  value={coverMode}
+                  onChange={(e) => setCoverMode(e.target.value as "auto" | "ai_bg_composite" | "ai_direct" | "local_editorial")}
+                  className="h-6 rounded border border-border bg-bg-1 px-1.5 text-[11px] text-fg"
+                  title="选择封面生成引擎（配置 fal.ai Key 时默认调用 Flux AI 背景 + 主播人像无缝合成）"
+                >
+                  <option value="auto">AI封面：智能(Flux优先)</option>
+                  <option value="ai_bg_composite">AI背景+人像合成 (Flux)</option>
+                  <option value="ai_direct">AI纯视觉直出 (Flux)</option>
+                  <option value="local_editorial">本地电影级全幅排版</option>
+                </select>
                 <select
                   value={coverAspect}
                   onChange={(e) => setCoverAspect(e.target.value as "9:16" | "3:4" | "16:9")}
@@ -2016,22 +2227,61 @@ export const PlanningView: React.FC<Props> = ({
                   <option value="3:4">封面 3:4 (小红书)</option>
                   <option value="16:9">封面 16:9 (B站)</option>
                 </select>
+                <Input
+                  value={coverAiPrompt}
+                  onChange={(e) => setCoverAiPrompt(e.target.value)}
+                  placeholder="可选 AI 封面画面提示词..."
+                  className="h-6 w-36 bg-bg-1 border-border text-[11px] px-1.5"
+                />
                 <Button size="sm" variant="outline" className="h-6 px-2 text-[11px] border-amber-400/50 text-amber-300" onClick={() => void handleGenerateCover()} disabled={!!busy}>
-                  <ImageIcon className="h-3 w-3" /> {busy === "cover" ? "出图中..." : "一键封面 PNG"}
+                  <ImageIcon className="h-3 w-3" /> {busy === "cover" ? "AI 出图中..." : "✨ AI 封面 PNG"}
                 </Button>
               </div>
             </div>
             {coverResult && (
               <div className="flex items-center gap-3 rounded-md border border-amber-400/40 bg-bg-2 p-2">
-                <img src={coverResult.preview_url} alt="Cover preview" className="h-20 w-auto rounded border border-border object-contain" />
+                <img src={coverResult.preview_url} alt="Cover preview" className="h-24 w-auto rounded border border-border object-contain" />
                 <div className="flex-1 text-xs space-y-1">
-                  <div className="font-semibold text-amber-300">
-                    爆款封面图已合成 ({coverResult.aspect} · {coverResult.width}×{coverResult.height})
+                  <div className="font-semibold text-amber-300 flex flex-wrap items-center gap-1.5">
+                    <span>
+                      爆款封面图已合成 ({coverResult.aspect} · {coverResult.width}×{coverResult.height})
+                    </span>
+                    {coverResult.engine && (
+                      <Badge variant="outline" className="text-[10px] border-cyan-400/40 text-cyan-300">
+                        {coverResult.engine === "fal_ai_bg_composite"
+                          ? "✨ fal.ai Flux AI 背景+人像"
+                          : coverResult.engine === "fal_ai_direct"
+                            ? "✨ fal.ai Flux AI 直出"
+                            : "🎬 电影级全幅排版"}
+                      </Badge>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2">
-                    <a href={coverResult.download_url} download className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-0.5 text-[11px] font-bold text-slate-950 hover:bg-amber-400">
-                      <Download className="h-3 w-3" /> 下载高清封面 PNG
+                  {coverResult.ai_note && <div className="text-[10px] text-amber-200/80">{coverResult.ai_note}</div>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <a
+                      href={coverResult.download_url}
+                      download={`VideoLab_Cover_${coverResult.aspect.replace(":", "x")}.png`}
+                      className="inline-flex items-center gap-1 rounded bg-amber-500 px-2.5 py-0.5 text-[11px] font-bold text-slate-950 hover:bg-amber-400"
+                    >
+                      <Download className="h-3 w-3" /> 另存为高清 PNG
                     </a>
+                    {coverResult.cover_png && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={async () => {
+                          const dApi = (window as unknown as { videolabDesktop?: { showItemInFolder?: (p: string) => Promise<unknown> } }).videolabDesktop;
+                          if (dApi?.showItemInFolder && coverResult.cover_png) {
+                            await dApi.showItemInFolder(coverResult.cover_png);
+                          } else {
+                            onToast(`封面已保存在：${coverResult.cover_png}`);
+                          }
+                        }}
+                      >
+                        📂 打开所在文件夹
+                      </Button>
+                    )}
                     <Button size="sm" variant="ghost" className="h-6 px-2 text-[11px]" onClick={() => setCoverResult(null)}>
                       关闭
                     </Button>
@@ -2493,10 +2743,21 @@ export const PlanningView: React.FC<Props> = ({
             </label>
             <Button
               size="sm"
+              variant="outline"
+              className="h-8 border-cyan-500/50 text-cyan-300 hover:bg-cyan-500/15"
+              onClick={() => void handleDraftDirectorRules()}
+              disabled={!!busy}
+              title="第一步：让 AI 大脑通读口播 + 工作台全部可用素材/组件清单，自主起草《本片导演规则》供你审阅修改"
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              {busy === "ai_rules" ? "起草规则中..." : "🧠 AI 制定导演规则"}
+            </Button>
+            <Button
+              size="sm"
               className="h-8 bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold"
               onClick={() => void handleAiDirectorPlan(false)}
               disabled={!!busy}
-              title="让大模型一次性通读完整带时间戳口播 + 专属素材池 + 自动纠偏 ASR 错别字，生成全新商业级编排表"
+              title="第二步：按已审定的《本片导演规则》与工作台素材清单，一键生成无损落地的商业级编排表"
             >
               <Sparkles className="h-3.5 w-3.5" />
               {busy === "ai_director" ? "AI 导演通读策划中..." : "✨ AI 全文导演策划"}
@@ -2513,6 +2774,66 @@ export const PlanningView: React.FC<Props> = ({
               {busy === "ai_revise" ? "精准修改中..." : "🎯 按指令局部修改"}
             </Button>
           </div>
+
+          {/* Step 3a: Editable AI-Authored Director Rules Card */}
+          {table.director_rules && Object.keys(table.director_rules).length > 0 && (
+            <div className="rounded-md border border-cyan-500/40 bg-cyan-500/5 px-3 py-2.5 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="font-semibold text-cyan-300">🧠 《本片导演规则》（AI 自主制定 · 可直接改字审定）</span>
+                  {table.director_rules.content_genre && (
+                    <Badge variant="outline" className="text-[10px] border-cyan-400/50 text-cyan-200">
+                      {table.director_rules.content_genre}
+                    </Badge>
+                  )}
+                  {table.director_rules.recommended_style_preset && (
+                    <Badge variant="outline" className="text-[10px] border-amber-400/50 text-amber-200 font-mono">
+                      皮肤: {table.director_rules.recommended_style_preset}
+                    </Badge>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onTableChange({ ...table, director_rules: null })}
+                  className="text-[10px] text-fg-3 hover:text-rose-300"
+                >
+                  清除规则
+                </button>
+              </div>
+              <textarea
+                rows={2}
+                value={table.director_rules.rules_summary || ""}
+                onChange={(e) =>
+                  onTableChange({
+                    ...table,
+                    director_rules: { ...(table.director_rules || {}), rules_summary: e.target.value },
+                  })
+                }
+                placeholder="可直接修改 AI 制定的导演规则摘要，修改后点击「✨ AI 全文导演策划」即按你的规则执行..."
+                className="w-full rounded border border-border bg-bg-1 px-2 py-1.5 text-[11px] text-fg leading-relaxed focus:outline-none focus:border-cyan-400"
+              />
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px] text-fg-2">
+                {table.director_rules.pacing_strategy && (
+                  <div className="rounded bg-bg-2/70 px-2 py-1">
+                    <span className="text-cyan-300 font-medium">节奏：</span>
+                    {table.director_rules.pacing_strategy}
+                  </div>
+                )}
+                {table.director_rules.matting_plan && (
+                  <div className="rounded bg-bg-2/70 px-2 py-1">
+                    <span className="text-emerald-300 font-medium">分段抠像建议：</span>
+                    {table.director_rules.matting_plan}
+                  </div>
+                )}
+                {table.director_rules.broll_strategy && (
+                  <div className="rounded bg-bg-2/70 px-2 py-1">
+                    <span className="text-amber-300 font-medium">录屏/空镜：</span>
+                    {table.director_rules.broll_strategy}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* AI Director Plan Summary & Chapters Strip */}
           {(table.director_plan_summary || (table.chapters && table.chapters.length > 0)) && (
@@ -2835,15 +3156,28 @@ export const PlanningView: React.FC<Props> = ({
                             <Input
                               value={row.title}
                               onChange={(e) => updateRow(idx, { title: e.target.value })}
-                              className="h-7 bg-bg-2 border-border text-xs"
+                              className="h-7 bg-bg-2 border-border text-xs font-medium"
+                              title="卡片/分镜主标题"
+                            />
+                            <Input
+                              value={row.subtitle || ""}
+                              onChange={(e) => updateRow(idx, { subtitle: e.target.value })}
+                              placeholder="口播字幕（可直接改错别字）"
+                              className="h-6 bg-bg-1/80 border-border/60 text-[11px] text-fg-2"
+                              title="该镜头实际渲染的口播字幕文案（点 AI 精校后也会同步到这里）"
                             />
                             {row.director_note && (
                               <div className="text-[10px] text-fg-3 truncate max-w-[280px]" title={row.director_note}>
                                 🎬 {row.director_note}
                               </div>
                             )}
-                            {(bq || hasStock) && (
+                            {(bq || hasStock || Boolean(rowData.alpha_overlay_src)) && (
                               <div className="flex flex-wrap items-center gap-1">
+                                {Boolean(rowData.alpha_overlay_src) && (
+                                  <Badge variant="secondary" className="text-[10px] font-mono text-cyan-300 px-1.5 py-0">
+                                    ✨ 分段透明抠像
+                                  </Badge>
+                                )}
                                 {isUserMedia && (
                                   <Badge variant="secondary" className="text-[10px] font-mono text-amber-300 px-1.5 py-0">
                                     ★ 专属素材 · {String(rowData.display_style || "tech_window")}
@@ -2856,7 +3190,7 @@ export const PlanningView: React.FC<Props> = ({
                                 )}
                                 {hasStock && !isUserMedia && (
                                   <Badge variant="secondary" className="text-[10px] font-mono text-emerald-300 px-1.5 py-0">
-                                    ✓ 实拍已就绪
+                                    ✓ 实拍已就绪{rowData.broll_source ? ` (${String(rowData.broll_source)})` : ""}
                                   </Badge>
                                 )}
                               </div>
@@ -3088,22 +3422,47 @@ export const PlanningView: React.FC<Props> = ({
       </Card>
 
       {/* Instant Single-Frame Remotion Still Preview Lightbox */}
-      {stillPreview && (
-        <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6" onClick={() => setStillPreview(null)}>
-          <div className="bg-bg-1 border border-border rounded-xl max-w-4xl max-h-[90vh] p-4 space-y-3 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-            <div className="flex items-center justify-between gap-4">
-              <div className="text-sm font-semibold text-fg flex items-center gap-2">
-                <Eye className="h-4 w-4 text-cyan-300" />
-                <span>第 #{stillPreview.rowId} 镜头 · Remotion 真帧预览 ({stillPreview.comp} @{stillPreview.timestamp}s)</span>
+      {stillPreview && (() => {
+        const curIdx = table.rows.findIndex((r) => r.row_id === stillPreview.rowId);
+        const prevRow = curIdx > 0 ? table.rows[curIdx - 1] : null;
+        const nextRow = curIdx >= 0 && curIdx < table.rows.length - 1 ? table.rows[curIdx + 1] : null;
+        return (
+          <div className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-6" onClick={() => setStillPreview(null)}>
+            <div className="bg-bg-1 border border-border rounded-xl max-w-4xl max-h-[90vh] p-4 space-y-3 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-sm font-semibold text-fg flex items-center gap-2">
+                  <Eye className="h-4 w-4 text-cyan-300" />
+                  <span>第 #{stillPreview.rowId} 镜头 · Remotion 真帧预览 ({stillPreview.comp} @{stillPreview.timestamp}s)</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-xs"
+                    disabled={!prevRow || !!busy}
+                    onClick={() => prevRow && void handlePreviewRow(prevRow.row_id)}
+                  >
+                    ← 上一镜
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 px-2 text-xs"
+                    disabled={!nextRow || !!busy}
+                    onClick={() => nextRow && void handlePreviewRow(nextRow.row_id)}
+                  >
+                    下一镜 →
+                  </Button>
+                  <Button size="sm" variant="ghost" onClick={() => setStillPreview(null)}>
+                    <X className="h-4 w-4" />
+                  </Button>
+                </div>
               </div>
-              <Button size="sm" variant="ghost" onClick={() => setStillPreview(null)}>
-                <X className="h-4 w-4" />
-              </Button>
+              <img src={stillPreview.url} alt="Single frame preview" className="max-h-[75vh] w-auto mx-auto rounded-lg border border-border object-contain" />
             </div>
-            <img src={stillPreview.url} alt="Single frame preview" className="max-h-[75vh] w-auto mx-auto rounded-lg border border-border object-contain" />
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 };

@@ -1,5 +1,5 @@
 import React from "react";
-import { AbsoluteFill, Audio, useCurrentFrame, useVideoConfig } from "remotion";
+import { AbsoluteFill, Audio, Sequence, useCurrentFrame, useVideoConfig } from "remotion";
 import { BehindHeadTitle } from "../components/BehindHeadTitle";
 import { BilingualSubtitle } from "../components/BilingualSubtitle";
 import { BrollStage } from "../components/BrollStage";
@@ -39,6 +39,9 @@ const VideoLabStage: React.FC<{
   const isPortrait = height > width;
   const d = scene.data || {};
   const stickerText = String(scene.sticker_text || d.sticker_text || "").trim();
+  const sceneRealAlpha = scene.speaker_override_src
+    ? Boolean(scene.speaker_override_has_alpha)
+    : Boolean(props.speaker_has_alpha);
 
   if (scene.type === "clean_talk") {
     return (
@@ -76,7 +79,7 @@ const VideoLabStage: React.FC<{
         kicker={d.kicker || scene.badge}
         theme={props.theme}
         startFrame={startFrame}
-        hasAlpha={Boolean(props.speaker_has_alpha)}
+        hasAlpha={sceneRealAlpha}
       />
     );
   }
@@ -123,7 +126,7 @@ const VideoLabStage: React.FC<{
   const portraitSplitScale = isPortrait && isSplitLayout && TALL_PORTRAIT_CARDS.has(scene.type) ? 0.8 : 1;
 
   // P0-6: In 16:9 non-split scenes with a visible floating/cutout speaker, dynamically offset card opposite speaker_x!
-  const realAlpha = Boolean(props.speaker_has_alpha);
+  const realAlpha = sceneRealAlpha;
   const sceneLayout = scene.speaker_layout || "fullscreen";
   const sceneShape = normalizeSpeakerShape(sceneLayout, scene.speaker_shape, realAlpha);
   const isSpeakerBehindCard =
@@ -461,7 +464,10 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
   const prevStartFrame = prevScene ? Math.round(prevScene.start * fps) : 0;
   const localSceneFrames = Math.max(0, frame - activeStartFrame);
 
-  const realAlpha = Boolean(props.speaker_has_alpha);
+  const hasSceneOverride = Boolean(activeScene?.speaker_override_src);
+  const realAlpha = hasSceneOverride
+    ? Boolean(activeScene?.speaker_override_has_alpha)
+    : Boolean(props.speaker_has_alpha);
   const isFullChapter = activeScene?.type === "chapter_impact";
   const isCleanTalk = activeScene?.type === "clean_talk";
   // P1-23: Foreground overlays (CleanTalkOverlay / HalftoneStickerOverlay) MUST always sit ABOVE the speaker.
@@ -476,7 +482,10 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
     !isCutoutForeground && resolvedLayout === "fullscreen" && resolvedShape === "full";
   const punchInBeat = Boolean(activeScene?.data?.punch_in || activeScene?.data?.seam_cover);
 
-  const prevCamera = sceneToCamera(prevScene, realAlpha);
+  const prevRealAlpha = prevScene?.speaker_override_src
+    ? Boolean(prevScene.speaker_override_has_alpha)
+    : Boolean(props.speaker_has_alpha);
+  const prevCamera = sceneToCamera(prevScene, prevRealAlpha);
 
   // Clean 6-frame cross-overlap transition (skipped on clean_talk hard cuts for crisp editorial rhythm)
   const overlapFrames = 6;
@@ -533,23 +542,50 @@ export const VideoLabShow: React.FC<VideoLabStoryboardProps> = (props) => {
 
   const audioUrl = resolveMediaSrc(props.audio_src);
 
+  const overrideStartFrame = hasSceneOverride
+    ? Math.max(0, Math.round((activeScene?.speaker_override_start_sec ?? activeScene?.start ?? 0) * fps))
+    : 0;
   const speakerNode =
     !isFullChapter && resolvedLayout !== "hidden" ? (
-      <SpeakerLayer
-        src={props.speaker_src}
-        layout={resolvedLayout}
-        hasAlpha={realAlpha}
-        theme={props.theme}
-        sceneStartFrame={activeStartFrame}
-        punchIn={punchInBeat}
-        triggerTime={activeScene?.trigger_time}
-        speakerX={activeScene?.speaker_x}
-        speakerY={activeScene?.speaker_y}
-        speakerScale={activeScene?.speaker_scale}
-        speakerShape={resolvedShape}
-        speakerOutline={Boolean(activeScene?.speaker_outline)}
-        prevCamera={prevCamera}
-      />
+      hasSceneOverride ? (
+        <Sequence from={overrideStartFrame} layout="none">
+          <SpeakerLayer
+            src={activeScene!.speaker_override_src!}
+            layout={resolvedLayout}
+            hasAlpha={realAlpha}
+            theme={props.theme}
+            sceneStartFrame={Math.max(0, activeStartFrame - overrideStartFrame)}
+            punchIn={punchInBeat}
+            triggerTime={
+              activeScene?.trigger_time
+                ? Math.max(0, activeScene.trigger_time - overrideStartFrame / fps)
+                : undefined
+            }
+            speakerX={activeScene?.speaker_x}
+            speakerY={activeScene?.speaker_y}
+            speakerScale={activeScene?.speaker_scale}
+            speakerShape={resolvedShape}
+            speakerOutline={Boolean(activeScene?.speaker_outline)}
+            prevCamera={prevCamera}
+          />
+        </Sequence>
+      ) : (
+        <SpeakerLayer
+          src={props.speaker_src}
+          layout={resolvedLayout}
+          hasAlpha={realAlpha}
+          theme={props.theme}
+          sceneStartFrame={activeStartFrame}
+          punchIn={punchInBeat}
+          triggerTime={activeScene?.trigger_time}
+          speakerX={activeScene?.speaker_x}
+          speakerY={activeScene?.speaker_y}
+          speakerScale={activeScene?.speaker_scale}
+          speakerShape={resolvedShape}
+          speakerOutline={Boolean(activeScene?.speaker_outline)}
+          prevCamera={prevCamera}
+        />
+      )
     ) : null;
 
   return (

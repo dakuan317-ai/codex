@@ -358,8 +358,32 @@ def _stage_file(src: str | Path, dest_dir: Path, stem: str, prefix: str = "asset
     p = Path(src)
     dest_dir.mkdir(parents=True, exist_ok=True)
     name = f"{stem}{p.suffix}"
-    shutil.copy2(p, dest_dir / name)
+    dest = dest_dir / name
+    if dest.exists():
+        try:
+            dest.unlink()
+        except OSError:
+            pass
+    try:
+        # Instant zero-copy hardlink when on the same drive/filesystem (saves copying hundreds of MB on every still preview!)
+        os.link(p, dest)
+    except OSError:
+        shutil.copy2(p, dest)
     return f"{prefix.rstrip('/')}/{name}"
+
+
+def _ensure_studio_tsconfig(studio_dir: Path) -> Path:
+    """Defense-in-depth: Remotion CLI fails in 1s if tsconfig.json is missing from the studio directory."""
+    tsc_json = studio_dir / "tsconfig.json"
+    if studio_dir.exists() and not tsc_json.exists():
+        try:
+            tsc_json.write_text(
+                '{\n  "compilerOptions": {\n    "target": "ES2022",\n    "module": "commonjs",\n    "jsx": "react-jsx",\n    "strict": false,\n    "esModuleInterop": true,\n    "skipLibCheck": true\n  }\n}\n',
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    return tsc_json
 
 
 def _stage_storyboard_assets(
@@ -370,10 +394,11 @@ def _stage_storyboard_assets(
     *,
     master_wav: Path | None = None,
     on_progress: Callable[[int, str], None] | None = None,
+    only_frame_index: int | None = None,
 ) -> VideoLabStoryboard:
     """Single source of truth for staging storyboard media into an isolated Remotion public folder.
-    Used by BOTH full MP4 render and single-frame still preview (ensures green-screen -> VP9-Alpha parity
-    and accurate B-roll clip duration probing for seamless looping).
+    Used by BOTH full MP4 render and single-frame still preview (ensures green-screen -> VP9-Alpha parity,
+    segment-level alpha overrides, and accurate B-roll clip duration probing for seamless looping).
     """
     from .timeline import probe_media_real_duration
 
@@ -386,8 +411,6 @@ def _stage_storyboard_assets(
 
             if not _probe_has_alpha(speaker_path):
                 # Only run 0x00FF00 chromakey if the video actually has a green-screen backdrop!
-                # Never silently chromakey an ordinary white-wall camera video (that leaves an opaque
-                # wall on Layer 4 covering BehindHeadTitle / motion stages!).
                 is_green_screen = False
                 try:
                     import numpy as np
@@ -427,21 +450,38 @@ def _stage_storyboard_assets(
         # Missing / empty speaker file: never leak the raw local path into staticFile().
         sb_copy.speaker_src = ""
         sb_copy.speaker_has_alpha = False
-    if not sb_copy.speaker_has_alpha:
-        for sc in sb_copy.scenes:
-            if sc.speaker_shape == "cutout":
-                if sc.speaker_layout == "fullscreen":
-                    sc.speaker_shape = "full"
-                elif sc.speaker_layout in ("pip_bottom_left", "pip_bottom_center"):
-                    sc.speaker_shape = "rounded"
-                else:
-                    sc.speaker_shape = "circle"
+
     if storyboard.sticker_src and Path(storyboard.sticker_src).exists():
         sb_copy.sticker_src = _stage_file(storyboard.sticker_src, public_assets, "sticker", asset_prefix)
     else:
         sb_copy.sticker_src = ""
 
+    only_sec = (float(only_frame_index) / max(1, sb_copy.fps)) if only_frame_index is not None else None
+    staged_overrides: dict[str, str] = {}
+
     for idx, sc in enumerate(sb_copy.scenes):
+        is_target_scene = only_sec is None or (sc.start - 0.5 <= only_sec <= sc.end + 0.5)
+
+        # Stage per-scene segment alpha speaker override (keeps full-length speaker_src intact for all other scenes!)
+        ov_src = str(sc.speaker_override_src or "").strip()
+        if ov_src and not ov_src.lower().startswith(("http://", "https://")):
+            if is_target_scene and Path(ov_src).exists():
+                if ov_src not in staged_overrides:
+                    staged_overrides[ov_src] = _stage_file(Path(ov_src), public_assets, f"speaker_ov_{idx}", asset_prefix)
+                sc.speaker_override_src = staged_overrides[ov_src]
+            else:
+                sc.speaker_override_src = ""
+                sc.speaker_override_has_alpha = False
+
+        eff_alpha = bool(sc.speaker_override_has_alpha) if sc.speaker_override_src else bool(sb_copy.speaker_has_alpha)
+        if not eff_alpha and sc.speaker_shape == "cutout":
+            if sc.speaker_layout == "fullscreen":
+                sc.speaker_shape = "full"
+            elif sc.speaker_layout in ("pip_bottom_left", "pip_bottom_center"):
+                sc.speaker_shape = "rounded"
+            else:
+                sc.speaker_shape = "circle"
+
         media = sc.data.get("media_src")
         if media and str(media).lower().startswith(("http://", "https://")):
             continue
@@ -449,6 +489,9 @@ def _stage_storyboard_assets(
             sc.data["media_src"] = ""
             media = ""
         if media and Path(str(media)).exists():
+            if not is_target_scene:
+                sc.data["media_src"] = ""
+                continue
             mp = Path(str(media))
             if mp.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp") and not sc.data.get("media_duration_sec"):
                 try:
@@ -552,6 +595,7 @@ def render_videolab_storyboard(
 
     # 2. Resolve cached Webpack bundle + Stage media assets into ISOLATED per-run folder
     studio_dir = _resolve_studio_dir()
+    _ensure_studio_tsconfig(studio_dir)
     node_bin = _resolve_node_bin()
     remotion_cli_js = studio_dir / "node_modules" / "@remotion" / "cli" / "remotion-cli.js"
     if node_bin and remotion_cli_js.exists():
@@ -727,6 +771,7 @@ def render_videolab_still(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     studio_dir = _resolve_studio_dir()
+    _ensure_studio_tsconfig(studio_dir)
     node_bin = _resolve_node_bin()
     remotion_cli_js = studio_dir / "node_modules" / "@remotion" / "cli" / "remotion-cli.js"
     base_cmd = [node_bin, str(remotion_cli_js)] if (node_bin and remotion_cli_js.exists()) else [shutil.which("npx") or "npx", "remotion"]
@@ -741,6 +786,9 @@ def render_videolab_still(
     public_assets.mkdir(parents=True, exist_ok=True)
     asset_prefix = f"assets/{run_tag}"
 
+    max_f = max(0, int(round(storyboard.duration_sec * storyboard.fps)) - 1)
+    safe_f = max(0, min(max_f, int(frame_index)))
+
     try:
         sb_copy = _stage_storyboard_assets(
             storyboard,
@@ -748,14 +796,13 @@ def render_videolab_still(
             asset_prefix,
             work_dir,
             master_wav=None,
+            only_frame_index=safe_f,
         )
 
         props_path = work_dir / "still_props.json"
         props_path.write_text(sb_copy.model_dump_json(indent=2), encoding="utf-8")
 
         comp = "VideoLabPortrait" if sb_copy.height > sb_copy.width else "VideoLabLandscape"
-        max_f = max(0, int(round(sb_copy.duration_sec * sb_copy.fps)) - 1)
-        safe_f = max(0, min(max_f, int(frame_index)))
 
         chrome_bin = _resolve_browser_executable(studio_dir)
 

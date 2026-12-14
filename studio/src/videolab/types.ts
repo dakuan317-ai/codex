@@ -47,6 +47,9 @@ export interface VideoLabScene {
   speaker_scale?: number;
   speaker_shape?: SpeakerShape;
   speaker_outline?: boolean;
+  speaker_override_src?: string;
+  speaker_override_has_alpha?: boolean;
+  speaker_override_start_sec?: number;
   title: string;
   subtitle: string;
   badge: string;
