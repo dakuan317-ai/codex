@@ -3210,5 +3210,111 @@ def test_v141_director_rules_codex_alpha_portrait_and_broll_guard(tmp_path: Path
     assert all(not kw.endswith("自") for kw in kws)
 
 
+def test_v142_agy_timeout_probe_codex_auto_import_and_cleanup(tmp_path: Path, monkeypatch):
+    """v1.4.2 regressions:
+    1. _call_antigravity_cli catches TimeoutExpired cleanly (never leaks 5000-char prompt) and retries default model.
+    2. probe_antigravity_cli performs real JSON round-trip probe and reports concise ok/error.
+    3. codex_oauth._load_tokens automatically reuses ~/.codex/auth.json; /api/videolab/codex/* endpoints work.
+    4. draft_director_rules uses compact manifest (omits 64 sticker IDs -> short fast prompt).
+    5. cleanup_workspace_storage(max_age_hours=0) cleans current-session render cache while preserving bgm_library/projects.
+    """
+    import base64
+    import json
+    from types import SimpleNamespace
+    import autocut.codex_oauth as cx
+    import autocut.llm_brain as lb
+    import videolab.ai_pipeline as aip
+    import videolab.server as srv
+    from videolab.commercial_ops import cleanup_workspace_storage
+    from videolab.settings import VideoLabSettings
+
+    # 1. agy timeout fallback from custom model to native default model + clean error without raw prompt dump
+    monkeypatch.setattr(lb, "find_antigravity_cli", lambda: "agy.exe")
+    seen_cmds: list[list[str]] = []
+
+    def _timeout_then_ok(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        if "--model" in cmd:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs.get("timeout", 60))
+        return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr(lb.subprocess, "run", _timeout_then_ok)
+    parsed, _ = lb._call_antigravity_cli("SUPER_SECRET_LONG_PROMPT_MARKER", model="slow-model", timeout=40)
+    assert parsed == {"ok": True}
+    assert any("--model" in c for c in seen_cmds) and any("--model" not in c for c in seen_cmds)
+
+    # All variants time out -> concise error message WITHOUT raw prompt dump!
+    monkeypatch.setattr(
+        lb.subprocess,
+        "run",
+        lambda cmd, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd=cmd, timeout=kw.get("timeout", 40))),
+    )
+    try:
+        lb._call_antigravity_cli("SUPER_SECRET_LONG_PROMPT_MARKER_NEVER_LEAK", model="slow-model", timeout=40)
+        raise AssertionError("Expected RuntimeError on timeout")
+    except RuntimeError as exc:
+        msg = str(exc)
+        assert "超时" in msg
+        assert "SUPER_SECRET_LONG_PROMPT_MARKER_NEVER_LEAK" not in msg
+
+    # 2. probe_antigravity_cli live check
+    monkeypatch.setattr(lb.subprocess, "run", lambda cmd, **kw: SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr=""))
+    probe_ok = lb.probe_antigravity_cli()
+    assert probe_ok["ok"] is True and "实测连通成功" in probe_ok["message"]
+
+    # 3. codex_oauth auto-imports ~/.codex/auth.json & REST endpoints respond cleanly
+    fake_store = tmp_path / "app_store" / "codex_auth.json"
+    fake_cli = tmp_path / "home_codex" / "auth.json"
+    fake_cli.parent.mkdir(parents=True, exist_ok=True)
+    payload_b64 = base64.urlsafe_b64encode(json.dumps({"email": "creator@example.com", "exp": 9999999999}).encode()).decode().rstrip("=")
+    fake_jwt = f"eyJhbGciOiJub25lIn0.{payload_b64}.sig"
+    fake_cli.write_text(json.dumps({"tokens": {"access_token": fake_jwt, "id_token": fake_jwt}}), encoding="utf-8")
+    monkeypatch.setattr(cx, "_auth_store_path", lambda: fake_store)
+    monkeypatch.setattr(cx, "_local_codex_cli_path", lambda: fake_cli)
+
+    st = cx.get_codex_status()
+    assert st["logged_in"] is True and st["email"] == "creator@example.com"
+
+    ws = tmp_path / "v142_ws"
+    ws.mkdir()
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    client = TestClient(app)
+    r_st = client.get("/api/videolab/codex/status")
+    assert r_st.status_code == 200 and r_st.json()["logged_in"] is True
+    r_imp = client.post("/api/videolab/codex/import-cli")
+    assert r_imp.status_code == 200 and r_imp.json()["email"] == "creator@example.com"
+
+    # 4. Step 3a draft_director_rules uses compact manifest (omits 64 sticker IDs)
+    captured_prompt: dict[str, str] = {}
+
+    def _cap_llm(stage, prompt, settings=None):
+        captured_prompt["p"] = prompt
+        return {"content_genre": "工具演示", "recommended_style_preset": "cyber_desk"}, {"provider": "mock", "status": "ok"}
+
+    monkeypatch.setattr(aip, "call_text_llm_json", _cap_llm)
+    aip.draft_director_rules(
+        segments=[{"id": 1, "out_start": 0.0, "out_end": 3.0, "text": "AI 自动剪辑实操演示"}],
+        workspace_dir=ws,
+        settings=VideoLabSettings(llm_provider="antigravity_cli"),
+    )
+    assert "stamp_pain" not in captured_prompt["p"]
+    assert len(captured_prompt["p"]) < 2400
+
+    # 5. cleanup_workspace_storage(max_age_hours=0) clears fresh render cache while preserving bgm_library & projects
+    (ws / "renders").mkdir()
+    (ws / "renders" / "fresh_temp.mp4").write_bytes(b"x" * 4096)
+    (ws / "bgm_library").mkdir()
+    (ws / "bgm_library" / "keep.mp3").write_bytes(b"y" * 1024)
+    (ws / "projects").mkdir()
+    (ws / "projects" / "keep.json").write_text("{}", encoding="utf-8")
+
+    res_clean = cleanup_workspace_storage(ws, max_age_hours=0.0, include_uploads=False)
+    assert res_clean["removed_files"] >= 1
+    assert not (ws / "renders" / "fresh_temp.mp4").exists()
+    assert (ws / "bgm_library" / "keep.mp3").exists()
+    assert (ws / "projects" / "keep.json").exists()
+
+
+
 
 

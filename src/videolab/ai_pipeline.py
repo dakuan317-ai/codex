@@ -1008,19 +1008,35 @@ def build_studio_manifest(
     }
 
 
-def _format_manifest_for_prompt(manifest: dict[str, Any]) -> str:
-    """Render compact Studio Manifest text for LLM prompts (token-efficient yet complete)."""
+def _format_manifest_for_prompt(manifest: dict[str, Any], *, compact: bool = False) -> str:
+    """Render Studio Manifest text for LLM prompts.
+    `compact=True` (used by Step 3a rule drafting) keeps canvas, cloud capabilities, presets, and concise
+    component names while omitting 64 individual sticker IDs & per-field JSON schemas (~65% fewer tokens).
+    """
     canvas = manifest.get("canvas") or {}
     caps = manifest.get("cloud_capabilities") or {}
-    comp_lines = [
-        f"  - {c['id']}（{c['name']}）：适用={c['best_for']}；scene_data={json.dumps(c['scene_data'], ensure_ascii=False)}"
-        for c in (manifest.get("components") or [])
-    ]
     bgm = manifest.get("bgm") or {}
     custom_bgms = bgm.get("custom_library") or []
     bgm_line = f"内置={','.join(bgm.get('builtin_moods') or [])}" + (
         f"；用户真实曲库={[b['name'] for b in custom_bgms]}" if custom_bgms else ""
     )
+    if compact:
+        comp_names = ", ".join(f"{c['id']}({c['name']})" for c in (manifest.get("components") or []))
+        return (
+            "【工作台实时能力清单（精简摘要）】：\n"
+            f"- 画幅：{canvas.get('width')}x{canvas.get('height')}（{canvas.get('orientation')}），总长 {canvas.get('duration_sec', 0)}s，"
+            f"全片透明抠像={'已就绪' if canvas.get('speaker_has_full_alpha') else '无'}，分段抠像={canvas.get('alpha_segments_count', 0)}段\n"
+            f"- 云端能力：fal.ai(抠像+AI封面)={'可用' if caps.get('has_fal_key') else '未配'} | "
+            f"Pixabay空镜={'可用' if caps.get('has_pixabay_key') else '未配'} | Pexels空镜={'可用' if caps.get('has_pexels_key') else '未配'}\n"
+            f"- 视觉皮肤 style_preset：{' | '.join(manifest.get('style_presets') or [])}\n"
+            f"- 音频与BGM：{bgm_line}\n"
+            f"- 可用 16 大组件：{comp_names}"
+        )
+
+    comp_lines = [
+        f"  - {c['id']}（{c['name']}）：适用={c['best_for']}；scene_data={json.dumps(c['scene_data'], ensure_ascii=False)}"
+        for c in (manifest.get("components") or [])
+    ]
     stk = manifest.get("stickers") or {}
     stk_samples = "; ".join(f"{k}: {', '.join(v[:4])}" for k, v in (stk.get("by_category") or {}).items())
     return (
@@ -1098,7 +1114,7 @@ def draft_director_rules(
 
     prompt = (
         "你是顶级短视频视觉总导演（AI 大脑中枢）。\n"
-        "请先通读整篇口播稿，再结合下方【工作台实时能力与素材清单】，**自主为这条视频制定一套专属的《本片导演规则》**。\n"
+        "请先通读整篇口播稿，再结合下方【工作台实时能力清单】，**自主为这条视频制定一套专属的《本片导演规则》**。\n"
         "不要套用死板模板！根据这篇口播的真实体裁（教程实操/观点输出/工具对比/故事复盘/干货拆解）、情绪起伏与现有素材，自己判断：\n"
         "1. 最贴合本片的视觉基调与 style_preset；\n"
         "2. 节奏呼吸策略（哪些段落保持纯净口播特写，哪些段落用强视觉组件冲击，是否需要字在人后）；\n"
@@ -1106,7 +1122,7 @@ def draft_director_rules(
         "4. 分段抠像建议（matting_plan：只建议对最出彩的 1-2 个关键钩子/结尾段落做分段抠像，其余镜头保留原视频）；\n"
         "5. 专属录屏与外部实拍空镜的配合策略（broll_strategy）；\n"
         "6. 高点击 AI 封面视觉构图提示词方向（cover_art_direction，英文视觉描述 + 中文大字思路）。\n\n"
-        + _format_manifest_for_prompt(manifest)
+        + _format_manifest_for_prompt(manifest, compact=True)
         + ref_style_block
         + asset_block
         + instr_block

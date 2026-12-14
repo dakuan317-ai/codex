@@ -639,7 +639,8 @@ def cleanup_workspace_storage(
 ) -> dict[str, Any]:
     """Delete expired cache/render artifacts while strictly preserving projects, drafts, settings & avatar profiles."""
     ws = Path(workspace_dir).resolve()
-    cutoff = time.time() - max(0.0, float(max_age_hours)) * 3600.0
+    age_h = float(max_age_hours)
+    cutoff = (time.time() + 60.0) if age_h <= 0.0 else (time.time() - age_h * 3600.0)
     targets = list(_CLEANABLE_SUBDIRS)
     if not include_uploads and "uploads" in targets:
         targets.remove("uploads")

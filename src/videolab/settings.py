@@ -35,7 +35,7 @@ class VideoLabSettings(BaseModel):
     openai_base_url: str = ""
     llm_model: str = "gemini-2.5-flash"
     vision_model: str = "gemini-2.5-flash"
-    agy_model: str = "gemini-4-neon-high"
+    agy_model: str = ""
     codex_model: str = "gpt-5.3-codex"
 
     # Cloud Portrait Matting API ("字在人后" GPU Matting)
@@ -196,7 +196,8 @@ def load_settings(workspace_dir: str | Path | None = None) -> VideoLabSettings:
         "llm_provider": os.getenv("VIDEOLAB_LLM_PROVIDER", "auto") or "auto",
         "llm_model": os.getenv("VIDEOLAB_LLM_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash",
         "vision_model": os.getenv("VIDEOLAB_VISION_MODEL", "gemini-2.5-flash") or "gemini-2.5-flash",
-        "agy_model": os.getenv("VIDEOLAB_AGY_MODEL", "gemini-4-neon-high") or "gemini-4-neon-high",
+        "agy_model": os.getenv("VIDEOLAB_AGY_MODEL", "").strip(),
+        "codex_model": os.getenv("VIDEOLAB_CODEX_MODEL", "gpt-5.3-codex") or "gpt-5.3-codex",
         "matting_provider": os.getenv("VIDEOLAB_MATTING_PROVIDER", "auto") or "auto",
         "fal_api_key": os.getenv("FAL_KEY", ""),
         "replicate_api_token": os.getenv("REPLICATE_API_TOKEN", ""),
@@ -478,17 +479,13 @@ def test_settings_connections(
     else:
         results["openai_api"] = {"ok": False, "message": "未配置 OpenAI 兼容 API Key"}
 
-    # 4. Antigravity CLI check
+    # 4. Antigravity CLI real live probe
     try:
-        from autocut.llm_brain import find_antigravity_cli
+        from autocut.llm_brain import probe_antigravity_cli
 
-        agy_bin = find_antigravity_cli()
-        results["antigravity_cli"] = {
-            "ok": bool(agy_bin),
-            "message": f"已检测到本机 agy：{agy_bin}" if agy_bin else "本机未检测到 Antigravity CLI (agy)",
-        }
-    except Exception:
-        results["antigravity_cli"] = {"ok": False, "message": "未检测到 Antigravity CLI"}
+        results["antigravity_cli"] = probe_antigravity_cli(s.agy_model, timeout=22)
+    except Exception as exc:
+        results["antigravity_cli"] = {"ok": False, "message": f"Antigravity CLI 检测失败：{exc}"}
 
     # 4b. Codex / ChatGPT Plus OAuth check
     try:
@@ -503,7 +500,7 @@ def test_settings_connections(
             "message": (
                 f"已登录 Codex OAuth（{email or 'ChatGPT Plus'} · 模型 {s.codex_model or 'gpt-5.3-codex'}）"
                 if logged_in
-                else "本机未检测到 Codex OAuth 登录凭证（可在终端运行 codex login 登录后自动复用）"
+                else "未登录 Codex OAuth（可在上方点「🔑 浏览器登录 ChatGPT Plus」或「📥 导入 ~/.codex」）"
             ),
         }
     except Exception as exc:

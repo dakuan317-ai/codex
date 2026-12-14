@@ -1756,6 +1756,40 @@ export const videolabApi = {
       })
     ),
 
+  getCodexStatus: () =>
+    tryFetchJson<{ logged_in: boolean; email?: string; plan?: string; has_local_codex?: boolean; last_error?: string }>(
+      "/api/videolab/codex/status",
+      undefined,
+      () => ({ logged_in: false, email: "", plan: "", has_local_codex: false })
+    ),
+
+  startCodexLogin: () =>
+    tryFetchJson<{ ok: boolean; auth_url?: string; redirect_uri?: string }>(
+      "/api/videolab/codex/login/start",
+      { method: "POST" },
+      () => {
+        throw new Error("后端未连接，无法启动 Codex OAuth 登录");
+      }
+    ),
+
+  importLocalCodex: () =>
+    tryFetchJson<{ ok: boolean; logged_in: boolean; email?: string; plan?: string }>(
+      "/api/videolab/codex/import-cli",
+      { method: "POST" },
+      () => {
+        throw new Error("后端未连接，无法导入本机 ~/.codex 凭证");
+      }
+    ),
+
+  logoutCodex: () =>
+    tryFetchJson<{ ok: boolean; logged_in: boolean }>(
+      "/api/videolab/codex/logout",
+      { method: "POST" },
+      () => {
+        throw new Error("后端未连接，无法退出 Codex 登录");
+      }
+    ),
+
   bridgeDraftToNle: (draftId: string, style_preset: StylePresetId = "magazine_collage", aspect = "") =>
     tryFetchJson<{ project: TimelineProject; planning_table: VisualPlanningTable; draft: ScriptDraft; bridged_media?: BridgedMedia }>(
       `/api/videolab/script/${encodeURIComponent(draftId)}/bridge-nle`,

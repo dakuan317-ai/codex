@@ -272,7 +272,7 @@ def test_antigravity_cli_uses_isolated_cwd_and_json_mode(monkeypatch):
     assert "--mode" in captured["cmd"] and "plan" in captured["cmd"]
     assert "--output-format" in captured["cmd"] and "json" in captured["cmd"]
     assert captured["cwd"] != str(Path.home())
-    assert captured["timeout"] == 60
+    assert captured["timeout"] >= 60
 
 
 def test_render_stages_assets_inside_writable_bundle_dir(monkeypatch, tmp_path):

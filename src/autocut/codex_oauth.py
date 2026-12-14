@@ -60,15 +60,52 @@ def _decode_jwt_claims(token: str) -> dict[str, Any]:
         return {}
 
 
+def _parse_codex_auth_file(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        tokens = raw.get("tokens") or raw
+        access_token = str(tokens.get("access_token") or "").strip()
+        if not access_token:
+            return None
+        claims = _decode_jwt_claims(tokens.get("id_token") or access_token)
+        exp = float(claims.get("exp") or (time.time() + 3600))
+        auth_claims = claims.get("https://api.openai.com/auth") or {}
+        return {
+            "access_token": access_token,
+            "refresh_token": str(tokens.get("refresh_token") or ""),
+            "id_token": str(tokens.get("id_token") or ""),
+            "account_id": str(tokens.get("account_id") or auth_claims.get("chatgpt_account_id", "")),
+            "email": str(claims.get("email") or ""),
+            "plan": str(auth_claims.get("chatgpt_plan_type") or "plus"),
+            "expires_at": exp,
+            "source": "imported_codex_cli",
+            "updated_at": time.time(),
+        }
+    except Exception:
+        return None
+
+
 def _load_tokens() -> dict[str, Any] | None:
     store = _auth_store_path()
     if store.exists():
         try:
             data = json.loads(store.read_text(encoding="utf-8"))
+            if data.get("logged_out"):
+                return None
             if data.get("access_token"):
                 return data
         except Exception:
             pass
+    # Auto-detect & reuse existing local Codex CLI login (~/.codex/auth.json) seamlessly on first run
+    local_cli = _local_codex_cli_path()
+    if local_cli.exists():
+        parsed = _parse_codex_auth_file(local_cli)
+        if parsed:
+            try:
+                _save_tokens(parsed)
+            except Exception:
+                pass
+            return parsed
     return None
 
 
@@ -109,9 +146,12 @@ def import_local_codex_cli() -> dict[str, Any]:
 
 
 def logout_codex() -> None:
-    store = _auth_store_path()
-    if store.exists():
-        store.unlink()
+    if _local_codex_cli_path().exists():
+        _save_tokens({"logged_out": True, "updated_at": time.time()})
+    else:
+        store = _auth_store_path()
+        if store.exists():
+            store.unlink()
 
 
 def get_codex_status() -> dict[str, Any]:

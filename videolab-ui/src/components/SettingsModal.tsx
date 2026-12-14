@@ -23,7 +23,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
   const [provider, setProvider] = useState<VideoLabSettingsInfo["llm_provider"]>("auto");
   const [llmModel, setLlmModel] = useState("gemini-2.5-flash");
   const [visionModel, setVisionModel] = useState("gemini-2.5-flash");
-  const [agyModel, setAgyModel] = useState("gemini-4-neon-high");
+  const [agyModel, setAgyModel] = useState("");
   const [codexModel, setCodexModel] = useState("gpt-5.3-codex");
 
   const [st1, setSt1] = useState(true);
@@ -114,7 +114,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
         setProvider(s.llm_provider || "auto");
         setLlmModel(s.llm_model || "gemini-2.5-flash");
         setVisionModel(s.vision_model || "gemini-2.5-flash");
-        setAgyModel(s.agy_model || "gemini-4-neon-high");
+        setAgyModel(s.agy_model || "");
         setCodexModel(s.codex_model || "gpt-5.3-codex");
         setSt1(s.enable_semantic_rough_cut);
         setSt2(s.enable_ai_director_broll);
@@ -164,7 +164,7 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
       openai_base_url: openaiBase.trim(),
       llm_model: llmModel.trim() || "gemini-2.5-flash",
       vision_model: visionModel.trim() || "gemini-2.5-flash",
-      agy_model: agyModel.trim() || "gemini-4-neon-high",
+      agy_model: agyModel.trim(),
       codex_model: codexModel.trim() || "gpt-5.3-codex",
       matting_provider: mattingProvider,
       matting_custom_url: customMattingUrl.trim(),
@@ -219,12 +219,71 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
     }
   };
 
-  const handleCleanupStorage = async () => {
-    setBusy("cleanup");
+  const handleCodexBrowserLogin = async () => {
+    setBusy("codex_login");
     try {
-      const res = await videolabApi.runOpsCleanup(168, false);
+      const res = await videolabApi.startCodexLogin();
+      onToast("🔑 已在系统浏览器打开 ChatGPT Plus (Codex) 登录页，完成后这里会自动变绿！");
+      if (res.auth_url && window.location.protocol !== "file:") {
+        window.open(res.auth_url, "_blank", "noopener,noreferrer");
+      }
+      // Poll status for up to 60s so user sees green badge automatically right after OAuth callback
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 2000));
+        const st = await videolabApi.getCodexStatus();
+        if (st.logged_in) {
+          const fresh = await videolabApi.getSettings();
+          setInfo(fresh);
+          onSaved?.(fresh);
+          onToast(`✅ Codex OAuth 登录成功：${st.email || "ChatGPT Plus"}`);
+          break;
+        }
+      }
+    } catch (e) {
+      onToast(`启动 Codex 登录失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleCodexImportCli = async () => {
+    setBusy("codex_import");
+    try {
+      const st = await videolabApi.importLocalCodex();
+      const fresh = await videolabApi.getSettings();
+      setInfo(fresh);
+      onSaved?.(fresh);
+      onToast(`✅ 已导入本机 ~/.codex 登录凭证：${st.email || "ChatGPT Plus"}`);
+    } catch (e) {
+      onToast(`导入本机 ~/.codex 失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleCodexLogout = async () => {
+    setBusy("codex_logout");
+    try {
+      await videolabApi.logoutCodex();
+      const fresh = await videolabApi.getSettings();
+      setInfo(fresh);
+      onSaved?.(fresh);
+      onToast("已退出 Codex OAuth 登录");
+    } catch (e) {
+      onToast(`退出登录失败：${String(e)}`);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const handleCleanupStorage = async (maxAgeHours = 168) => {
+    setBusy(maxAgeHours <= 0 ? "cleanup_all" : "cleanup");
+    try {
+      const res = await videolabApi.runOpsCleanup(maxAgeHours, false);
       setStorageMb(res.storage_after.total_mb);
-      onToast(`🧹 已清理 ${res.removed_files} 个过期缓存文件，释放 ${res.freed_mb} MB（工程与草稿安全保留）`);
+      onToast(
+        `🧹 已清理 ${res.removed_files} 个临时缓存文件，释放 ${res.freed_mb} MB（工程草稿、原素材与自定义 BGM 均安全保留）`
+      );
     } catch (e) {
       onToast(`清理失败：${String(e)}`);
     } finally {
@@ -413,22 +472,56 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 />
               </div>
               <div className="space-y-1">
-                <Label className="text-[11px] text-fg-2">本机反重力 CLI (agy) 模型</Label>
+                <Label className="text-[11px] text-fg-2">本机反重力 CLI (agy) 模型（留空用默认，最快）</Label>
                 <Input
                   value={agyModel}
                   onChange={(e) => setAgyModel(e.target.value)}
-                  placeholder="gemini-4-neon-high"
+                  placeholder="留空使用本机 agy 默认模型（推荐）"
                   className="h-8 bg-bg-1 border-border font-mono text-xs"
                 />
               </div>
-              <div className="space-y-1 sm:col-span-2">
-                <Label className="text-[11px] text-fg-2">本机 Codex (ChatGPT Plus OAuth) 模型（复用 codex login 凭证）</Label>
-                <Input
-                  value={codexModel}
-                  onChange={(e) => setCodexModel(e.target.value)}
-                  placeholder="gpt-5.3-codex"
-                  className="h-8 bg-bg-1 border-border font-mono text-xs"
-                />
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label className="text-[11px] text-fg-2">本机 Codex (ChatGPT Plus OAuth) 模型 & 一键登录</Label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input
+                    value={codexModel}
+                    onChange={(e) => setCodexModel(e.target.value)}
+                    placeholder="gpt-5.3-codex"
+                    className="h-8 flex-1 min-w-[160px] bg-bg-1 border-border font-mono text-xs"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs shrink-0"
+                    disabled={!!busy}
+                    onClick={() => void handleCodexBrowserLogin()}
+                  >
+                    {busy === "codex_login" ? "等待浏览器登录..." : "🔑 浏览器登录 ChatGPT Plus"}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="h-8 text-xs shrink-0"
+                    disabled={!!busy}
+                    onClick={() => void handleCodexImportCli()}
+                  >
+                    {busy === "codex_import" ? "导入中..." : "📥 导入 ~/.codex"}
+                  </Button>
+                  {info?.providers_status?.chatgpt_oauth?.available && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 text-xs text-rose-400 shrink-0"
+                      disabled={!!busy}
+                      onClick={() => void handleCodexLogout()}
+                    >
+                      退出登录
+                    </Button>
+                  )}
+                </div>
               </div>
             </div>
           </div>
@@ -743,15 +836,27 @@ export const SettingsModal: React.FC<Props> = ({ open, onClose, onToast, onSaved
                 <Label className="text-[11px] text-fg-2">
                   工作区占用：{storageMb != null ? `${storageMb} MB` : "统计中..."}
                 </Label>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="w-full h-8 text-xs"
-                  disabled={!!busy}
-                  onClick={() => void handleCleanupStorage()}
-                >
-                  {busy === "cleanup" ? "清理中..." : "🧹 清理 7 天前缓存"}
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="flex-1 h-8 text-[11px] px-2"
+                    disabled={!!busy}
+                    onClick={() => void handleCleanupStorage(168)}
+                  >
+                    {busy === "cleanup" ? "清理中..." : "🧹 7天前"}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="flex-1 h-8 text-[11px] px-2 border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
+                    disabled={!!busy}
+                    onClick={() => void handleCleanupStorage(0)}
+                    title="清理全部渲染/预览/抠像临时缓存，工程草稿、原素材与自定义 BGM 均安全保留"
+                  >
+                    {busy === "cleanup_all" ? "清理中..." : "🗑️ 清理全部缓存"}
+                  </Button>
+                </div>
               </div>
             </div>
           </div>

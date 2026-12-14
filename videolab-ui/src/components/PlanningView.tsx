@@ -2346,8 +2346,8 @@ export const PlanningView: React.FC<Props> = ({
               </div>
             )}
             {jobError && (
-              <div className="flex items-start justify-between gap-2 rounded-md border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                <span className="break-all leading-relaxed">{jobError}</span>
+              <div className="flex items-start justify-between gap-2 rounded-md border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 max-h-36 overflow-y-auto">
+                <span className="break-words leading-relaxed whitespace-pre-wrap">{jobError}</span>
                 <button
                   type="button"
                   onClick={() => setJobError("")}

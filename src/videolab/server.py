@@ -2386,6 +2386,43 @@ def run_ops_recover() -> dict[str, Any]:
     return recover_stale_jobs(VIDEOLAB_ROOT)
 
 
+@app.get("/api/videolab/codex/status")
+def get_videolab_codex_status() -> dict[str, Any]:
+    from autocut.codex_oauth import get_codex_status
+
+    return get_codex_status()
+
+
+@app.post("/api/videolab/codex/login/start")
+def start_videolab_codex_login() -> dict[str, Any]:
+    from autocut.codex_oauth import start_codex_browser_login
+
+    try:
+        res = start_codex_browser_login(open_browser=True)
+        return {"ok": True, **res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"启动 ChatGPT Plus OAuth 登录失败：{exc}") from exc
+
+
+@app.post("/api/videolab/codex/import-cli")
+def import_videolab_codex_cli() -> dict[str, Any]:
+    from autocut.codex_oauth import import_local_codex_cli
+
+    try:
+        st = import_local_codex_cli()
+        return {"ok": True, **st}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/videolab/codex/logout")
+def logout_videolab_codex() -> dict[str, Any]:
+    from autocut.codex_oauth import get_codex_status, logout_codex
+
+    logout_codex()
+    return {"ok": True, **get_codex_status()}
+
+
 def serve_videolab(host: str = "127.0.0.1", port: int = 7861) -> None:
     from .commercial_ops import recover_stale_jobs
 

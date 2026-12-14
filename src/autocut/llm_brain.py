@@ -203,7 +203,7 @@ def _resolve_cmd_shim_to_node(agy_bin: str) -> list[str] | None:
     return None
 
 
-def _call_antigravity_cli(prompt: str, model: str = "") -> tuple[dict[str, Any], str]:
+def _call_antigravity_cli(prompt: str, model: str = "", *, timeout: int = 150) -> tuple[dict[str, Any], str]:
     agy_bin = find_antigravity_cli()
     if not agy_bin:
         raise RuntimeError("未检测到本机 Antigravity CLI (agy)")
@@ -216,32 +216,40 @@ def _call_antigravity_cli(prompt: str, model: str = "") -> tuple[dict[str, Any],
 
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
-    model_args = ["--model", model] if model else []
+    clean_model = (model or "").strip()
+    model_args = ["--model", clean_model] if clean_model else []
 
     with tempfile.TemporaryDirectory(prefix="autocut_agy_") as empty_cwd:
         # Never pass raw user prompt as CLI args to a Windows .cmd/.bat shim (prevents cmd.exe injection & 8191-char limit).
-        # Also prefer stdin whenever prompt is long (>6000 chars) to avoid OS command-line length limits.
-        use_stdin_primary = still_cmd_shim or len(prompt) > 6000
+        # Prefer stdin when prompt > 2500 chars to keep Windows command-line arguments compact & fast.
+        use_stdin_primary = still_cmd_shim or len(prompt) > 2500
 
-        invocations: list[tuple[list[str], str | None]] = []
+        invocations: list[tuple[list[str], str | None, str]] = []
         if use_stdin_primary:
-            invocations.append(([*exec_prefix, *model_args, "--mode", "plan", "--output-format", "json"], prompt))
-            invocations.append(([*exec_prefix, *model_args], prompt))
+            invocations.append(([*exec_prefix, *model_args, "--mode", "plan", "--output-format", "json"], prompt, clean_model or "default"))
+            if clean_model:
+                invocations.append(([*exec_prefix, "--mode", "plan", "--output-format", "json"], prompt, "default"))
+            invocations.append(([*exec_prefix, *model_args], prompt, clean_model or "default"))
             if not still_cmd_shim and len(prompt) <= 24000:
-                invocations.append(([*exec_prefix, "-p", prompt, *model_args, "--mode", "plan", "--output-format", "json"], None))
-                invocations.append(([*exec_prefix, "-p", prompt, *model_args], None))
+                invocations.append(([*exec_prefix, "-p", prompt, *model_args, "--output-format", "json"], None, clean_model or "default"))
+                if clean_model:
+                    invocations.append(([*exec_prefix, "-p", prompt, "--output-format", "json"], None, "default"))
         else:
-            invocations.append(([*exec_prefix, "-p", prompt, *model_args, "--mode", "plan", "--output-format", "json"], None))
-            invocations.append(([*exec_prefix, "-p", prompt, *model_args], None))
+            invocations.append(([*exec_prefix, "-p", prompt, *model_args, "--mode", "plan", "--output-format", "json"], None, clean_model or "default"))
+            if clean_model:
+                # If a hardcoded/stale model alias fails or times out, fall back cleanly to agy's native default model
+                invocations.append(([*exec_prefix, "-p", prompt, "--mode", "plan", "--output-format", "json"], None, "default"))
+            invocations.append(([*exec_prefix, "-p", prompt, *model_args, "--output-format", "json"], None, clean_model or "default"))
+            invocations.append(([*exec_prefix, "-p", prompt], None, "default"))
 
         last_err = ""
-        for idx, (cmd, stdin_text) in enumerate(invocations):
+        for idx, (cmd, stdin_text, used_model) in enumerate(invocations):
             run_kw: dict[str, Any] = {
                 "cwd": empty_cwd,
                 "env": env,
                 "capture_output": True,
                 "text": True,
-                "timeout": 60,
+                "timeout": timeout,
                 "encoding": "utf-8",
                 "errors": "replace",
                 "creationflags": creationflags,
@@ -251,26 +259,67 @@ def _call_antigravity_cli(prompt: str, model: str = "") -> tuple[dict[str, Any],
             else:
                 run_kw["stdin"] = subprocess.DEVNULL
 
-            res = subprocess.run(cmd, **run_kw)
+            try:
+                res = subprocess.run(cmd, **run_kw)
+            except subprocess.TimeoutExpired:
+                last_err = (
+                    f"agy 执行超时 ({timeout}s，模型={used_model})："
+                    "请检查本机 agy 是否已完成登录/可响应，或在「Key/模型」中将 agy 模型留空或切换 Codex OAuth"
+                )
+                # Try next fallback variant (e.g. default model without --mode plan) on first timeout only if budget allows
+                if idx == 0 and len(invocations) > 1 and timeout >= 30:
+                    continue
+                raise RuntimeError(last_err) from None
+
             if res.returncode == 0:
                 raw = _unwrap_agy_output(res.stdout)
                 if raw.strip():
                     return _extract_json_object(raw), raw
-                last_err = "agy 返回为空"
+                last_err = f"agy 返回为空 (模型={used_model})"
                 if idx + 1 < len(invocations):
                     continue
                 raise RuntimeError(last_err)
             err = (res.stderr or res.stdout or "").strip()
-            last_err = f"agy 执行失败 (code={res.returncode}): {err[:240]}"
-            flag_unsupported = any(
+            last_err = f"agy 执行失败 (code={res.returncode}, 模型={used_model}): {err[:240]}"
+            retryable = any(
                 tok in err.lower()
-                for tok in ("unknown flag", "not defined", "invalid argument", "unrecognized", "missing required", "expected")
+                for tok in (
+                    "unknown flag", "not defined", "invalid argument", "unrecognized",
+                    "missing required", "expected", "model", "not found", "unsupported",
+                )
             )
-            if idx + 1 < len(invocations) and (flag_unsupported or stdin_text is not None):
+            if idx + 1 < len(invocations) and (retryable or stdin_text is not None or bool(clean_model)):
                 continue
             raise RuntimeError(last_err)
 
         raise RuntimeError(last_err or "agy 执行失败")
+
+
+def probe_antigravity_cli(model: str = "", *, timeout: int = 22) -> dict[str, Any]:
+    """Run a real lightweight JSON round-trip against local agy CLI so connectivity tests aren't false positives."""
+    agy_bin = find_antigravity_cli()
+    if not agy_bin:
+        return {"ok": False, "path": "", "message": "本机未检测到 Antigravity CLI (agy)"}
+    t0 = time.perf_counter()
+    try:
+        parsed, _ = _call_antigravity_cli(
+            'Reply ONLY with valid JSON: {"ok": true}',
+            model=model,
+            timeout=timeout,
+        )
+        ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "ok": isinstance(parsed, dict),
+            "path": agy_bin,
+            "duration_ms": ms,
+            "message": f"本机 agy 实测连通成功（{agy_bin} · {ms}ms）",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "path": agy_bin,
+            "message": f"已检测到 {agy_bin}，但实测调用失败：{str(exc)[:180]}",
+        }
 
 
 def call_json_brain(
