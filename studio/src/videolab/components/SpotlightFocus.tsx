@@ -63,31 +63,33 @@ export const SpotlightFocus: React.FC<{
       {subPoints.length > 0 && (
         <div
           style={{
-            marginTop: 28,
+            marginTop: 30,
             display: "flex",
             flexDirection: isPortrait ? "column" : "row",
             gap: 16,
           }}
         >
           {subPoints.slice(0, 3).map((pt, i) => {
-            const pIn = spring({ frame: Math.max(0, local - 8 - i * 6), fps, config: { damping: 14, stiffness: 170 } });
+            const pLocal = Math.max(0, local - 3 - i * 4);
+            const pIn = spring({ frame: pLocal, fps, config: { damping: 14, stiffness: 210 } });
+            const pOp = interpolate(pLocal, [0, 4], [0.25, 1], { extrapolateRight: "clamp" });
             return (
               <div
                 key={i}
                 style={{
                   flex: 1,
-                  background: "rgba(255,255,255,0.06)",
-                  border: "1px solid rgba(255,255,255,0.16)",
-                  borderRadius: 14,
-                  padding: "16px 20px",
-                  fontSize: isPortrait ? 26 : 23,
-                  fontWeight: 700,
-                  color: theme.text_primary,
-                  opacity: pIn,
-                  transform: `translateY(${interpolate(pIn, [0, 1], [18, 0])}px)`,
+                  background: "rgba(255,255,255,0.11)",
+                  border: `1.5px solid ${theme.accent}55`,
+                  borderRadius: 16,
+                  padding: isPortrait ? "20px 24px" : "18px 22px",
+                  fontSize: isPortrait ? 30 : 24,
+                  fontWeight: 800,
+                  color: "#F8FAFC",
+                  opacity: pOp,
+                  transform: `translateY(${interpolate(pIn, [0, 1], [14, 0])}px)`,
                 }}
               >
-                <span style={{ color: theme.accent, marginRight: 8 }}>✦</span>
+                <span style={{ color: theme.accent, marginRight: 10 }}>✦</span>
                 {pt}
               </div>
             );

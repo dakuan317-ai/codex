@@ -166,15 +166,15 @@ export const BrollStage: React.FC<{
       </div>
     );
 
-  const stageW = isPortrait ? 970 : 1080;
-  const stageH = isPortrait ? (styleKind === "tech_window" || styleKind === "tilt_3d" ? 660 : 720) : 580;
+  const stageW = isPortrait ? 1018 : 1080;
+  const stageH = isPortrait ? (styleKind === "tech_window" || styleKind === "tilt_3d" ? 760 : 810) : 580;
 
   return (
     <div
       style={{
         position: "relative",
         width: stageW,
-        maxWidth: "96%",
+        maxWidth: "98%",
         height: stageH,
         perspective: 1400,
         display: "flex",

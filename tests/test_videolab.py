@@ -3386,7 +3386,127 @@ def test_v143_live_storyboard_wysiwyg_nle_monitor(tmp_path: Path, monkeypatch):
     assert all(sc["speaker_layout"] == "hidden" for sc in sb3["scenes"])
 
 
+def test_v144_matting_persistence_schema_bridge_chapters_and_subtitles(tmp_path: Path, monkeypatch):
+    """v1.4.4 regressions:
+    1. Matting persistence: both full-video alpha & segmented alpha survive AI director planning,
+       NLE import (/planning/to-nle), and _resolve_render_media without being overwritten back to opaque video.
+    2. 5-component Studio Manifest schema bridge: checklist string[], diagram_flow steps[],
+       typewriter_board headline/body, stat_counter metric_value/metric_label, torn_paper_gallery cards[]
+       normalize cleanly into valid Remotion props (no more blank grey ChecklistCard bars!).
+    3. Portrait 9:16 chapters strip verbose prefixes and stay <=5 chars (zero '...' truncation).
+    4. Subtitle chunking never strands dangling conjunctions like '和' at line end.
+    """
+    import videolab.server as srv
+    from videolab.ai_pipeline import _apply_viral_cinematography_pass
+    from videolab.director_pro import generate_planning_table, planning_table_to_storyboard
+    from videolab.timeline import MultiTrackEngine
 
+    ws = tmp_path / "v144_ws"
+    ws.mkdir()
+    monkeypatch.setattr(srv, "VIDEOLAB_ROOT", ws)
+    eng = MultiTrackEngine(ws / "nle")
+    monkeypatch.setattr(srv, "engine", eng)
 
+    raw_mp4 = ws / "raw_spk.mp4"
+    alpha_webm = ws / "alpha_spk.webm"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=360x640:d=8", "-c:v", "libx264", "-preset", "ultrafast", str(raw_mp4)],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "color=c=0x00FF00@0.5:s=360x640:d=4,format=yuva420p",
+            "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-auto-alt-ref", "0",
+            str(alpha_webm),
+        ],
+        check=True,
+    )
 
+    tbl = generate_planning_table(
+        [
+            {"out_start": 0.0, "out_end": 4.0, "text": "一键抠像把字做在人的后面，还有24种卡点音效和10套精选配乐自动混音"},
+            {"out_start": 4.0, "out_end": 8.0, "text": "脚本到成片四步全打通，效率提升10倍"},
+        ],
+        duration_sec=8.0,
+        aspect="9:16",
+    )
+    assert len(tbl.rows) >= 2
+    tbl.speaker_src = str(raw_mp4)
+    tbl.raw_speaker_src = str(raw_mp4)
+    tbl.speaker_has_alpha = False
+    tbl.alpha_segments = [{"start": 0.0, "end": 4.0, "alpha_video": str(alpha_webm)}]
+    tbl.chapters = ["01 缘起：两天手搓AI工作台", "02 全流程与毫秒级编排", "03 特效素材库与一键抠像", "04 广播级质感与一鱼两吃"]
 
+    # 1a. Segmented matting survives _apply_viral_cinematography_pass on row 0 without downgrading cutout_hero!
+    tbl.rows[0].component_type = "behind_head"
+    _apply_viral_cinematography_pass(tbl, llm_presets={tbl.rows[0].row_id: "cutout_hero"}, respect_llm_choices=True)
+    assert tbl.rows[0].speaker_shape == "cutout"
+    assert tbl.rows[0].data.get("alpha_overlay_src") == str(alpha_webm)
+
+    # 1b. Full-video matting survives planning_to_nle AND _resolve_render_media even if req.speaker_has_alpha=False & req.speaker_src=raw
+    tbl_full = tbl.model_copy(deep=True)
+    tbl_full.speaker_src = str(alpha_webm)
+    tbl_full.speaker_has_alpha = True
+    client = TestClient(app)
+    r_nle = client.post(
+        "/api/videolab/planning/to-nle",
+        json={"planning_table": tbl_full.model_dump(), "speaker_src": str(raw_mp4)},
+    )
+    assert r_nle.status_code == 200, r_nle.text
+    assert r_nle.json()["speaker_src"] == str(alpha_webm)
+    assert r_nle.json()["speaker_has_alpha"] is True
+
+    resolved_spk, *_ = srv._resolve_render_media(
+        srv.PlanningRenderReq(table=tbl_full, speaker_src=str(raw_mp4), speaker_has_alpha=False)
+    )
+    assert resolved_spk == str(alpha_webm)
+
+    # 2. All 5 Studio Manifest AI scene_data schemas normalize losslessly into Remotion props
+    tbl2 = generate_planning_table(
+        [
+            {"out_start": 0.0, "out_end": 3.0, "text": "还有24种卡点音效和10套精选配乐自动混音"},
+            {"out_start": 3.0, "out_end": 6.0, "text": "从写脚本出数字人到自动分镜导出"},
+            {"out_start": 6.0, "out_end": 9.0, "text": "核心观点拆解，效率直接起飞"},
+            {"out_start": 9.0, "out_end": 12.0, "text": "实测效率提升10倍"},
+            {"out_start": 12.0, "out_end": 15.0, "text": "三大亮点一次看全"},
+        ],
+        duration_sec=15.0,
+        aspect="9:16",
+    )
+    tbl2.chapters = tbl.chapters
+    tbl2.rows[0].component_type = "checklist"
+    tbl2.rows[0].data = {"items": ["24种卡点音效", "10套精选背景音乐", "广播级母带降噪"]}
+    tbl2.rows[1].component_type = "diagram_flow"
+    tbl2.rows[1].data = {"steps": ["导入原片ASR", "AI导演编排", "Remotion终渲"]}
+    tbl2.rows[2].component_type = "typewriter_board"
+    tbl2.rows[2].data = {"headline": "全流程提效", "body": "不再手动逐帧对齐，一键直出"}
+    tbl2.rows[3].component_type = "stat_counter"
+    tbl2.rows[3].data = {"metric_value": "10x", "metric_label": "剪辑提效"}
+    tbl2.rows[4].component_type = "torn_paper_gallery"
+    tbl2.rows[4].data = {"cards": ["自动切气口", "精准落录屏", "一鱼两吃"]}
+
+    sb = planning_table_to_storyboard(tbl2, workspace_dir=ws)
+    # Checklist normalized string[] -> [{num, text, highlight}]
+    chk_items = sb.scenes[0].data["items"]
+    assert isinstance(chk_items[0], dict) and chk_items[0]["text"] == "24种卡点音效" and chk_items[0]["num"] == "01"
+    # DiagramFlow normalized steps[] -> nodes[{label, title}]
+    diag_nodes = sb.scenes[1].data["nodes"]
+    assert len(diag_nodes) == 3 and diag_nodes[1]["title"] == "AI导演编排"
+    # TypewriterBoard mapped headline/body -> header/lines
+    assert sb.scenes[2].data["header"] == "全流程提效"
+    assert any("一键直出" in ln for ln in sb.scenes[2].data["lines"])
+    # StatCounter parsed metric_value/metric_label -> value/suffix/unit
+    assert sb.scenes[3].data["value"] == 10 and sb.scenes[3].data["suffix"] == "x" and sb.scenes[3].data["unit"] == "剪辑提效"
+    # TornPaperGallery normalized cards string[] -> [{tag, title, note}]
+    tp_cards = sb.scenes[4].data["cards"]
+    assert isinstance(tp_cards[0], dict) and tp_cards[0]["title"] == "自动切气口"
+
+    # 3. Portrait chapters condensed to <=5 chars with prefixes stripped
+    assert len(sb.chapters) == 4
+    assert all(len(ch.title) <= 5 for ch in sb.chapters)
+    assert sb.chapters[0].title == "缘起"
+
+    # 4. Subtitles never end a chunk with dangling conjunction '和'
+    sub_texts = [s.zh for s in sb.subtitles if "音效" in s.zh or "配乐" in s.zh]
+    assert sub_texts and all(not t.endswith("和") for t in sub_texts), sub_texts

@@ -8,7 +8,7 @@ const TORN_BOTTOM_CLIP =
 
 export const TornPaperGallery: React.FC<{
   title: string;
-  cards?: Array<{ tag: string; title: string; note: string }>;
+  cards?: Array<{ tag?: string; title?: string; note?: string; text?: string } | string>;
   startFrame: number;
   theme: VideoLabTheme;
 }> = ({
@@ -26,9 +26,21 @@ export const TornPaperGallery: React.FC<{
   const isPortrait = height > width;
   const local = Math.max(0, frame - startFrame);
   const step = Math.floor(local / Math.max(1, Math.round(fps / 6)));
+  const normCards = (Array.isArray(cards) ? cards : [])
+    .slice(0, 3)
+    .map((raw, i) =>
+      typeof raw === "string"
+        ? { tag: `0${i + 1} 要点`, title: raw, note: "" }
+        : {
+            tag: String(raw?.tag || `0${i + 1} 要点`),
+            title: String(raw?.title || raw?.text || ""),
+            note: String(raw?.note || ""),
+          }
+    )
+    .filter((c) => Boolean(c.title));
 
   return (
-    <div style={{ width: "95%", maxWidth: isPortrait ? 940 : 1260, fontFamily: FONT_STACK }}>
+    <div style={{ width: "95%", maxWidth: isPortrait ? 960 : 1260, fontFamily: FONT_STACK }}>
       <div
         style={{
           fontFamily: SERIF_STACK,
@@ -43,7 +55,7 @@ export const TornPaperGallery: React.FC<{
         {title}
       </div>
       <div style={{ display: "grid", gridTemplateColumns: isPortrait ? "1fr" : "repeat(3, 1fr)", gap: 22 }}>
-        {cards.slice(0, 3).map((c, i) => {
+        {normCards.map((c, i) => {
           const sp = spring({ frame: Math.max(0, local - i * 7), fps, config: { damping: 12, stiffness: 170 } });
           const tilt = (i === 1 ? 2.0 : -2.2) + ((step + i) % 2 ? 0.45 : -0.45);
           return (

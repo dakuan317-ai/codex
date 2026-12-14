@@ -160,10 +160,10 @@ const VideoLabStage: React.FC<{
         }
       : {
           position: "absolute",
-          top: 175,
-          left: 38,
-          right: 38,
-          height: 860,
+          top: 148,
+          left: 26,
+          right: 26,
+          height: 930,
           overflow: "hidden",
           display: "flex",
           alignItems: "center",
@@ -195,11 +195,17 @@ const VideoLabStage: React.FC<{
 
   let card: React.ReactNode = null;
   switch (scene.type) {
-    case "typewriter_board":
+    case "typewriter_board": {
+      const tbLines: string[] =
+        Array.isArray(d.lines) && d.lines.length > 0
+          ? d.lines
+          : [d.headline, d.body, scene.title, scene.subtitle].filter(
+              (v): v is string => typeof v === "string" && v.trim().length > 0
+            );
       card = (
         <TypewriterBoard
-          header={d.header}
-          lines={Array.isArray(d.lines) ? d.lines : [scene.title, scene.subtitle].filter(Boolean)}
+          header={d.header || d.headline}
+          lines={tbLines}
           highlight={d.highlight || scene.trigger_word}
           footer={d.footer}
           startFrame={startFrame}
@@ -207,6 +213,7 @@ const VideoLabStage: React.FC<{
         />
       );
       break;
+    }
     case "magazine_collage":
       card = (
         <MagazineCollage
@@ -281,12 +288,21 @@ const VideoLabStage: React.FC<{
         />
       );
       break;
-    case "stat_counter":
+    case "stat_counter": {
+      let statVal = Number(d.value);
+      let statSuf = d.suffix ?? "+";
+      if ((Number.isNaN(statVal) || d.value === undefined) && d.metric_value !== undefined) {
+        const m = String(d.metric_value).match(/(\d+(?:\.\d+)?)\s*([^\d\s]{0,4})/);
+        if (m) {
+          statVal = Number(m[1]);
+          if (m[2]) statSuf = m[2];
+        }
+      }
       card = (
         <StatCounter
-          value={Number(d.value ?? 60)}
-          suffix={d.suffix ?? "+"}
-          unit={d.unit ?? ""}
+          value={Number.isNaN(statVal) ? 60 : statVal}
+          suffix={statSuf}
+          unit={d.unit || d.metric_label || ""}
           kicker={d.kicker || scene.badge}
           subtitle={scene.subtitle}
           theme={props.theme}
@@ -294,17 +310,32 @@ const VideoLabStage: React.FC<{
         />
       );
       break;
-    case "diagram_flow":
+    }
+    case "diagram_flow": {
+      const rawSteps = Array.isArray(d.steps) && d.steps.length >= 2 ? d.steps : d.nodes || [];
+      const diagNodes = rawSteps
+        .map((st: unknown, i: number) =>
+          typeof st === "string"
+            ? { label: `STEP 0${i + 1}`, title: st }
+            : st && typeof st === "object"
+              ? {
+                  label: String((st as { label?: string }).label || `STEP 0${i + 1}`),
+                  title: String((st as { title?: string; text?: string }).title || (st as { text?: string }).text || ""),
+                }
+              : null
+        )
+        .filter((x: { label: string; title: string } | null): x is { label: string; title: string } => Boolean(x && x.title));
       card = (
         <DiagramFlow
           title={scene.title}
-          nodes={d.nodes || []}
+          nodes={diagNodes}
           center={d.center}
           theme={props.theme}
           startFrame={startFrame}
         />
       );
       break;
+    }
     case "notify_stack":
       card = (
         <NotifyStack

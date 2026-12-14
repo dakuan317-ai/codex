@@ -234,13 +234,13 @@ export const PlanningView: React.FC<Props> = ({
   const [ingestedAudio, setIngestedAudio] = useState(table.audio_src || bridgedMedia?.audio_path || "");
   const [alphaVideoPath, setAlphaVideoPath] = useState(
     bridgedMedia?.alpha_video_path ||
-      (table.speaker_has_alpha && (table.speaker_src || "").toLowerCase().endsWith(".webm") ? table.speaker_src || "" : "")
+      (table.speaker_has_alpha && table.speaker_src ? table.speaker_src : "")
   );
   const [alphaPreviewUrl, setAlphaPreviewUrl] = useState("");
   const [speakerHasAlpha, setSpeakerHasAlpha] = useState(
     Boolean(
-      bridgedMedia?.alpha_video_path ||
-        (table.speaker_has_alpha && (table.speaker_src || "").toLowerCase().endsWith(".webm"))
+      (bridgedMedia?.has_real_alpha && bridgedMedia?.alpha_video_path) ||
+        (table.speaker_has_alpha && table.speaker_src)
     )
   );
   const [autoFetchStockBroll, setAutoFetchStockBroll] = useState<boolean>(
@@ -351,12 +351,15 @@ export const PlanningView: React.FC<Props> = ({
     if (extSpk && extSpk !== lastTableMediaRef.current.speaker) {
       lastTableMediaRef.current.speaker = extSpk;
       setIngestedSpeaker(extSpk);
-      if (table.speaker_has_alpha && extSpk.toLowerCase().endsWith(".webm")) {
+      if (table.speaker_has_alpha) {
         setAlphaVideoPath(extSpk);
         setSpeakerHasAlpha(true);
-      } else if (!table.speaker_has_alpha) {
+      } else if (!table.speaker_has_alpha && extSpk !== alphaVideoPath) {
         setSpeakerHasAlpha(false);
       }
+    } else if (table.speaker_has_alpha && extSpk && (!alphaVideoPath || !speakerHasAlpha)) {
+      setAlphaVideoPath(extSpk);
+      setSpeakerHasAlpha(true);
     }
     if (extRaw && extRaw !== lastTableMediaRef.current.raw) {
       lastTableMediaRef.current.raw = extRaw;
@@ -368,7 +371,7 @@ export const PlanningView: React.FC<Props> = ({
     }
     const nextAsp: "16:9" | "9:16" = table.height > table.width ? "9:16" : "16:9";
     setAspect(nextAsp);
-  }, [table.speaker_src, table.raw_speaker_src, table.audio_src, table.speaker_has_alpha, table.width, table.height]);
+  }, [table.speaker_src, table.raw_speaker_src, table.audio_src, table.speaker_has_alpha, table.width, table.height, alphaVideoPath, speakerHasAlpha]);
 
   // Persist user audio mix controls (BGM track / volume / SFX volume) to table & localStorage
   useEffect(() => {
@@ -632,12 +635,22 @@ export const PlanningView: React.FC<Props> = ({
 
   useEffect(() => {
     if (!bridgedMedia) return;
+    const curTbl = tableRef.current;
     const spk = bridgedMedia.alpha_video_path || bridgedMedia.avatar_video_path;
     if (bridgedMedia.avatar_video_path) setRawCleanSpeaker(bridgedMedia.avatar_video_path);
-    if (spk) setIngestedSpeaker(spk);
     if (bridgedMedia.audio_path) setIngestedAudio(bridgedMedia.audio_path);
-    setAlphaVideoPath(bridgedMedia.alpha_video_path || "");
-    setSpeakerHasAlpha(Boolean(bridgedMedia.has_real_alpha && bridgedMedia.alpha_video_path));
+    if (bridgedMedia.has_real_alpha && bridgedMedia.alpha_video_path) {
+      setIngestedSpeaker(bridgedMedia.alpha_video_path);
+      setAlphaVideoPath(bridgedMedia.alpha_video_path);
+      setSpeakerHasAlpha(true);
+    } else if (curTbl.speaker_has_alpha && curTbl.speaker_src) {
+      // Preserve existing matted transparent portrait on the planning table; do NOT wipe back to opaque!
+      setIngestedSpeaker(curTbl.speaker_src);
+      setAlphaVideoPath(curTbl.speaker_src);
+      setSpeakerHasAlpha(true);
+    } else if (spk) {
+      setIngestedSpeaker(spk);
+    }
   }, [bridgedMedia]);
 
   const activePreset = presets.find((p) => p.id === stylePreset);
@@ -1252,6 +1265,21 @@ export const PlanningView: React.FC<Props> = ({
     onToast("🎉 一鱼两吃完成！已同时生成 9:16 竖屏（抖音/小红书）与 16:9 横屏（B站）商业成片！");
   };
 
+  /** Single source of truth for transparent matting across table + local UI state (prevents tab/refresh resets from overwriting cutout back to raw video). */
+  const resolveEffectiveAlpha = (srcTbl: VisualPlanningTable) => {
+    const tblHasFull = Boolean(srcTbl.speaker_has_alpha && srcTbl.speaker_src);
+    const localHasFull = Boolean(alphaVideoPath && speakerHasAlpha);
+    const hasFullAlpha = tblHasFull || localHasFull;
+    const alphaPath = (localHasFull ? alphaVideoPath : "") || (tblHasFull ? srcTbl.speaker_src || "" : "");
+    const segs = Array.isArray(srcTbl.alpha_segments) ? srcTbl.alpha_segments.filter((s) => Boolean(s?.alpha_video)) : [];
+    return {
+      hasFullAlpha: Boolean(hasFullAlpha && alphaPath),
+      alphaPath,
+      hasSegmentAlpha: segs.length > 0,
+      alphaSegments: segs,
+    };
+  };
+
   const handleRender = async () => {
     const media = resolveRenderMedia();
     if (!media) return;
@@ -1260,11 +1288,16 @@ export const PlanningView: React.FC<Props> = ({
     setDualOutputs(null);
     setRenderProg({ running: true, progress: 6, step: "已提交 Remotion 后台渲染队列..." });
     try {
-      const hasRealAlpha = Boolean(alphaVideoPath && speakerHasAlpha);
+      const alphaInfo = resolveEffectiveAlpha(table);
+      const effSpk = alphaInfo.hasFullAlpha ? alphaInfo.alphaPath : media.speaker;
       const job = await videolabApi.renderFromPlanningAsync({
-        table: { ...table, speaker_has_alpha: hasRealAlpha },
-        speaker_src: hasRealAlpha ? alphaVideoPath : media.speaker,
-        speaker_has_alpha: hasRealAlpha,
+        table: {
+          ...table,
+          speaker_src: effSpk,
+          speaker_has_alpha: alphaInfo.hasFullAlpha,
+        },
+        speaker_src: effSpk,
+        speaker_has_alpha: alphaInfo.hasFullAlpha,
         audio_src: media.audio,
         sticker_src: stickerPath,
         bgm_path: selectedBgmPath,
@@ -1309,11 +1342,16 @@ export const PlanningView: React.FC<Props> = ({
     setDualOutputs(null);
     setRenderProg({ running: true, progress: 5, step: "已提交「一鱼两吃」9:16 竖屏 + 16:9 横屏双版渲染队列..." });
     try {
-      const hasRealAlpha = Boolean(alphaVideoPath && speakerHasAlpha);
+      const alphaInfo = resolveEffectiveAlpha(table);
+      const effSpk = alphaInfo.hasFullAlpha ? alphaInfo.alphaPath : media.speaker;
       const job = await videolabApi.renderDualAspectAsync({
-        table: { ...table, speaker_has_alpha: hasRealAlpha },
-        speaker_src: hasRealAlpha ? alphaVideoPath : media.speaker,
-        speaker_has_alpha: hasRealAlpha,
+        table: {
+          ...table,
+          speaker_src: effSpk,
+          speaker_has_alpha: alphaInfo.hasFullAlpha,
+        },
+        speaker_src: effSpk,
+        speaker_has_alpha: alphaInfo.hasFullAlpha,
         audio_src: media.audio,
         sticker_src: stickerPath,
         bgm_path: selectedBgmPath,
@@ -1343,15 +1381,19 @@ export const PlanningView: React.FC<Props> = ({
     setJobError("");
     setBusy(`still_${rowId}`);
     try {
-      const hasFullAlpha = Boolean(alphaVideoPath && speakerHasAlpha);
-      const effSpk = hasFullAlpha
-        ? alphaVideoPath
+      const alphaInfo = resolveEffectiveAlpha(table);
+      const effSpk = alphaInfo.hasFullAlpha
+        ? alphaInfo.alphaPath
         : table.speaker_src || rawCleanSpeaker || ingestedSpeaker || demoMedia?.before_video || "";
       const res = await videolabApi.previewPlanningFrame({
-        table: { ...table, speaker_has_alpha: hasFullAlpha },
+        table: {
+          ...table,
+          speaker_src: effSpk,
+          speaker_has_alpha: alphaInfo.hasFullAlpha,
+        },
         row_id: rowId,
         speaker_src: effSpk,
-        speaker_has_alpha: hasFullAlpha,
+        speaker_has_alpha: alphaInfo.hasFullAlpha,
         sticker_src: stickerPath,
       });
       setStillPreview({
@@ -1500,15 +1542,20 @@ export const PlanningView: React.FC<Props> = ({
               out_end: r.end,
               text: r.subtitle || r.title,
             }));
+      const alphaInfo = resolveEffectiveAlpha(tableRef.current);
+      const effSpk = alphaInfo.hasFullAlpha
+        ? alphaInfo.alphaPath
+        : ingestedSpeaker || tableRef.current.speaker_src || "";
       const res = await videolabApi.draftDirectorRules({
         segments: segs,
         user_assets: userAssets,
         planning_table: {
           ...tableRef.current,
           user_assets: userAssets,
-          speaker_src: alphaVideoPath && speakerHasAlpha ? alphaVideoPath : (ingestedSpeaker || tableRef.current.speaker_src || ""),
+          speaker_src: effSpk,
           raw_speaker_src: rawCleanSpeaker || tableRef.current.raw_speaker_src || "",
-          speaker_has_alpha: Boolean(alphaVideoPath && speakerHasAlpha),
+          speaker_has_alpha: alphaInfo.hasFullAlpha,
+          alpha_segments: alphaInfo.alphaSegments,
         },
         style_rules: tableRef.current.style_rules || null,
         director_instruction: directorInstruction.trim(),
@@ -1542,9 +1589,13 @@ export const PlanningView: React.FC<Props> = ({
     setJobError("");
     setBusy(reviseMode ? "ai_revise" : "ai_director");
     const snapshot = JSON.parse(JSON.stringify(tableRef.current)) as VisualPlanningTable;
-    const effSpeaker = alphaVideoPath && speakerHasAlpha ? alphaVideoPath : (ingestedSpeaker || tableRef.current.speaker_src || "");
+    const alphaInfo = resolveEffectiveAlpha(tableRef.current);
+    const effSpeaker = alphaInfo.hasFullAlpha
+      ? alphaInfo.alphaPath
+      : ingestedSpeaker || tableRef.current.speaker_src || "";
     const effRawSpeaker = rawCleanSpeaker || tableRef.current.raw_speaker_src || "";
-    const effAlpha = Boolean((alphaVideoPath && speakerHasAlpha) || tableRef.current.speaker_has_alpha);
+    const effAlpha = alphaInfo.hasFullAlpha;
+    const effAlphaSegs = alphaInfo.alphaSegments;
     try {
       const res = await videolabApi.aiDirectorPlan({
         planning_table: {
@@ -1553,6 +1604,7 @@ export const PlanningView: React.FC<Props> = ({
           speaker_src: effSpeaker,
           raw_speaker_src: effRawSpeaker,
           speaker_has_alpha: effAlpha,
+          alpha_segments: effAlphaSegs,
         },
         segments: ingestedSegments.length > 0 ? ingestedSegments : undefined,
         user_assets: userAssets,
@@ -1562,11 +1614,18 @@ export const PlanningView: React.FC<Props> = ({
         auto_fetch_broll: autoFetchStockBroll,
       });
       setPreviousTable(snapshot);
+      const nextAlpha = Boolean(res.planning_table.speaker_has_alpha || effAlpha);
+      const nextSpk = nextAlpha ? (alphaInfo.alphaPath || res.planning_table.speaker_src || effSpeaker) : (res.planning_table.speaker_src || effSpeaker);
+      const nextSegs =
+        Array.isArray(res.planning_table.alpha_segments) && res.planning_table.alpha_segments.length > 0
+          ? res.planning_table.alpha_segments
+          : effAlphaSegs;
       onTableChange({
         ...res.planning_table,
-        speaker_src: res.planning_table.speaker_src || effSpeaker,
+        speaker_src: nextSpk,
         raw_speaker_src: res.planning_table.raw_speaker_src || effRawSpeaker,
-        speaker_has_alpha: Boolean(res.planning_table.speaker_has_alpha || effAlpha),
+        speaker_has_alpha: nextAlpha,
+        alpha_segments: nextSegs,
       });
       onPreflightChange(res.preflight);
       const trace = (res.trace || {}) as Record<string, unknown>;
@@ -1668,14 +1727,19 @@ export const PlanningView: React.FC<Props> = ({
   const handleImportToNle = async () => {
     setBusy("to_nle");
     try {
-      const spk = rawCleanSpeaker || table.raw_speaker_src || ingestedSpeaker || table.speaker_src || demoMedia?.before_video || "";
+      const alphaInfo = resolveEffectiveAlpha(table);
+      const rawSpk = rawCleanSpeaker || table.raw_speaker_src || ingestedSpeaker || table.speaker_src || demoMedia?.before_video || "";
+      // Preserve transparent cutout speaker on NLE import instead of overwriting it back to raw opaque video!
+      const spk = alphaInfo.hasFullAlpha ? alphaInfo.alphaPath : (table.speaker_src || rawSpk);
       const aud = ingestedAudio || table.audio_src || "";
       const res = await videolabApi.planningToNle({
         planning_table: {
           ...table,
           user_assets: userAssets,
-          speaker_src: table.speaker_src || spk,
-          raw_speaker_src: rawCleanSpeaker || table.raw_speaker_src || spk,
+          speaker_src: spk,
+          raw_speaker_src: rawSpk,
+          speaker_has_alpha: alphaInfo.hasFullAlpha,
+          alpha_segments: alphaInfo.alphaSegments,
           audio_src: aud,
           bgm_path: selectedBgmPath,
           bgm_volume: bgmVolume,
@@ -1693,7 +1757,7 @@ export const PlanningView: React.FC<Props> = ({
           speaker_url: res.speaker_url || "",
           audio_url: res.audio_url || "",
           bgm_url: res.bgm_url || "",
-          speaker_has_alpha: Boolean(res.speaker_has_alpha ?? (alphaVideoPath && speakerHasAlpha)),
+          speaker_has_alpha: Boolean(res.speaker_has_alpha || alphaInfo.hasFullAlpha),
         });
       }
       onToast(`📤 已将 ${table.rows.length} 个镜头导入 7 轨多轨时间轴（V1~V4 + A1~A3），精调后可点「同步回编排表 / Remotion 终渲」`);
@@ -1707,8 +1771,29 @@ export const PlanningView: React.FC<Props> = ({
   const handleAiAutoBroll = async () => {
     setBusy("ai_broll");
     try {
-      const res = await videolabApi.aiAutoBroll(table, true);
-      onTableChange(res.planning_table);
+      const alphaInfo = resolveEffectiveAlpha(tableRef.current);
+      const effSpk = alphaInfo.hasFullAlpha ? alphaInfo.alphaPath : (tableRef.current.speaker_src || ingestedSpeaker || "");
+      const effRaw = rawCleanSpeaker || tableRef.current.raw_speaker_src || "";
+      const res = await videolabApi.aiAutoBroll(
+        {
+          ...tableRef.current,
+          speaker_src: effSpk,
+          raw_speaker_src: effRaw,
+          speaker_has_alpha: alphaInfo.hasFullAlpha,
+          alpha_segments: alphaInfo.alphaSegments,
+        },
+        true
+      );
+      onTableChange({
+        ...res.planning_table,
+        speaker_src: alphaInfo.hasFullAlpha ? alphaInfo.alphaPath : (res.planning_table.speaker_src || effSpk),
+        raw_speaker_src: res.planning_table.raw_speaker_src || effRaw,
+        speaker_has_alpha: Boolean(res.planning_table.speaker_has_alpha || alphaInfo.hasFullAlpha),
+        alpha_segments:
+          Array.isArray(res.planning_table.alpha_segments) && res.planning_table.alpha_segments.length > 0
+            ? res.planning_table.alpha_segments
+            : alphaInfo.alphaSegments,
+      });
       onPreflightChange(res.preflight);
       const brollCount = res.planning_table.rows.filter(
         (r) => Boolean((r.data as Record<string, unknown>)?.broll_query)
@@ -2441,33 +2526,49 @@ export const PlanningView: React.FC<Props> = ({
               </Button>
             </div>
             <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-bg-2/70 p-2 text-[11px]">
-              {alphaVideoPath ? (
-                <label
-                  className="flex items-center gap-1.5 text-emerald-300 cursor-pointer font-medium"
-                  title="已生成真实透明人像 .webm，可随时切换透明抠像 / 原画人像"
-                >
-                  <input
-                    type="checkbox"
-                    checked={speakerHasAlpha}
-                    onChange={(e) => {
-                      const on = e.target.checked;
-                      setSpeakerHasAlpha(on);
-                      const nextSpk = on ? alphaVideoPath : rawCleanSpeaker || table.raw_speaker_src || ingestedSpeaker;
-                      setIngestedSpeaker(nextSpk);
-                      onTableChange({ ...table, speaker_has_alpha: on, speaker_src: nextSpk });
-                    }}
-                    className="accent-emerald-400"
-                  />
-                  <span>✅ 启用透明人像</span>
-                </label>
-              ) : (
-                <span
-                  className="text-[11px] text-fg-3"
-                  title="先点「视频 ASR 入表」，再点右侧「生成透明人像」才会产出真透明通道（支持字在人后 & 无框浮窗）"
-                >
-                  ⚪ 原画模式（抠像后解锁字在人后）
-                </span>
-              )}
+              {(() => {
+                const ai = resolveEffectiveAlpha(table);
+                if (ai.hasFullAlpha) {
+                  return (
+                    <label
+                      className="flex items-center gap-1.5 text-emerald-300 cursor-pointer font-medium"
+                      title="已生成真实透明人像，可随时切换透明抠像 / 原画人像"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={speakerHasAlpha || Boolean(table.speaker_has_alpha)}
+                        onChange={(e) => {
+                          const on = e.target.checked;
+                          setSpeakerHasAlpha(on);
+                          const nextSpk = on ? ai.alphaPath : rawCleanSpeaker || table.raw_speaker_src || ingestedSpeaker;
+                          setIngestedSpeaker(nextSpk);
+                          onTableChange({ ...table, speaker_has_alpha: on, speaker_src: nextSpk });
+                        }}
+                        className="accent-emerald-400"
+                      />
+                      <span>✅ 启用透明人像</span>
+                    </label>
+                  );
+                }
+                if (ai.hasSegmentAlpha) {
+                  return (
+                    <span
+                      className="text-[11px] text-emerald-300 font-medium"
+                      title="已生成分段透明人像，自动挂载到对应高光镜头，全片其余镜头保留完整原画"
+                    >
+                      ✅ 分段抠像 ({ai.alphaSegments.length}段)
+                    </span>
+                  );
+                }
+                return (
+                  <span
+                    className="text-[11px] text-fg-3"
+                    title="先点「视频 ASR 入表」，再点右侧「生成透明人像」才会产出真透明通道（支持字在人后 & 无框浮窗）"
+                  >
+                    ⚪ 原画模式（抠像后解锁字在人后）
+                  </span>
+                );
+              })()}
               <select
                 value={mattingProvider}
                 onChange={(e) => setMattingProvider(e.target.value as typeof mattingProvider)}
@@ -2518,44 +2619,87 @@ export const PlanningView: React.FC<Props> = ({
             </div>
             {/* Gate 4 Smart Matting Status + Transparent Thumbnail Preview + 1-Click Apply */}
             <div className="text-[11px] flex flex-wrap items-center justify-between gap-2 rounded border border-border/70 bg-bg-2/50 px-2.5 py-1.5">
-              {alphaVideoPath && speakerHasAlpha ? (
-                <div className="flex items-center gap-2 flex-1 min-w-0">
-                  {alphaPreviewUrl && (
-                    <img
-                      src={alphaPreviewUrl}
-                      alt="透明人像预览"
-                      className="h-10 w-10 rounded border border-emerald-400/50 object-contain shrink-0"
-                      style={{
-                        backgroundImage:
-                          "linear-gradient(45deg, #27272a 25%, transparent 25%), linear-gradient(-45deg, #27272a 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #27272a 75%), linear-gradient(-45deg, transparent 75%, #27272a 75%)",
-                        backgroundSize: "10px 10px",
-                        backgroundPosition: "0 0, 0 5px, 5px -5px, -5px 0px",
-                      }}
-                    />
-                  )}
-                  <span className="text-emerald-300 truncate">
-                    ✅ 真实透明人像已就绪（当前适配 {needsMattingCount} 个「字在人后 / 无框浮窗」镜头）
+              {(() => {
+                const ai = resolveEffectiveAlpha(table);
+                if (ai.hasFullAlpha) {
+                  return (
+                    <div className="flex items-center gap-2 flex-1 min-w-0">
+                      {alphaPreviewUrl && (
+                        <img
+                          src={alphaPreviewUrl}
+                          alt="透明人像预览"
+                          className="h-10 w-10 rounded border border-emerald-400/50 object-contain shrink-0"
+                          style={{
+                            backgroundImage:
+                              "linear-gradient(45deg, #27272a 25%, transparent 25%), linear-gradient(-45deg, #27272a 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #27272a 75%), linear-gradient(-45deg, transparent 75%, #27272a 75%)",
+                            backgroundSize: "10px 10px",
+                            backgroundPosition: "0 0, 0 5px, 5px -5px, -5px 0px",
+                          }}
+                        />
+                      )}
+                      <span className="text-emerald-300 truncate">
+                        ✅ 全片真实透明人像已锁定（当前适配 {needsMattingCount} 个「字在人后 / 无框浮窗」镜头，AI 策划/进出多轨/终渲均自动保留）
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[10px] border-emerald-500/40 text-emerald-200 shrink-0 ml-auto"
+                        onClick={() => {
+                          const { next, upgraded } = upgradeRowsForAlpha({ ...table, speaker_has_alpha: true, speaker_src: ai.alphaPath });
+                          onTableChange(next);
+                          onToast(upgraded > 0 ? `✅ 已将 ${upgraded} 个镜头升级为「字在人后 / 无框透明人像」` : "当前编排表已全部适配透明人像");
+                        }}
+                      >
+                        应用到编排表
+                      </Button>
+                    </div>
+                  );
+                }
+                if (ai.hasSegmentAlpha) {
+                  return (
+                    <div className="flex items-center gap-2 flex-1 min-w-0">
+                      <span className="text-emerald-300 truncate">
+                        ✅ 分段透明抠像已锁定（{ai.alphaSegments.length} 段高光透明层，AI 策划/渲染均自动挂载保留）
+                      </span>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-6 px-2 text-[10px] border-emerald-500/40 text-emerald-200 shrink-0 ml-auto"
+                        onClick={() => {
+                          let mounted = 0;
+                          const nextRows = table.rows.map((r) => {
+                            const hit = ai.alphaSegments.find((s) => r.start < Number(s.end) - 0.15 && r.end > Number(s.start) + 0.15);
+                            if (!hit) return r;
+                            mounted += 1;
+                            return {
+                              ...r,
+                              speaker_shape: "cutout" as const,
+                              speaker_outline: true,
+                              data: {
+                                ...(r.data || {}),
+                                alpha_overlay_src: hit.alpha_video,
+                                alpha_overlay_start: Number(hit.start),
+                                alpha_overlay_end: Number(hit.end),
+                              },
+                            };
+                          });
+                          onTableChange({ ...table, rows: nextRows });
+                          onToast(`✅ 已将 ${ai.alphaSegments.length} 段透明抠像重新挂载到 ${mounted} 个对应镜头`);
+                        }}
+                      >
+                        重新挂载到编排表
+                      </Button>
+                    </div>
+                  );
+                }
+                return (
+                  <span className={needsMattingCount > 0 ? "text-amber-300" : "text-fg-3"}>
+                    {needsMattingCount > 0
+                      ? `⚠️ 当前有 ${needsMattingCount} 个「字在人后 / 抠像浮窗」镜头，但尚未生成透明人像！请先点上方「生成透明人像」（本地免费 RVM），否则渲染会自动降级原画避免挡字`
+                      : "💡 想做「字在人后」或无边框抠像浮窗？顺序：① ASR 入表 → ② 点上方「生成透明人像」→ ③ 点「AI 全文导演策划」"}
                   </span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-6 px-2 text-[10px] border-emerald-500/40 text-emerald-200 shrink-0 ml-auto"
-                    onClick={() => {
-                      const { next, upgraded } = upgradeRowsForAlpha({ ...table, speaker_has_alpha: true, speaker_src: alphaVideoPath });
-                      onTableChange(next);
-                      onToast(upgraded > 0 ? `✅ 已将 ${upgraded} 个镜头升级为「字在人后 / 无框透明人像」` : "当前编排表已全部适配透明人像");
-                    }}
-                  >
-                    应用到编排表
-                  </Button>
-                </div>
-              ) : (
-                <span className={needsMattingCount > 0 ? "text-amber-300" : "text-fg-3"}>
-                  {needsMattingCount > 0
-                    ? `⚠️ 当前有 ${needsMattingCount} 个「字在人后 / 抠像浮窗」镜头，但尚未生成透明人像！请先点上方「生成透明人像」（本地免费 RVM），否则渲染会自动降级原画避免挡字`
-                    : "💡 想做「字在人后」或无边框抠像浮窗？顺序：① ASR 入表 → ② 点上方「生成透明人像」→ ③ 点「AI 全文导演策划」"}
-                </span>
-              )}
+                );
+              })()}
             </div>
             {table.face_box && (
               <div className="text-[10px] font-mono text-emerald-400">

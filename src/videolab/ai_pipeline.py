@@ -480,18 +480,18 @@ _SPEAKER_CAM_PRESETS: dict[str, dict[str, Any]] = {
     "cutout_corner": {
         "speaker_layout": "pip_bottom_left",
         "speaker_shape": "cutout",
-        "speaker_x": 70.0,
-        "speaker_y": 66.0,
-        "speaker_scale": 0.64,
+        "speaker_x": 66.0,
+        "speaker_y": 70.0,
+        "speaker_scale": 0.72,
         "speaker_outline": True,
         "punch_in": False,
     },
     "circle_br": {
         "speaker_layout": "pip_bottom_left",
         "speaker_shape": "circle",
-        "speaker_x": 76.0,
-        "speaker_y": 64.0,
-        "speaker_scale": 0.34,
+        "speaker_x": 74.0,
+        "speaker_y": 66.0,
+        "speaker_scale": 0.40,
         "speaker_outline": True,
         "punch_in": False,
     },
@@ -499,8 +499,8 @@ _SPEAKER_CAM_PRESETS: dict[str, dict[str, Any]] = {
         "speaker_layout": "pip_bottom_left",
         "speaker_shape": "circle",
         "speaker_x": 50.0,
-        "speaker_y": 64.0,
-        "speaker_scale": 0.38,
+        "speaker_y": 66.0,
+        "speaker_scale": 0.42,
         "speaker_outline": True,
         "punch_in": False,
     },
@@ -545,6 +545,45 @@ _VALID_DISPLAY_STYLES = {"fullscreen", "tech_window", "tilt_3d", "spotlight_zoom
 _HAS_REAL_NUMBER_RE = re.compile(
     r"(?<![A-Za-z0-9._-])\d+(?:\.\d+)?\s*(?:%|％|倍|万|亿|千|元|块|美元|小时|分钟|秒|天|周|个月|年|套|种|条|步|帧|次|名|人|fps|LUFS|x|X)(?![A-Za-z0-9])"
 )
+
+
+def _row_has_effective_alpha(row: Any, table: VisualPlanningTable) -> bool:
+    """Return True if full-video alpha is active OR this row is covered by a valid segment alpha overlay."""
+    if bool(table.speaker_has_alpha):
+        return True
+    ov = str((row.data or {}).get("alpha_overlay_src") or "").strip()
+    if ov and Path(ov).exists():
+        return True
+    for aseg in (table.alpha_segments or []):
+        if not isinstance(aseg, dict):
+            continue
+        ap = str(aseg.get("alpha_video") or "").strip()
+        if not ap or not Path(ap).exists():
+            continue
+        a_s = float(aseg.get("start", 0.0))
+        a_e = float(aseg.get("end", 0.0))
+        if row.start < a_e - 0.1 and row.end > a_s + 0.1:
+            return True
+    return False
+
+
+def _attach_alpha_segments_to_rows(table: VisualPlanningTable) -> None:
+    """Re-bind existing segment-level alpha overlays onto rebuilt rows so AI planning never drops matting."""
+    segs = [s for s in (table.alpha_segments or []) if isinstance(s, dict) and s.get("alpha_video")]
+    if not segs:
+        return
+    for r in table.rows:
+        if r.data.get("alpha_overlay_src"):
+            continue
+        for aseg in segs:
+            ap = str(aseg.get("alpha_video") or "").strip()
+            a_s = float(aseg.get("start", 0.0))
+            a_e = float(aseg.get("end", 0.0))
+            if ap and r.start < a_e - 0.15 and r.end > a_s + 0.15:
+                r.data["alpha_overlay_src"] = ap
+                r.data["alpha_overlay_start"] = round(a_s, 2)
+                r.data["alpha_overlay_end"] = round(a_e, 2)
+                break
 
 
 def _apply_cam_preset(row: Any, preset_key: str, *, has_alpha: bool, is_portrait: bool) -> None:
@@ -592,8 +631,8 @@ def _apply_viral_cinematography_pass(
     if not rows:
         return {"clean_talk_count": 0, "camera_directed_rows": 0}
 
+    _attach_alpha_segments_to_rows(table)
     is_portrait = table.height > table.width
-    has_alpha = bool(table.speaker_has_alpha)
     llm_presets = llm_presets or {}
     llm_sfx = llm_sfx or {}
     total = len(rows)
@@ -603,6 +642,7 @@ def _apply_viral_cinematography_pass(
     clean_alt = 0
 
     for idx, r in enumerate(rows):
+        row_has_alpha = _row_has_effective_alpha(r, table)
         comp = str(r.component_type or "clean_talk")
         spoken = f"{r.title} {r.subtitle}"
 
@@ -666,38 +706,38 @@ def _apply_viral_cinematography_pass(
                 r.sfx = "whoosh"
         elif comp == "typewriter_board":
             if not chosen_cam:
-                chosen_cam = "cutout_corner" if has_alpha else "circle_br"
+                chosen_cam = "cutout_corner" if row_has_alpha else "circle_br"
             if not respect_llm_choices and r.row_id not in llm_sfx:
                 r.sfx = "keyboard"
         elif comp == "broll_stage":
             if not chosen_cam:
-                chosen_cam = "cutout_corner" if has_alpha else "circle_br"
+                chosen_cam = "cutout_corner" if row_has_alpha else "circle_br"
             if not respect_llm_choices and r.row_id not in llm_sfx:
                 r.sfx = "whoosh"
         elif comp in ("vs_split", "chart_reveal", "stat_counter", "diagram_flow", "checklist", "code_diff_terminal"):
             if not chosen_cam:
-                chosen_cam = "cutout_corner" if has_alpha else "circle_br"
+                chosen_cam = "cutout_corner" if row_has_alpha else "circle_br"
             if not respect_llm_choices and r.row_id not in llm_sfx:
                 r.sfx = "slam" if comp == "vs_split" else "tick"
         elif comp in ("magazine_collage", "chapter_impact"):
             if not chosen_cam:
-                chosen_cam = "cutout_hero" if has_alpha else "hidden"
+                chosen_cam = "cutout_hero" if row_has_alpha else "hidden"
             if not respect_llm_choices and r.row_id not in llm_sfx:
                 r.sfx = "stamp_thud"
         elif comp == "outro_cta":
             if not chosen_cam:
-                chosen_cam = "cutout_hero" if has_alpha else "circle_center"
+                chosen_cam = "cutout_hero" if row_has_alpha else "circle_center"
             if not respect_llm_choices and r.row_id not in llm_sfx:
                 r.sfx = "chime"
         else:
             if not chosen_cam:
-                chosen_cam = "cutout_corner" if has_alpha else "circle_br"
+                chosen_cam = "cutout_corner" if row_has_alpha else "circle_br"
 
-        _apply_cam_preset(r, chosen_cam, has_alpha=has_alpha, is_portrait=is_portrait)
+        _apply_cam_preset(r, chosen_cam, has_alpha=row_has_alpha, is_portrait=is_portrait)
 
         # Physical safety guardrail: never 50/50 split on vertical portrait canvas
         if is_portrait and r.speaker_layout == "split":
-            _apply_cam_preset(r, "cutout_corner" if has_alpha else "circle_br", has_alpha=has_alpha, is_portrait=True)
+            _apply_cam_preset(r, "cutout_corner" if row_has_alpha else "circle_br", has_alpha=row_has_alpha, is_portrait=True)
 
         if r.row_id in llm_sfx:
             r.sfx = llm_sfx[r.row_id]
@@ -1482,6 +1522,8 @@ def ai_full_director_plan(
             "【无损落地执行准则】：\n"
             "- 语义合句覆盖全部句子：用 seg_ids 连续覆盖全部 S1..SN，绝不遗漏、绝不交叉、不把句子拦腰截断。\n"
             "- 组件内容直出（scene_data）：根据你选的 component_type，直接填写清单里对应的 scene_data 结构化字段（例如 vs_split 写 left_title/right_title，checklist 写 items，diagram_flow 写 steps，typewriter_board 写 headline/body，behind_head 写 backdrop_word），系统会无损传入 Remotion 渲染，不再瞎猜！\n"
+            "- 开场黄金3秒：前 1 镜优先使用 behind_head / 强视觉钩子或高光录屏抓停，避免连续 15 秒以上纯单调大头口播。\n"
+            "- 顶部章节短标（chapters）：给 3–4 个 2–4 字极简短词（例如 [\"缘起\", \"全流程\", \"素材库\", \"成片质感\"]），严禁写长句子或带编号前缀（如 \"01 缘起:...\"），避免竖屏顶部截断省略号。\n"
             "- 严禁编造数字：口播无真实数字时严禁使用 chart_reveal 或 stat_counter。\n"
             "- 专属素材落位：用户上传的录屏/截图必须放到讲到该内容的镜头（设 component_type='broll_stage' + 对应 user_asset_id + 最合适的 display_style）。\n"
             "- 标记分段抠像需求：仅在真正需要「字在人后」或「无框人物抠像」的 1–2 个高光镜头设 requires_matting=true，其余设 false。\n"
@@ -1489,7 +1531,7 @@ def ai_full_director_plan(
             f"{stock_broll_rule}\n"
             "完整口播逐句稿：\n" + seg_text_block + "\n\n"
             "严格返回 JSON：\n"
-            '{"title": "全片主标题(8-14字)", "director_plan_summary": "60-120字全片导演策划摘要", "chapters": ["章节1", "章节2", "章节3", "章节4"], '
+            '{"title": "全片主标题(8-14字)", "director_plan_summary": "60-120字全片导演策划摘要", "chapters": ["缘起", "核心流程", "效果实测", "总结"], '
             '"scenes": [{"seg_ids": [1], "narrative_role": "黄金钩子", "director_note": "15-30字导演意图", "title": "6-12字完整标题", '
             '"corrected_subtitle": "纠偏错别字后的完整口播字幕", "trigger_word": "2-4字重音词", "component_type": "behind_head", '
             '"speaker_preset": "cutout_hero", "sfx": "whoosh", "transition_in": "zoom_punch", "backdrop_word": "核心大字", '
@@ -1504,7 +1546,18 @@ def ai_full_director_plan(
             if parsed.get("director_plan_summary"):
                 table.director_plan_summary = str(parsed["director_plan_summary"]).strip()[:260]
             if isinstance(parsed.get("chapters"), list) and len(parsed["chapters"]) >= 2:
-                table.chapters = [str(c).strip()[:10] for c in parsed["chapters"] if str(c).strip()][:5]
+                max_ch_len = 5 if is_portrait else 8
+                cleaned_chs: list[str] = []
+                for c in parsed["chapters"]:
+                    cs = re.sub(r"^(?:第?[0-9一二三四五六七八九十]+[章节部分\.\s:：\-、]+)", "", str(c).strip())
+                    if "：" in cs or ":" in cs:
+                        parts_c = [p.strip() for p in re.split(r"[:：]", cs) if p.strip()]
+                        cs = parts_c[0] if (parts_c and len(parts_c[0]) >= 2) else (parts_c[-1] if parts_c else cs)
+                    cs = cs.strip()[:max_ch_len]
+                    if cs:
+                        cleaned_chs.append(cs)
+                if len(cleaned_chs) >= 2:
+                    table.chapters = cleaned_chs[:4 if is_portrait else 5]
             llm_scenes = parsed["scenes"]
 
     def _clean_asr_typos(raw_s: str) -> str:

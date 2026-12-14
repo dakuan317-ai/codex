@@ -1008,6 +1008,84 @@ def planning_table_to_storyboard(
         if (row.sticker_text or "").strip():
             merged_data["sticker_text"] = clean_asr_typos(row.sticker_text.strip())
 
+        # v1.4.4 Schema Bridge: Losslessly normalize ALL 5 AI Studio Manifest scene_data payloads
+        # so Remotion components NEVER render blank grey boxes or drop AI-authored copy!
+        if eff_comp == "checklist":
+            raw_items = merged_data.get("items")
+            norm_items: list[dict[str, Any]] = []
+            if isinstance(raw_items, list):
+                for ci, it in enumerate(raw_items[:5]):
+                    if isinstance(it, str) and it.strip():
+                        norm_items.append({"num": f"{ci + 1:02d}", "text": clean_asr_typos(it.strip())[:28], "highlight": ci == 0})
+                    elif isinstance(it, dict):
+                        txt_v = str(it.get("text") or it.get("title") or it.get("label") or "").strip()
+                        if txt_v:
+                            norm_items.append({
+                                "num": str(it.get("num") or f"{ci + 1:02d}"),
+                                "text": clean_asr_typos(txt_v)[:28],
+                                "highlight": bool(it.get("highlight", ci == 0)),
+                                **({"tag": str(it["tag"])[:8]} if it.get("tag") else {}),
+                            })
+            if not norm_items:
+                norm_items = list(enriched_data.get("items") or [])
+            merged_data["items"] = norm_items
+        elif eff_comp == "diagram_flow":
+            raw_steps = raw_row_data.get("steps") or merged_data.get("steps")
+            raw_nodes = merged_data.get("nodes")
+            norm_nodes: list[dict[str, Any]] = []
+            src_list = raw_steps if (isinstance(raw_steps, list) and len(raw_steps) >= 2) else raw_nodes
+            if isinstance(src_list, list):
+                for ni, nd in enumerate(src_list[:4]):
+                    if isinstance(nd, str) and nd.strip():
+                        norm_nodes.append({"label": f"STEP 0{ni + 1}", "title": clean_asr_typos(nd.strip())[:22]})
+                    elif isinstance(nd, dict):
+                        t_v = str(nd.get("title") or nd.get("text") or nd.get("name") or "").strip()
+                        if t_v:
+                            norm_nodes.append({"label": str(nd.get("label") or f"STEP 0{ni + 1}"), "title": clean_asr_typos(t_v)[:22]})
+            if len(norm_nodes) >= 2:
+                merged_data["nodes"] = norm_nodes
+        elif eff_comp == "typewriter_board":
+            if raw_row_data.get("headline") and not raw_row_data.get("header"):
+                merged_data["header"] = clean_asr_typos(str(raw_row_data["headline"]).strip())[:24]
+            if not raw_row_data.get("lines") and (raw_row_data.get("headline") or raw_row_data.get("body")):
+                tb_lines: list[str] = []
+                if raw_row_data.get("headline"):
+                    tb_lines.append(clean_asr_typos(str(raw_row_data["headline"]).strip())[:20])
+                if raw_row_data.get("body"):
+                    for part in _split_clauses(clean_asr_typos(str(raw_row_data["body"]).strip())):
+                        if part and part not in tb_lines:
+                            tb_lines.append(part[:20])
+                if tb_lines:
+                    merged_data["lines"] = tb_lines[:3]
+        elif eff_comp == "stat_counter":
+            mv = str(raw_row_data.get("metric_value") or "").strip()
+            if mv:
+                m_num = re.search(r"(\d+(?:\.\d+)?)\s*([^\d\s]{0,4})", mv)
+                if m_num:
+                    v_f = float(m_num.group(1))
+                    merged_data["value"] = int(v_f) if v_f.is_integer() else v_f
+                    if m_num.group(2):
+                        merged_data["suffix"] = m_num.group(2)
+            if raw_row_data.get("metric_label"):
+                merged_data["unit"] = clean_asr_typos(str(raw_row_data["metric_label"]).strip())[:14]
+        elif eff_comp == "torn_paper_gallery":
+            raw_cards = merged_data.get("cards")
+            if isinstance(raw_cards, list) and raw_cards:
+                norm_cards: list[dict[str, str]] = []
+                for ci, cd in enumerate(raw_cards[:3]):
+                    if isinstance(cd, str) and cd.strip():
+                        norm_cards.append({"tag": f"0{ci + 1} 要点", "title": clean_asr_typos(cd.strip())[:16], "note": clean_title[:22]})
+                    elif isinstance(cd, dict):
+                        t_v = str(cd.get("title") or cd.get("text") or cd.get("label") or "").strip()
+                        if t_v:
+                            norm_cards.append({
+                                "tag": str(cd.get("tag") or f"0{ci + 1} 要点")[:10],
+                                "title": clean_asr_typos(t_v)[:16],
+                                "note": clean_asr_typos(str(cd.get("note") or cd.get("desc") or ""))[:26],
+                            })
+                if norm_cards:
+                    merged_data["cards"] = norm_cards
+
         # Guard 2: Never render sparse 1-bubble chat or 1-step diagram floating in black void
         if eff_comp == "chat_bubble_flow" and len(merged_data.get("messages") or []) < 2:
             eff_comp = "typewriter_board"
@@ -1046,9 +1124,10 @@ def planning_table_to_storyboard(
         )
 
     total = snap_time_to_frame(max(table.duration_sec, scenes[-1].end if scenes else 3.0), table.fps)
+    is_portrait_ch = table.height > table.width
     if table.chapters and len(table.chapters) >= 2:
-        # Use authentic AI-authored chapter structure; guard monotonic timestamps even on very short videos!
-        n_ch = min(6, len(table.chapters))
+        # Use authentic AI-authored chapter structure; condense portrait labels so top pill NEVER truncates with "..."
+        n_ch = min(4 if is_portrait_ch else 6, len(table.chapters))
         ch_dur = total / max(1, n_ch)
         chapters = []
         for ci, ch_lbl in enumerate(table.chapters[:n_ch]):
@@ -1056,10 +1135,15 @@ def planning_table_to_storyboard(
             c_end = total if ci == n_ch - 1 else snap_time_to_frame((ci + 1) * ch_dur, table.fps)
             if c_end <= c_start:
                 c_end = min(total, snap_time_to_frame(c_start + 1.0 / max(1, table.fps), table.fps))
+            raw_lbl = re.sub(r"^(?:第?[0-9一二三四五六七八九十]+[章节部分\.\s:：\-、]+)", "", str(ch_lbl).strip())
+            if is_portrait_ch and (":" in raw_lbl or "：" in raw_lbl):
+                parts_lbl = [p.strip() for p in re.split(r"[:：]", raw_lbl) if p.strip()]
+                raw_lbl = parts_lbl[0] if (parts_lbl and len(parts_lbl[0]) >= 2) else (parts_lbl[-1] if parts_lbl else raw_lbl)
+            short_lbl = raw_lbl.strip()[: (5 if is_portrait_ch else 9)] or f"第{ci + 1}节"
             chapters.append(
                 VideoLabChapter(
                     id=f"{ci + 1:02d}",
-                    title=str(ch_lbl).strip()[:10] or f"第{ci + 1}节",
+                    title=short_lbl,
                     start=min(c_start, c_end),
                     end=max(c_start, c_end),
                 )
@@ -1071,17 +1155,19 @@ def planning_table_to_storyboard(
         return 0 < pos < len(s) and s[pos - 1].isascii() and s[pos - 1].isalnum() and s[pos].isascii() and s[pos].isalnum()
 
     def _split_long_clause_cleanly(part: str, max_chars: int) -> list[str]:
-        """Split a long unpunctuated Chinese/English clause at natural word boundaries without slicing words."""
+        """Split a long unpunctuated Chinese/English clause at natural word boundaries without slicing words or stranding conjunctions."""
         if len(part) <= max_chars + 2:
             return [part]
         out: list[str] = []
         rem = part
-        natural_after = set("的了着过吧呢啊吗呀就也还都把给让和与跟 ")
+        # Never strand dangling conjunctions/prepositions at the end of a line ("和/与/及/在/把/被/从/向/让/给")
+        never_end_with = set("和与及在把被从向让给的了着")
+        prefer_break_before = set("和与及或但就也还都在把被给让")
+        natural_after = set("吧呢啊吗呀 ")
         protected_pairs = ("视频", "高清", "工作台", "时间线", "编排表", "关键词", "数字人", "多轨", "竖屏", "横屏", "字幕", "音效", "抠像", "渲染", "模板", "动效", "空镜", "AI", "或者", "还是", "然后", "因为", "所以", "但是", "如果", "自动", "视觉", "素材", "口播", "文稿", "原声", "一键", "成片", "封面", "配音", "分镜", "导出", "瞬间", "气口", "毫秒")
         while len(rem) > max_chars + 2:
             target = min(max_chars, max(6, len(rem) // 2))
             best: int | None = None
-            # Prefer breaking right after natural Chinese particles or ASCII spaces
             for offset in (0, -1, 1, -2, 2, -3, 3, -4, 4):
                 pos = target + offset
                 if 3 <= pos <= len(rem) - 2:
@@ -1089,7 +1175,9 @@ def planning_table_to_storyboard(
                         continue
                     if _is_mid_ascii_word(rem, pos):
                         continue
-                    if rem[pos - 1] in natural_after:
+                    if rem[pos - 1] in never_end_with:
+                        continue
+                    if rem[pos] in prefer_break_before or rem[pos - 1] in natural_after:
                         best = pos
                         break
                     if best is None:
@@ -1097,11 +1185,11 @@ def planning_table_to_storyboard(
             if best is None:
                 # Scan outward to avoid slicing an English word in half
                 pos = target
-                while pos < len(rem) - 1 and _is_mid_ascii_word(rem, pos):
+                while pos < len(rem) - 1 and (_is_mid_ascii_word(rem, pos) or rem[pos - 1] in never_end_with):
                     pos += 1
                 if pos >= len(rem) - 1:
                     pos = target
-                    while pos > 1 and _is_mid_ascii_word(rem, pos):
+                    while pos > 2 and (_is_mid_ascii_word(rem, pos) or rem[pos - 1] in never_end_with):
                         pos -= 1
                 best = pos if 1 <= pos < len(rem) else target
             left_p = rem[:best].strip()

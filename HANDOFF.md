@@ -1,7 +1,7 @@
 # VideoLab Pro — 项目交接说明 (Handoff Guide)
 
 > **仓库**：`dakuan317-ai/codex`（主分支 `main`）  
-> **当前版本**：`v1.4.3`（Windows x64 安装包：`VideoLab-Pro-Setup-1.4.3.exe`）  
+> **当前版本**：`v1.4.4`（Windows x64 安装包：`VideoLab-Pro-Setup-1.4.4.exe`）  
 > **最后更新**：2026-12-14
 
 ---
@@ -10,7 +10,7 @@
 
 1. 在新 Google 账号中关联 GitHub 仓库 **`dakuan317-ai/codex`**。
 2. 新建对话时直接说：
-   > 「请先阅读仓库根目录的 `HANDOFF.md`，了解当前 `VideoLab Pro v1.4.3` 的架构与已完成的升级，然后我们继续迭代。」
+   > 「请先阅读仓库根目录的 `HANDOFF.md`，了解当前 `VideoLab Pro v1.4.4` 的架构与已完成的升级，然后我们继续迭代。」
 3. 用户本地运行环境特征（**重要，勿覆盖假设**）：
    - Windows 桌面端安装包（由 `.github/workflows/build-videolab-windows.yml` 自动打包并发布到 GitHub Releases）。
    - 用户当前已配置：**`antigravity_cli` (`agy.exe`)** / **`chatgpt_oauth` (Codex)** + **`Pixabay` Key** + **`fal.ai` Key**（**没有 OpenAI API Key**）。可在「Key/模型」设置里自由切换反重力 `agy`（默认留空走本机默认模型）或 `Codex (ChatGPT Plus OAuth)`（支持浏览器一键登录与自动复用 `~/.codex/auth.json`）；视觉理解优先支持 `agy.exe` 兜底，封面生图与分段抠像优先走 `fal.ai`。

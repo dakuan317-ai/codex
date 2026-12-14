@@ -226,9 +226,15 @@ class PlanningRenderReq(BaseModel):
 
 def _resolve_render_media(req: "PlanningRenderReq") -> tuple[str, str, str, str, float, float]:
     """Resolve speaker/sticker/audio/BGM with fallback to media persisted on the planning table,
-    so a tab switch in the UI never silently renders a voiceless black-placeholder video."""
+    so a tab switch in the UI never silently renders a voiceless black-placeholder or drops alpha matting."""
     tbl = req.table
-    speaker_src = _guard_local_path(req.speaker_src or getattr(tbl, "speaker_src", "") or "")
+    tbl_spk = getattr(tbl, "speaker_src", "") or ""
+    tbl_has_alpha = bool(getattr(tbl, "speaker_has_alpha", False))
+    # Never let a stale opaque req.speaker_src overwrite a matted transparent table.speaker_src
+    raw_spk = req.speaker_src or tbl_spk
+    if tbl_has_alpha and tbl_spk and not req.speaker_has_alpha:
+        raw_spk = tbl_spk
+    speaker_src = _guard_local_path(raw_spk)
     sticker_src = _guard_local_path(req.sticker_src)
     audio_src = _guard_local_path(req.audio_src or getattr(tbl, "audio_src", "") or "")
     bgm_path = _guard_local_path(req.bgm_path or getattr(tbl, "bgm_path", "") or "")
@@ -1319,7 +1325,11 @@ def planning_to_nle_endpoint(req: PlanningToNleReq) -> dict[str, Any]:
         from .timeline import planning_table_to_nle_project
 
         tbl = req.planning_table
-        spk_raw = req.speaker_src or tbl.speaker_src or ""
+        # Never downgrade a matted transparent speaker back to raw opaque speaker when entering NLE!
+        if tbl.speaker_has_alpha and tbl.speaker_src:
+            spk_raw = tbl.speaker_src
+        else:
+            spk_raw = req.speaker_src or tbl.speaker_src or ""
         aud_raw = req.audio_src or tbl.audio_src or ""
         bgm_raw = req.bgm_path or tbl.bgm_path or ""
         safe_spk = _guard_local_path(spk_raw) if spk_raw else ""
@@ -1979,12 +1989,17 @@ def render_from_planning_async(req: PlanningRenderReq) -> dict[str, Any]:
         run_id = uuid.uuid4().hex[:8]
         work_dir = VIDEOLAB_ROOT / "renders" / run_id
         on_prog(4, "正在执行 9 条去坑体检...")
+        eff_alpha = bool(req.speaker_has_alpha or req.table.speaker_has_alpha)
+        if eff_alpha:
+            req.table.speaker_has_alpha = True
+        if speaker_src and not req.table.speaker_src:
+            req.table.speaker_src = speaker_src
         preflight_rep = preflight_planning_table(req.table, auto_fix=True)
         sb = planning_table_to_storyboard(
             req.table,
             segments=req.segments or None,
             speaker_src=speaker_src,
-            speaker_has_alpha=req.speaker_has_alpha,
+            speaker_has_alpha=eff_alpha,
             sticker_src=sticker_src,
             audio_src=audio_src,
             workspace_dir=VIDEOLAB_ROOT,
@@ -2030,12 +2045,18 @@ def preview_planning_frame(req: PreviewFrameReq) -> dict[str, Any]:
     from .render_bridge import render_videolab_still
 
     try:
-        speaker_src = _guard_local_path(req.speaker_src or req.table.speaker_src or "")
+        eff_alpha = bool(req.speaker_has_alpha or req.table.speaker_has_alpha)
+        raw_spk = (
+            req.table.speaker_src
+            if (req.table.speaker_has_alpha and req.table.speaker_src and not req.speaker_has_alpha)
+            else (req.speaker_src or req.table.speaker_src or "")
+        )
+        speaker_src = _guard_local_path(raw_spk)
         sticker_src = _guard_local_path(req.sticker_src)
         sb = planning_table_to_storyboard(
             req.table,
             speaker_src=speaker_src,
-            speaker_has_alpha=req.speaker_has_alpha,
+            speaker_has_alpha=eff_alpha,
             sticker_src=sticker_src,
             workspace_dir=VIDEOLAB_ROOT,
         )
@@ -2130,14 +2151,23 @@ def render_dual_aspect_async(req: PlanningRenderReq) -> dict[str, Any]:
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
 
+    eff_alpha = bool(req.speaker_has_alpha or req.table.speaker_has_alpha)
+
     def _adapt_table(src_tbl: VisualPlanningTable, w: int, h: int) -> VisualPlanningTable:
         t_copy = src_tbl.model_copy(deep=True)
         t_copy.width = w
         t_copy.height = h
+        if eff_alpha:
+            t_copy.speaker_has_alpha = True
+        if speaker_src and not t_copy.speaker_src:
+            t_copy.speaker_src = speaker_src
         is_p = h > w
         for r in t_copy.rows:
             if r.speaker_layout not in ("fullscreen", "hidden"):
-                r.speaker_layout = "split" if is_p else "pip_bottom_left"
+                r.speaker_layout = "pip_bottom_left"
+                if not is_p and r.speaker_x > 40.0:
+                    r.speaker_x = 18.0
+                    r.speaker_y = min(64.0, r.speaker_y)
         return t_copy
 
     def _task(on_prog: Any) -> dict[str, Any]:
@@ -2153,7 +2183,7 @@ def render_dual_aspect_async(req: PlanningRenderReq) -> dict[str, Any]:
             tbl_p,
             segments=req.segments or None,
             speaker_src=speaker_src,
-            speaker_has_alpha=req.speaker_has_alpha,
+            speaker_has_alpha=eff_alpha,
             sticker_src=sticker_src,
             audio_src=audio_src,
             workspace_dir=VIDEOLAB_ROOT,
@@ -2182,7 +2212,7 @@ def render_dual_aspect_async(req: PlanningRenderReq) -> dict[str, Any]:
             tbl_l,
             segments=req.segments or None,
             speaker_src=speaker_src,
-            speaker_has_alpha=req.speaker_has_alpha,
+            speaker_has_alpha=eff_alpha,
             sticker_src=sticker_src,
             audio_src=audio_src,
             workspace_dir=VIDEOLAB_ROOT,
